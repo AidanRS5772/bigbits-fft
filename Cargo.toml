@@ -1,0 +1,38 @@
+[package]
+name = "bigbits-fft"
+version = "0.1.0"
+edition = "2021"
+description = "SIMD-accelerated f64 fast Fourier transforms: big-integer products via balanced 16-bit digits, complex convolutions and spectra, with no_std support"
+readme = "README.md"
+publish = false
+
+[dependencies]
+
+[features]
+default = ["std"]
+# The standard library, and with it the heap and the process's cached twiddle tables (`Product::new`,
+# `Convolution::new`, `SpectrumPlan::new`, and spectra in a `Vec`). Without it the crate is `no_std`
+# with no dependency: every plan is made on tables the caller lends (`new_in`).
+std = []
+
+[dev-dependencies]
+rand = "0.8.5"
+
+# Benchmarks and rustfft comparisons: not for WebAssembly (criterion does not build for WASI).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = "0.5.1"
+rustfft = "6.4.1"
+
+# As BigBits and bigbits-ntt build their benches.
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+
+[[bench]]
+name = "fft"
+harness = false
+required-features = ["std"]
+
+[[example]]
+name = "api_tour"
+required-features = ["std"]

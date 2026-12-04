@@ -1,0 +1,291 @@
+//! Every public name `bigbits-fft` exports, exercised and verified against ground truth.
+//!
+//!     cargo run --example api_tour
+//!
+//! Two levels, mirroring `bigbits-ntt`:
+//! 1. `Product`: big integers' `u64` limbs in, carried product limbs out.
+//! 2. `Convolution`: linear or cyclic complex convolution over `Complex` (`f64`).
+//!    `SpectrumPlan`: reusable complex spectra, sums of shifted/scaled products, and band inversion.
+
+use bigbits_fft::{
+    Complex, Convolution, FftError, Product, Shape, Sign, Spectrum, SpectrumPlan, SpectrumStorage,
+    Tuning,
+};
+
+fn main() -> Result<(), FftError> {
+    tunings();
+    let (a, b) = (limbs(500, 1), limbs(350, 2));
+    product(&a, &b)?;
+    convolutions()?;
+    batch()?;
+    products_of_spectra()?;
+    lent_tables(&a, &b)?;
+    on_the_stack::<64>()?;
+    on_the_stack::<512>()?;
+    middle_product()?;
+    refusals();
+    println!("every check passed");
+    Ok(())
+}
+
+fn tunings() {
+    assert_eq!(Tuning::default(), Tuning::preset(1));
+    let mine = Tuning::default()
+        .with_leaf_log(11)
+        .with_prefetch_from(Some(1 << 16))
+        .with_named("line", Some(128))
+        .unwrap();
+    assert_eq!((mine.leaf_log(), mine.prefetch_from(), mine.line()), (11, Some(1 << 16), 128));
+    assert!(mine.with_named("prefetch_from", None).unwrap().named("prefetch_from") == Some(None));
+    assert!(mine.with_named("leaf_log", None).is_none());
+    assert!(Tuning::NAMES.iter().all(|name| mine.named(name).is_some()));
+    println!("Tuning: {mine:?}");
+}
+
+fn product(a: &[u64], b: &[u64]) -> Result<(), FftError> {
+    let whole = schoolbook(a, b);
+    let prod = Product::new(a.len(), b.len(), &Tuning::default())?;
+    let mut scratch = vec![0u64; prod.scratch_len()];
+    // Exact out_len: returns top limb.
+    let mut out = vec![0u64; prod.out_len()];
+    let top = prod.mul(a, b, &mut out, &mut scratch);
+    assert!(out == whole[..prod.out_len()] && top == whole[prod.out_len()]);
+    // Longer out: writes top limb + zeros, returns 0.
+    let mut full = vec![u64::MAX; a.len() + b.len() + 2];
+    assert_eq!(prod.mul(a, b, &mut full, &mut scratch), 0);
+    assert!(full[..whole.len()] == whole && full[whole.len()..] == [0, 0]);
+    // Square on one forward transform.
+    let sq = Product::new(a.len(), a.len(), &Tuning::default())?;
+    let mut sq_out = vec![0u64; 2 * a.len()];
+    sq.sqr(a, &mut sq_out, &mut vec![0u64; sq.scratch_len()]);
+    assert_eq!(sq_out, schoolbook(a, a));
+    // Shorter operands on the same plan (`takes`).
+    let (sa, sb) = (&a[..a.len() / 2], &b[..b.len() - 1]);
+    assert!(prod.takes(sa.len(), sb.len()) && !prod.takes(3 * a.len(), 3 * b.len()));
+    let mut short_out = vec![0u64; sa.len() + sb.len()];
+    prod.mul(sa, sb, &mut short_out, &mut scratch);
+    assert_eq!(short_out, schoolbook(sa, sb));
+    println!("Product: {} by {} limbs, square, and shorter operands", a.len(), b.len());
+    Ok(())
+}
+
+fn convolutions() -> Result<(), FftError> {
+    let t = Tuning::default();
+    let (x, y) = (cvec(200, 3), cvec(150, 4));
+    let shape = Shape::Linear { a: x.len(), b: y.len() };
+    let conv = Convolution::new(shape, &t)?;
+    let mut out = vec![Complex::ZERO; conv.len()];
+    let mut scr = vec![Complex::ZERO; conv.scratch_len()];
+    conv.mul(&x, &y, &mut out, &mut scr);
+    assert!(rel_err(&out, &naive_conv(&x, &y, None)) < 1e-11);
+
+    let n = Convolution::cyclic_len(200)?;
+    let cyclic = Convolution::new(Shape::Cyclic { n }, &t)?;
+    let mut cout = vec![Complex::ZERO; n];
+    let mut cscr = vec![Complex::ZERO; cyclic.scratch_len()];
+    cyclic.mul(&x, &y, &mut cout, &mut cscr);
+    assert!(rel_err(&cout, &naive_conv(&x, &y, Some(n))) < 1e-11);
+    println!("Convolution: linear ({} by {}) and cyclic at {n} points", x.len(), y.len());
+    Ok(())
+}
+
+fn batch() -> Result<(), FftError> {
+    let (x, y, z) = (cvec(120, 5), cvec(100, 6), cvec(80, 7));
+    let len = 250;
+    let plan = SpectrumPlan::new(len, &Tuning::default())?;
+    let w = plan.spectrum_len();
+    let mut store = vec![Complex::ZERO; 4 * w];
+    let mut parts = store.chunks_exact_mut(w);
+    let (sx, sy, sz) = (
+        plan.forward(&x, parts.next().unwrap()),
+        plan.forward(&y, parts.next().unwrap()),
+        plan.forward(&z, parts.next().unwrap()),
+    );
+    let mut out_s = plan.zeroed(parts.next().unwrap());
+    out_s.mul_add(&sx, &sy);
+    out_s.mul_add_shifted(&sz, &sz, 10, 2.5, Sign::Minus);
+    out_s.mul_add(&sy, &sz);
+    let mut out = vec![Complex::ZERO; len];
+    plan.invert(out_s, &mut out);
+
+    let mut want = vec![Complex::ZERO; len];
+    for (k, c) in naive_conv(&x, &y, None).into_iter().enumerate() {
+        want[k] += c;
+    }
+    for (k, c) in naive_conv(&z, &z, None).into_iter().enumerate() {
+        want[k + 10] -= c.scale(2.5);
+    }
+    for (k, c) in naive_conv(&y, &z, None).into_iter().enumerate() {
+        want[k] += c;
+    }
+    assert!(rel_err(&out, &want) < 1e-11);
+    println!("SpectrumPlan: batch of three shifted/scaled signed terms");
+    Ok(())
+}
+
+fn products_of_spectra() -> Result<(), FftError> {
+    fn mul_via_storage<'a>(
+        plan: &'a SpectrumPlan<'_>,
+        x: &[Complex],
+        y: &[Complex],
+        [a, b]: [impl SpectrumStorage<'a>; 2],
+        out: &mut [Complex],
+    ) {
+        let mut s: Spectrum<'a> = plan.forward(x, a);
+        let sy = plan.forward(y, b);
+        s.mul_assign(&sy);
+        s.square();
+        plan.invert(s, out);
+    }
+    let (x, y) = (cvec(30, 8), cvec(20, 9));
+    let len = 2 * (x.len() + y.len() - 1) - 1;
+    let plan = SpectrumPlan::new(len, &Tuning::default())?;
+    let w = plan.spectrum_len();
+    let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+    let mut out = vec![Complex::ZERO; len];
+    mul_via_storage(&plan, &x, &y, [&mut a, &mut b], &mut out);
+    let xy = naive_conv(&x, &y, None);
+    let want = naive_conv(&xy, &xy, None);
+    assert!(rel_err(&out, &want) < 1e-11);
+    println!("Spectrum: mul_assign and square in place");
+    Ok(())
+}
+
+fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), FftError> {
+    let t = Tuning::preset(1);
+    let mut tables = vec![0u64; Product::table_len(a.len(), b.len(), &t)?];
+    let prod = Product::new_in(a.len(), b.len(), &mut tables, &t)?;
+    let mut out = vec![0u64; a.len() + b.len()];
+    prod.mul(a, b, &mut out, &mut vec![0u64; prod.scratch_len()]);
+    assert_eq!(out, schoolbook(a, b));
+
+    let (cx, cy) = (cvec(64, 10), cvec(48, 11));
+    let shape = Shape::Linear { a: cx.len(), b: cy.len() };
+    let mut ctw = vec![Complex::ZERO; Convolution::table_len(shape)?];
+    let conv = Convolution::new_in(shape, &mut ctw, &t)?;
+    let mut cout = vec![Complex::ZERO; conv.len()];
+    conv.mul(&cx, &cy, &mut cout, &mut vec![Complex::ZERO; conv.scratch_len()]);
+    assert!(rel_err(&cout, &naive_conv(&cx, &cy, None)) < 1e-11);
+
+    let len = cx.len() + cy.len() - 1;
+    let mut stw = vec![Complex::ZERO; SpectrumPlan::table_len(len)?];
+    let plan = SpectrumPlan::new_in(len, &mut stw, &t)?;
+    let (mut sa, mut sb) = (vec![Complex::ZERO; plan.spectrum_len()], vec![Complex::ZERO; plan.spectrum_len()]);
+    let mut sp = plan.forward(&cx, &mut sa);
+    sp.mul_assign(&plan.forward(&cy, &mut sb));
+    let mut sout = vec![Complex::ZERO; len];
+    plan.invert(sp, &mut sout);
+    assert_eq!(sout, cout);
+    println!("Lent tables: Product, Convolution, and SpectrumPlan");
+    Ok(())
+}
+
+#[repr(C)]
+struct Words<const N: usize, const K: usize, const E: usize> {
+    rows: [[u64; N]; K],
+    extra: [u64; E],
+}
+
+impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
+    const fn new() -> Self {
+        Words { rows: [[0; N]; K], extra: [0; E] }
+    }
+    fn words(&mut self) -> &mut [u64] {
+        unsafe { core::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), K * N + E) }
+    }
+}
+
+fn on_the_stack<const N: usize>() -> Result<(), FftError> {
+    let a: [u64; N] = core::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let b: [u64; N] = core::array::from_fn(|i| !(i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
+    let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut out = [[0u64; N]; 2];
+    let prod = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
+    prod.mul(&a, &b, out.as_flattened_mut(), scratch.words());
+    assert_eq!(out.as_flattened(), schoolbook(&a, &b));
+    println!("Product on the stack: {N} by {N} limbs");
+    Ok(())
+}
+
+fn middle_product() -> Result<(), FftError> {
+    let s = 100;
+    let (long, short) = (cvec(2 * s - 1, 12), cvec(s, 13));
+    let plan = SpectrumPlan::new(2 * s + 1, &Tuning::default())?;
+    let w = plan.spectrum_len();
+    let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+    let mut p = plan.forward(&long, &mut a);
+    p.mul_assign(&plan.forward(&short, &mut b));
+    let (from, len) = (s - 2, s + 2);
+    let mut band = vec![Complex::ZERO; len];
+    plan.invert_band(p, from, &mut band);
+    let full = naive_conv(&long, &short, None);
+    assert!(rel_err(&band, &full[from..from + len]) < 1e-11);
+    println!("SpectrumPlan: middle product band [{from}..{})", from + len);
+    Ok(())
+}
+
+fn refusals() {
+    let t = Tuning::default();
+    assert_eq!(Convolution::new(Shape::Cyclic { n: 15 }, &t).unwrap_err(), FftError::NotASize { n: 15 });
+    let past = Product::new(usize::MAX / 2, usize::MAX / 2, &t).unwrap_err();
+    println!("Refusal example: {past}");
+}
+
+fn limbs(len: usize, seed: u64) -> Vec<u64> {
+    let mut s = seed;
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        })
+        .collect()
+}
+
+fn cvec(len: usize, seed: u64) -> Vec<Complex> {
+    limbs(len, seed)
+        .into_iter()
+        .map(|w| Complex::new(((w >> 48) as i16 as f64) * 0.01, (((w >> 32) & 0xFFFF) as i16 as f64) * 0.01))
+        .collect()
+}
+
+fn schoolbook(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = vec![0u64; a.len() + b.len()];
+    for (i, &x) in a.iter().enumerate() {
+        let mut carry = 0u128;
+        for (j, &y) in b.iter().enumerate() {
+            let t = x as u128 * y as u128 + out[i + j] as u128 + carry;
+            out[i + j] = t as u64;
+            carry = t >> 64;
+        }
+        out[i + b.len()] = carry as u64;
+    }
+    out
+}
+
+fn naive_conv(a: &[Complex], b: &[Complex], cyclic: Option<usize>) -> Vec<Complex> {
+    let len = cyclic.unwrap_or((a.len() + b.len()).saturating_sub(1));
+    let mut out = vec![Complex::ZERO; len];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            let k = cyclic.map_or(i + j, |n| (i + j) % n);
+            out[k] += x * y;
+        }
+    }
+    out
+}
+
+fn rel_err(a: &[Complex], b: &[Complex]) -> f64 {
+    let diff = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| ((x.re - y.re).powi(2) + (x.im - y.im).powi(2)).sqrt())
+        .fold(0.0f64, f64::max);
+    let norm = b
+        .iter()
+        .map(|x| (x.re * x.re + x.im * x.im).sqrt())
+        .fold(1.0f64, f64::max);
+    diff / norm
+}
