@@ -227,7 +227,7 @@ fn middle_product() -> Result<(), FftError> {
 
 fn refusals() {
     let t = Tuning::default();
-    assert_eq!(Convolution::new(Shape::Cyclic { n: 15 }, &t).unwrap_err(), FftError::NotASize { n: 15 });
+    assert_eq!(Convolution::new(Shape::Cyclic { n: 11 }, &t).unwrap_err(), FftError::NotASize { n: 11 });
     let past = Product::new(usize::MAX / 2, usize::MAX / 2, &t).unwrap_err();
     println!("Refusal example: {past}");
 }

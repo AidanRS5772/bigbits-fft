@@ -6,8 +6,8 @@ use super::simd::{by_arch, cmul, unit_root, Complex, Lanes};
 use super::size::{
     find_fft_size, size_parts, FftError, COMPLEX_SPECTRUM_LINE, COMPLEX_TABLE_LINE, FFT_ODD_PARTS,
 };
-use super::transform::{scale_complex_slice, transform, turned_bits, BLOCK_RESIDUES};
-use super::twiddles::{with_tables, FftBackward, FftForward, SliceFftTwiddles};
+use super::transform::{transform, turned_bits, BLOCK_RESIDUES};
+use super::twiddles::{scale_complex_on, with_tables, FftBackward, FftForward, SliceFftTwiddles};
 use super::Tuning;
 
 /// Whether a term adds to or subtracts from a spectrum accumulator.
@@ -53,18 +53,23 @@ pub struct SpectrumPlan<'t> {
     tuning: Tuning,
 }
 
+// The transform size for spectra of at least `min_len` coefficients.
+fn plan_size(min_len: usize) -> Result<usize, FftError> {
+    find_fft_size(min_len.max(1)).ok_or(FftError::TooLarge { len: min_len })
+}
+
 impl SpectrumPlan<'static> {
     /// Plan spectra spanning at least `min_len` coefficients on the process's cached twiddle tables
     /// (`std` feature; without `std`, use [`SpectrumPlan::new_in`]).
     #[cfg(feature = "std")]
     pub fn new(min_len: usize, tuning: &Tuning) -> Result<Self, FftError> {
-        let size = find_fft_size(min_len.max(1)).ok_or(FftError::TooLarge { len: min_len })?;
+        let size = plan_size(min_len)?;
         Ok(SpectrumPlan { size, min_len, lent: None, tuning: *tuning })
     }
 
     /// The `Complex` entries of twiddle tables [`new_in`](SpectrumPlan::new_in) requires for `min_len`.
     pub fn table_len(min_len: usize) -> Result<usize, FftError> {
-        let size = find_fft_size(min_len.max(1)).ok_or(FftError::TooLarge { len: min_len })?;
+        let size = plan_size(min_len)?;
         Ok(size.saturating_sub(1))
     }
 
@@ -88,7 +93,7 @@ impl<'t> SpectrumPlan<'t> {
     /// [`table_len`](SpectrumPlan::table_len) `Complex` entries, which need not be zeroed). Never
     /// touches the process cache and allocates nothing. Panics if `tables` is too short.
     pub fn new_in(min_len: usize, tables: &'t mut [Complex], tuning: &Tuning) -> Result<Self, FftError> {
-        let size = find_fft_size(min_len.max(1)).ok_or(FftError::TooLarge { len: min_len })?;
+        let size = plan_size(min_len)?;
         let lent = Some(SliceFftTwiddles::build(size, tables));
         Ok(SpectrumPlan { size, min_len, lent, tuning: *tuning })
     }
@@ -118,13 +123,13 @@ impl<'t> SpectrumPlan<'t> {
                 transform::<FftForward>(words, tw, &self.tuning);
             });
         }
-        Spectrum { plan: self, points: words, reach: x.len(), fresh: x.is_empty() }
+        Spectrum { plan: self, points: words, reach: x.len() }
     }
 
     /// An empty accumulator spectrum in `storage`: touches no memory until its first term.
     pub fn zeroed<'a>(&'a self, storage: impl SpectrumStorage<'a>) -> Spectrum<'a> {
         let words = self.slice_storage(storage.points());
-        Spectrum { plan: self, points: words, reach: 0, fresh: true }
+        Spectrum { plan: self, points: words, reach: 0 }
     }
 
     /// Invert `s` into `out` (at most [`len`](Self::len) elements, starting from coefficient 0).
@@ -140,12 +145,12 @@ impl<'t> SpectrumPlan<'t> {
         assert!(s.plan.size == self.size, "a spectrum inverted by another plan than its own");
         assert!(from + len <= self.min_len, "coefficients {from} to {} are past the plan's {}", from + len, self.min_len);
         assert!(
-            s.fresh || from + self.min_len >= s.reach,
+            from + self.min_len >= s.reach,
             "coefficients from {from} take what wraps from {} on, and a term reaches {}",
             from + self.min_len,
             s.reach
         );
-        if s.fresh || len == 0 {
+        if s.fresh() || len == 0 {
             out.fill(Complex::ZERO);
             return;
         }
@@ -153,8 +158,10 @@ impl<'t> SpectrumPlan<'t> {
         with_tables!(self.lent, self.size, |tw| {
             transform::<FftBackward>(points, tw, &self.tuning);
         });
-        scale_complex_slice(points, self.size);
-        out.copy_from_slice(&points[from..from + len]);
+        let inv = 1.0 / self.size as f64;
+        for (o, p) in out.iter_mut().zip(&points[from..from + len]) {
+            *o = p.scale(inv);
+        }
     }
 
     fn slice_storage<'a>(&self, storage: &'a mut [Complex]) -> &'a mut [Complex] {
@@ -201,17 +208,22 @@ impl<'a, T: storage::Lent<'a>> SpectrumStorage<'a> for T {}
 pub struct Spectrum<'a> {
     plan: &'a SpectrumPlan<'a>,
     points: &'a mut [Complex],
+    // One past the highest coefficient a term can reach; 0 for a zero spectrum, whose points are
+    // stale and overwritten by its next accumulation.
     reach: usize,
-    fresh: bool,
 }
 
 impl core::fmt::Debug for Spectrum<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Spectrum {{ size: {}, reach: {}, fresh: {} }}", self.plan.size, self.reach, self.fresh)
+        write!(f, "Spectrum {{ size: {}, reach: {}, fresh: {} }}", self.plan.size, self.reach, self.fresh())
     }
 }
 
 impl Spectrum<'_> {
+    fn fresh(&self) -> bool {
+        self.reach == 0
+    }
+
     /// `self += x * y`.
     pub fn mul_add(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>) {
         self.mul_add_shifted(x, y, 0, 1.0, Sign::Plus);
@@ -222,7 +234,7 @@ impl Spectrum<'_> {
     pub fn mul_add_shifted(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>, shift: usize, scale: f64, sign: Sign) {
         self.same(x);
         self.same(y);
-        if x.fresh || y.fresh || scale == 0.0 {
+        if x.fresh() || y.fresh() || scale == 0.0 {
             return;
         }
         let signed_scale = match sign {
@@ -232,7 +244,7 @@ impl Spectrum<'_> {
         let n = self.plan.size;
         let d = shift % n;
         let reach = (x.reach + y.reach - 1).saturating_add(shift);
-        let fresh = self.fresh;
+        let fresh = self.fresh();
         if d == 0 {
             if fresh {
                 add_plain::<true>(self.points, x.points, y.points, signed_scale);
@@ -247,18 +259,16 @@ impl Spectrum<'_> {
                 add_shifted::<false>(self.points, x.points, y.points, d, signed_scale, run);
             }
         }
-        self.reach = if fresh { reach } else { self.reach.max(reach) };
-        self.fresh = false;
+        self.reach = self.reach.max(reach);
     }
 
     /// `self = self * y` (pointwise product in the spectrum = cyclic convolution).
     pub fn mul_assign(&mut self, y: &Spectrum<'_>) {
         self.same(y);
-        if self.fresh {
+        if self.fresh() {
             return;
         }
-        if y.fresh {
-            self.fresh = true;
+        if y.fresh() {
             self.reach = 0;
             return;
         }
@@ -268,7 +278,7 @@ impl Spectrum<'_> {
 
     /// `self = self^2` (pointwise square in the spectrum).
     pub fn square(&mut self) {
-        if !self.fresh {
+        if !self.fresh() {
             pointwise_run::<false, true>(self.points, &[], 1.0);
             self.reach = 2 * self.reach - 1;
         }
@@ -348,22 +358,15 @@ unsafe fn add_shifted_with_buf_on<V: Lanes, const FRESH: bool>(
     for (l, slot) in t_run[..head].iter_mut().enumerate() {
         *slot = unit_root(d.wrapping_mul(turned_bits(l, r)) & r_mask, run);
     }
-    let ptr = t_run.as_mut_ptr();
     if run > head {
-        debug_assert!(head == 16 && run.is_multiple_of(16) && head.is_multiple_of(V::N));
-        let mut base = head;
-        while base < run {
-            let anchor = unit_root(d.wrapping_mul(turned_bits(base, r)) & r_mask, run);
-            let a = (V::splat(anchor.re), V::splat(anchor.im));
-            let mut i = 0;
-            while i < head {
-                let (yr, yi) = cmul(V::load_complex(ptr.add(i)), a);
-                V::store_complex(ptr.add(base + i), yr, yi);
-                i += V::N;
-            }
-            base += head;
+        debug_assert!(head == 16 && run.is_multiple_of(16));
+        let (first, rest) = t_run.split_at_mut(head);
+        for (k, block) in rest.chunks_exact_mut(head).enumerate() {
+            let anchor = unit_root(d.wrapping_mul(turned_bits(head * (k + 1), r)) & r_mask, run);
+            scale_complex_on::<V>(first, block, anchor);
         }
     }
+    let ptr = t_run.as_mut_ptr();
     let whole = run - run % V::N;
     let df = ptr as *mut f64;
     let mut i = 0;
@@ -442,7 +445,7 @@ fn add_shifted<const FRESH: bool>(
     let n = acc.len();
     let (part, twos) = size_parts(n).expect("valid transform size");
     let core = 1usize << twos;
-    let run = twist_run.min(MAX_TWIST_RUN).min(core);
+    let run = twist_run.min(core);
     if run <= 256 {
         let mut buf = [Complex::ZERO; 256];
         add_shifted_with_buf::<FRESH>(acc, x, y, d, scale, part, twos, &mut buf[..run]);

@@ -281,6 +281,7 @@ fn test_large_roundtrip_and_depth_first() {
         4096, 8192, 16384, 65536,
         3 * 2048, 5 * 2048, 7 * 2048, 9 * 2048,
         5 * 4096, 7 * 4096, 9 * 4096,
+        15 * 2048, 21 * 1024, 25 * 1024, 27 * 1024, 45 * 1024,
     ];
     let tunings = [
         Tuning::default(),
@@ -447,7 +448,7 @@ fn test_large_products_in_release() {
     }
     let t = Tuning::default();
     // Covers every odd part at BigBits's target scale, up to the 16-bit FFT limit (65,533 limbs).
-    for n in [4096usize, 12_000, 16_384, 32_768, 49_152, 65_533] {
+    for n in [4096usize, 10_700, 12_000, 12_700, 13_500, 15_000, 16_384, 23_000, 32_768, 49_152, 65_533] {
         let prod = Product::new(n, n, &t).unwrap();
         let mut scratch = vec![0u64; prod.scratch_len()];
         let mut out = vec![0u64; 2 * n];
@@ -522,7 +523,7 @@ fn test_convolutions_match_naive() {
     assert!(empty.is_empty() && empty.scratch_len() == 0);
     empty.mul(&[], &complex_vec(5, 1), &mut [], &mut []);
 
-    for bad in [0usize, 11, 13, 15, 21, 25, 27, 45] {
+    for bad in [0usize, 11, 13, 33, 35, 49, 63, 75, 81] {
         assert_eq!(Convolution::new(Shape::Cyclic { n: bad }, &t).unwrap_err(), FftError::NotASize { n: bad });
     }
     assert!(matches!(Convolution::new(Shape::Linear { a: usize::MAX, b: usize::MAX }, &t), Err(FftError::TooLarge { .. })));

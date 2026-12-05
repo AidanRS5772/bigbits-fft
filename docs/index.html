@@ -1,0 +1,1095 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>bigbits-fft — Architecture &amp; Public API Guide</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <!-- Mobile Header -->
+  <header class="mobile-bar">
+    <div class="mobile-brand">
+      <button id="menu-toggle" class="icon-btn" aria-label="Toggle navigation" title="Menu">&#9776;</button>
+      <span>bigbits-fft</span>
+    </div>
+    <button id="theme-toggle-mobile" class="icon-btn" aria-label="Toggle color theme" title="Toggle theme">&#9788;</button>
+  </header>
+
+  <div class="app-shell">
+    <!-- Persistent Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark">FFT</div>
+          <div class="brand-text">
+            <span class="brand-name">bigbits-fft</span>
+            <span class="brand-sub">v0.1.0 &middot; Architecture &amp; API</span>
+          </div>
+        </div>
+        <button id="theme-toggle" class="icon-btn" aria-label="Toggle color theme" title="Toggle light / dark mode">&#9788;</button>
+      </div>
+
+      <div class="sidebar-search">
+        <span class="search-icon">&#128269;</span>
+        <input id="search-input" type="search" placeholder="Jump to symbol, system, file..." autocomplete="off" />
+        <div id="search-results" class="search-results" role="listbox"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="nav-group-label">Overview</div>
+        <a class="nav-link active" href="#overview"><span class="nav-dot cyan"></span>System-to-API Map</a>
+        <a class="nav-link" href="#public-api"><span class="nav-dot blue"></span>The 10 Public Names</a>
+        <a class="nav-link" href="#pipelines"><span class="nav-dot emerald"></span>API Execution Tracer</a>
+
+        <div class="nav-group-label">Core Internal Systems</div>
+        <a class="nav-link" href="#sizing"><span class="nav-dot amber"></span>Sizing &amp; Const Bounds</a>
+        <a class="nav-link" href="#transform"><span class="nav-dot cyan"></span>DIF/DIT Transform Engine</a>
+        <a class="nav-link" href="#algorithms"><span class="nav-dot emerald"></span>Specialized Algorithms</a>
+        <a class="nav-link" href="#twiddles"><span class="nav-dot rose"></span>Twiddles &amp; Table Cache</a>
+        <a class="nav-link" href="#simd"><span class="nav-dot violet"></span>SIMD Lanes &amp; Dispatch</a>
+
+        <div class="nav-group-label">Operations &amp; Proof</div>
+        <a class="nav-link" href="#tuning-nostd"><span class="nav-dot blue"></span>Tuning, Stack &amp; no_std</a>
+        <a class="nav-link" href="#performance"><span class="nav-dot amber"></span>Performance &amp; Verification</a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span>Zero runtime deps</span>
+        <span class="badge-mini">#![no_std]</span>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main">
+      <div class="content-wrap">
+
+        <!-- ================================================================
+             SECTION 1: HERO & SYSTEM-TO-API ARCHITECTURE MAP
+             ================================================================ -->
+        <section id="overview" class="doc-section">
+          <div class="hero-card">
+            <div class="section-kicker">SIMD-Accelerated Double-Precision FFT Engine</div>
+            <h1>How <code>bigbits-fft</code> Works &amp; Drives Its Public API</h1>
+            <p class="lead">
+              Built alongside <code>bigbits-ntt</code> to replace <code>rustfft</code> in BigBits,
+              <code>bigbits-fft</code> is a zero-dependency, <code>#![no_std]</code> double-precision
+              (<code>f64</code>) FFT crate organized around a <strong>two-level plan API</strong>.
+              Every plan validates its geometry up front, keeps transforms in <strong>stages' order</strong>
+              with zero bit-reversal passes, and executes entirely inside caller-lent memory.
+            </p>
+
+            <div class="metric-strip">
+              <div class="metric-box">
+                <div class="metric-val cyan">10</div>
+                <div class="metric-label">Public API names total</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-val emerald">0</div>
+                <div class="metric-label">Runtime dependencies</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-val amber">o &times; 2<sup>k</sup></div>
+                <div class="metric-label">10 odd parts (1..45)</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-val violet">1 / 2 / 4 / 8</div>
+                <div class="metric-label">f64 SIMD lanes</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-val rose">0</div>
+                <div class="metric-label">Reordering passes in plans</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Interactive Crate Architecture Map</div>
+              <div>
+                <span class="pill cyan">Click any API name or subsystem to trace dependencies</span>
+                <button id="arch-reset" class="btn" style="margin-left:8px;">Reset</button>
+              </div>
+            </div>
+
+            <div class="arch-grid">
+              <div class="arch-layers">
+                <!-- Public API Band -->
+                <div class="arch-band">
+                  <div class="arch-band-head">
+                    <span>Public API Surface &mdash; 10 Exported Names (<code>src/lib.rs</code>)</span>
+                    <span>Two-Level Plan Model</span>
+                  </div>
+                  <div class="arch-nodes" id="arch-api-nodes">
+                    <button class="arch-node" data-node="api-product" data-accent="amber">
+                      <span>Product&lt;'t&gt;</span>
+                      <small>Level 1 &middot; u64 limbs</small>
+                    </button>
+                    <button class="arch-node" data-node="api-convolution" data-accent="cyan">
+                      <span>Convolution&lt;'t&gt;</span>
+                      <small>Level 2 &middot; Complex conv</small>
+                    </button>
+                    <button class="arch-node" data-node="api-shape" data-accent="cyan">
+                      <span>Shape</span>
+                      <small>Linear | Cyclic</small>
+                    </button>
+                    <button class="arch-node" data-node="api-spectrum-plan" data-accent="emerald">
+                      <span>SpectrumPlan&lt;'t&gt;</span>
+                      <small>Level 2 &middot; Reusable spectra</small>
+                    </button>
+                    <button class="arch-node" data-node="api-spectrum" data-accent="emerald">
+                      <span>Spectrum&lt;'a&gt;</span>
+                      <small>Stages'-order buffer</small>
+                    </button>
+                    <button class="arch-node" data-node="api-storage" data-accent="emerald">
+                      <span>SpectrumStorage</span>
+                      <small>Sealed lent buffer</small>
+                    </button>
+                    <button class="arch-node" data-node="api-sign" data-accent="emerald">
+                      <span>Sign</span>
+                      <small>Plus | Minus</small>
+                    </button>
+                    <button class="arch-node" data-node="api-complex" data-accent="violet">
+                      <span>Complex</span>
+                      <small>#[repr(C)] f64 pair</small>
+                    </button>
+                    <button class="arch-node" data-node="api-tuning" data-accent="rose">
+                      <span>Tuning</span>
+                      <small>Speed-only knobs</small>
+                    </button>
+                    <button class="arch-node" data-node="api-error" data-accent="rose">
+                      <span>FftError</span>
+                      <small>TooLarge | NotASize</small>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="arch-arrow-row">
+                  <span>&#8595; Plan geometry &amp; bounds</span>
+                  <span>&#8595; Tables (cached / lent)</span>
+                  <span>&#8595; Stages'-order kernels</span>
+                </div>
+
+                <!-- Level-Specific Kernels Band -->
+                <div class="arch-band">
+                  <div class="arch-band-head">
+                    <span>Domain Kernels &mdash; How Each Level Specializes the Core</span>
+                    <span>src/{product,convolution,spectrum}.rs</span>
+                  </div>
+                  <div class="arch-nodes" id="arch-kernel-nodes">
+                    <button class="arch-node" data-node="sys-product" data-accent="amber">
+                      <span>Real-FFT &amp; Balanced Digits</span>
+                      <small>src/product.rs</small>
+                    </button>
+                    <button class="arch-node" data-node="sys-conv" data-accent="cyan">
+                      <span>Pointwise &amp; Padded Load</span>
+                      <small>src/convolution.rs</small>
+                    </button>
+                    <button class="arch-node" data-node="sys-spectrum" data-accent="emerald">
+                      <span>Shifted Twist &amp; Band Invert</span>
+                      <small>src/spectrum.rs</small>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="arch-arrow-row">
+                  <span>&#8595; Shared Core Engine</span>
+                  <span>&#8595; Vector Hardware Abstraction</span>
+                </div>
+
+                <!-- Core Internal Systems Band -->
+                <div class="arch-band">
+                  <div class="arch-band-head">
+                    <span>Core Internal Subsystems</span>
+                    <span>Shared across every public plan</span>
+                  </div>
+                  <div class="arch-nodes" id="arch-core-nodes">
+                    <button class="arch-node" data-node="sys-size" data-accent="amber">
+                      <span>Size Planner &amp; Const Proofs</span>
+                      <small>src/size.rs</small>
+                    </button>
+                    <button class="arch-node" data-node="sys-twiddles" data-accent="rose">
+                      <span>Twiddles &amp; RwLock Cache</span>
+                      <small>src/twiddles.rs</small>
+                    </button>
+                    <button class="arch-node" data-node="sys-transform" data-accent="cyan">
+                      <span>DIF / DIT Transform Core</span>
+                      <small>src/transform.rs</small>
+                    </button>
+                    <button class="arch-node" data-node="sys-simd" data-accent="violet">
+                      <span>Lanes, Core Math &amp; CPUID</span>
+                      <small>src/simd.rs</small>
+                    </button>
+                    <button class="arch-node" data-node="sys-preset" data-accent="rose">
+                      <span>Target Presets</span>
+                      <small>src/preset.rs</small>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Live Inspector Panel -->
+              <div id="arch-inspector" class="arch-inspector">
+                <!-- Populated by app.js -->
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <div class="panel" style="margin-bottom:0;">
+              <span class="pill amber">Invariant 1</span>
+              <h3>Plan Once, Lend Every Buffer</h3>
+              <p style="margin:6px 0 0;color:var(--text-muted);font-size:13.5px;">
+                Constructors (<code>new</code> / <code>new_in</code>) validate sizes and return
+                <code>Result&lt;_, FftError&gt;</code>. Execution methods (<code>mul</code>, <code>sqr</code>,
+                <code>forward</code>, <code>invert</code>) never allocate and operate strictly inside caller-lent slices.
+              </p>
+            </div>
+            <div class="panel" style="margin-bottom:0;">
+              <span class="pill cyan">Invariant 2</span>
+              <h3>Zero Bit-Reversal in Plans</h3>
+              <p style="margin:6px 0 0;color:var(--text-muted);font-size:13.5px;">
+                Forward DIF outputs <em>stages' order</em>; backward DIT is its exact conjugate transpose
+                using <code>cmul_conj</code> on the same root table. Pointwise products, real-FFT recombination,
+                and cyclic phase shifts all run directly in stages' order.
+              </p>
+            </div>
+            <div class="panel" style="margin-bottom:0;">
+              <span class="pill emerald">Invariant 3</span>
+              <h3>Compile-Time Proved Bounds</h3>
+              <p style="margin:6px 0 0;color:var(--text-muted);font-size:13.5px;">
+                Every buffer has a <code>const</code> linear bound (<code>SLOPE * N + EXTRA</code>) proved
+                at compile time in <code>src/size.rs</code> across every reachable transform size up to
+                <code>usize::MAX</code>, enabling stack-allocated <code>#![no_std]</code> callers.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 2: PUBLIC API EXPLORER (THE 10 NAMES)
+             ================================================================ -->
+        <section id="public-api" class="doc-section">
+          <div class="section-kicker">Public Interface &middot; src/lib.rs</div>
+          <h2>The 10 Public Names &amp; How They Wire Into the Crate</h2>
+          <p class="section-intro">
+            The crate deliberately caps its exported surface to exactly 10 types and enums (mirroring
+            <code>bigbits-ntt</code>). Low-level transforms, reorderings, and raw diagnostics remain hidden
+            under <code>#[doc(hidden)] pub mod dev</code> for benchmarks and tests.
+          </p>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="tabs" id="api-tabs" role="tablist">
+                <button class="tab-btn active" data-api-tab="level1" data-color="amber">Level 1: Product</button>
+                <button class="tab-btn" data-api-tab="level2-conv" data-color="cyan">Level 2: Convolution &amp; Shape</button>
+                <button class="tab-btn" data-api-tab="level2-spec" data-color="emerald">Level 2: Spectra &amp; Storage</button>
+                <button class="tab-btn" data-api-tab="shared" data-color="violet">Shared: Complex, Tuning, FftError</button>
+              </div>
+              <span class="pill">Error vs Panic Contract: bad size &rarr; Err; bad buffer/plan &rarr; panic!</span>
+            </div>
+
+            <div id="api-tab-content">
+              <!-- Rendered dynamically by app.js for crisp copyable code & system wiring -->
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 3: INTERACTIVE END-TO-END PIPELINE TRACER
+             ================================================================ -->
+        <section id="pipelines" class="doc-section">
+          <div class="section-kicker emerald">Data Flow &amp; Buffer Lifecycle</div>
+          <h2>End-to-End API Execution Tracer</h2>
+          <p class="section-intro">
+            Select any public operation below and step through the exact sequence of internal subsystems,
+            buffer views, and mathematical representations it traverses from caller input to output.
+          </p>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="tabs" id="pipeline-tabs">
+                <button class="tab-btn active" data-pipe="product-mul" data-color="amber">Product::mul</button>
+                <button class="tab-btn" data-pipe="product-sqr" data-color="amber">Product::sqr</button>
+                <button class="tab-btn" data-pipe="conv-linear" data-color="cyan">Convolution (Linear &amp; Cyclic)</button>
+                <button class="tab-btn" data-pipe="spectrum-batch" data-color="emerald">SpectrumPlan Batch + Middle Product</button>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button id="pipe-prev" class="btn">&larr; Prev</button>
+                <button id="pipe-next" class="btn primary">Next Step &rarr;</button>
+              </div>
+            </div>
+
+            <div id="pipeline-track" class="pipeline-track"></div>
+            <div id="pipeline-detail" class="pipe-detail"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 4: SYSTEM 1 — SIZE PLANNER & CONST BOUNDS
+             ================================================================ -->
+        <section id="sizing" class="doc-section">
+          <div class="section-kicker amber">Internal System 1 &middot; src/size.rs</div>
+          <h2>Smooth Size Planning &amp; Compile-Time Linear Bounds</h2>
+          <p class="section-intro">
+            Pure power-of-two FFTs suffer up to 2&times; oversizing penalties right past a power of two.
+            <code>bigbits-fft</code> solves this by supporting transform sizes of the form
+            <code>n = o &middot; 2<sup>k</sup></code> with 10 smooth odd parts
+            <code>FFT_ODD_PARTS = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45]</code> &mdash; at most
+            <code>MAX_STAGES = 3</code> outer radix-7/5/3 stages above a power-of-two radix-4/2 core.
+          </p>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Interactive Plan, Stage Factorization &amp; Buffer Calculator</div>
+              <div class="tabs" id="calc-mode-tabs">
+                <button class="tab-btn active" data-calc-mode="product" data-color="amber">Product (u64 limbs)</button>
+                <button class="tab-btn" data-calc-mode="conv-linear" data-color="cyan">Convolution::Linear</button>
+                <button class="tab-btn" data-calc-mode="conv-cyclic" data-color="cyan">Convolution::Cyclic</button>
+                <button class="tab-btn" data-calc-mode="spectrum" data-color="emerald">SpectrumPlan</button>
+              </div>
+            </div>
+
+            <div class="control-row" id="calc-controls">
+              <div class="field" id="calc-field-a">
+                <label><span id="calc-label-a">len_a (limbs)</span> <span id="calc-val-a" style="color:var(--cyan);">500</span></label>
+                <input id="calc-input-a" type="number" min="0" max="1000000" value="500" />
+                <input id="calc-slider-a" type="range" min="1" max="16384" value="500" />
+              </div>
+              <div class="field" id="calc-field-b">
+                <label><span id="calc-label-b">len_b (limbs)</span> <span id="calc-val-b" style="color:var(--cyan);">350</span></label>
+                <input id="calc-input-b" type="number" min="0" max="1000000" value="350" />
+                <input id="calc-slider-b" type="range" min="1" max="16384" value="350" />
+              </div>
+              <div class="field">
+                <label>SIMD Backend (for core layout)</label>
+                <select id="calc-arch">
+                  <option value="neon">AArch64 NEON (2 lanes, TOP_RADIX8)</option>
+                  <option value="avx2">x86-64 AVX2+FMA (4 lanes)</option>
+                  <option value="avx512">x86-64 AVX-512F (8 lanes, TOP_RADIX8)</option>
+                  <option value="wasm">Wasm simd128 (2 lanes)</option>
+                  <option value="scalar">Scalar f64 (1 lane)</option>
+                </select>
+              </div>
+              <div class="field" style="min-width:auto;">
+                <label>Quick presets</label>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="btn calc-preset" data-a="128" data-b="128">128&times;128</button>
+                  <button class="btn calc-preset" data-a="500" data-b="350">500&times;350</button>
+                  <button class="btn calc-preset" data-a="2048" data-b="2048">2048&times;2048</button>
+                  <button class="btn calc-preset" data-a="10000" data-b="10000">10k&times;10k</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="calc-summary" class="calc-summary"></div>
+
+            <h4 style="margin-top:4px;">Exact Stage Factorization (<code>stages(n)</code> + <code>core_split(core)</code>)</h4>
+            <div id="calc-stages" class="stage-chain"></div>
+
+            <div class="grid-2" style="margin-top:14px;">
+              <div>
+                <h4 style="margin-top:0;">Exact Requirement vs Compile-Time <code>SLOPE * N + EXTRA</code> Bound</h4>
+                <div id="calc-bounds-bars"></div>
+              </div>
+              <div>
+                <h4 style="margin-top:0;">Plan Reuse (<code>takes</code>) &amp; Smooth-Size Savings</h4>
+                <div id="calc-reuse-box" class="callout" style="margin-top:6px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Compile-Time Proved Linear Buffer Bounds (<code>src/size.rs</code>)</div>
+              <span class="pill amber">Proved by <code>const _: () = { ... }</code> across every valid size &amp; size + 1</span>
+            </div>
+            <div style="overflow-x:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Public Plan</th>
+                    <th>Buffer</th>
+                    <th>Element Type</th>
+                    <th>Exact Formula</th>
+                    <th>Constants</th>
+                    <th class="num-col">Upper Bound (N by N)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>Product</code></td>
+                    <td><code>tables</code></td>
+                    <td><code>u64</code></td>
+                    <td><code>2 * ((m - 1) + recombine_tw_len(m))</code></td>
+                    <td><code>TABLE_SLOPE</code>, <code>TABLE_EXTRA</code></td>
+                    <td class="num-col"><code>14 N + 0</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>Product</code></td>
+                    <td><code>scratch</code></td>
+                    <td><code>u64</code></td>
+                    <td><code>2 * digits</code> (= <code>2 * m</code> Complex)</td>
+                    <td><code>SCRATCH_SLOPE</code>, <code>SCRATCH_EXTRA</code></td>
+                    <td class="num-col"><code>20 N + 0</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>Convolution</code></td>
+                    <td><code>tables</code></td>
+                    <td><code>Complex</code></td>
+                    <td><code>size.saturating_sub(1)</code></td>
+                    <td><code>TABLE_SLOPE</code>, <code>TABLE_EXTRA</code></td>
+                    <td class="num-col"><code>4 N + 0</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>Convolution</code></td>
+                    <td><code>scratch</code></td>
+                    <td><code>Complex</code></td>
+                    <td><code>2 * size</code></td>
+                    <td><code>SCRATCH_SLOPE</code>, <code>SCRATCH_EXTRA</code></td>
+                    <td class="num-col"><code>6 N + 0</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>SpectrumPlan</code></td>
+                    <td><code>tables</code></td>
+                    <td><code>Complex</code></td>
+                    <td><code>size.saturating_sub(1)</code></td>
+                    <td><code>TABLE_SLOPE</code>, <code>TABLE_EXTRA</code></td>
+                    <td class="num-col"><code>4 N + 0</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>SpectrumPlan</code></td>
+                    <td><code>spectrum</code></td>
+                    <td><code>Complex</code></td>
+                    <td><code>size</code> (at least 1 when <code>min_len == 0</code>)</td>
+                    <td><code>SPECTRUM_SLOPE</code>, <code>SPECTRUM_EXTRA</code></td>
+                    <td class="num-col"><code>4 N + 1</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p style="margin:12px 0 0;font-size:13px;color:var(--text-muted);">
+              <strong>Why are every <code>*_SLOPE</code> constants even?</strong> The internal proof checks
+              <code>L = len_a + len_b</code> (or cyclic <code>n</code>) with half-slopes
+              <code>COMPLEX_TABLE_LINE = (2, 0)</code>, <code>COMPLEX_SCRATCH_LINE = (3, 0)</code>,
+              <code>COMPLEX_SPECTRUM_LINE = (2, 1)</code>, <code>PRODUCT_TABLE_LINE = (7, 0)</code>,
+              <code>PRODUCT_SCRATCH_LINE = (10, 0)</code>, then doubles them for equal-length <code>N &times; N</code>
+              operands so <code>SLOPE * (a + b) / 2 + EXTRA</code> works cleanly for asymmetric shapes too.
+            </p>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 5: SYSTEM 2 — DIF/DIT TRANSFORM ENGINE
+             ================================================================ -->
+        <section id="transform" class="doc-section">
+          <div class="section-kicker cyan">Internal System 2 &middot; src/transform.rs</div>
+          <h2>DIF/DIT Transform Engine, Stages' Order &amp; Depth-First Cache Blocking</h2>
+          <p class="section-intro">
+            Every public plan runs on <code>transform::&lt;FftForward&gt;</code> and
+            <code>transform::&lt;FftBackward&gt;</code>. Forward is Decimation-In-Frequency (DIF): it peels
+            the largest odd prime stages first (<code>7 &rarr; 5 &rarr; 3</code>), then runs the power-of-two core
+            top-down, leaving frequencies in <strong>stages' order</strong>. Backward is the exact conjugate
+            transpose (DIT): core bottom-up, then outer stages reversed (<code>3 &rarr; 5 &rarr; 7</code>) using
+            <code>cmul_conj</code> on the exact same forward root table.
+          </p>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-title">Outer Odd-Radix Stages (<code>pass_3</code>, <code>pass_5</code>, <code>pass_7</code>)</div>
+              <p style="font-size:13.5px;color:var(--text-muted);margin:8px 0 10px;">
+                <code>fft_radix(n)</code> always peels <code>7</code>, then <code>5</code>, then <code>3</code>,
+                leaving a pure power-of-two core. Each pass uses compile-time full-precision IEEE-754 constants:
+              </p>
+              <ul class="arch-list">
+                <li>pass_3: cos(2&pi;/3) = -0.5 exact, R3_S1 = &radic;3/2</li>
+                <li>pass_5: Winograd butterfly, c1 = -0.25 exact, R5_C2 = &radic;5/4</li>
+                <li>pass_7: symmetric pairs u1..u3 / v1..v3 + 3&times;3 cos/sin FMA chains</li>
+                <li>ask_legs: software prefetch (prfm / prefetcht0) when leg &ge; prefetch_from</li>
+              </ul>
+            </div>
+
+            <div class="panel">
+              <div class="panel-title">Power-of-Two Core (<code>core_block</code> &amp; <code>leaf_even</code>)</div>
+              <p style="font-size:13.5px;color:var(--text-muted);margin:8px 0 10px;">
+                Minimizes memory passes and twiddle multiplies while staying hot in L1/L2 cache:
+              </p>
+              <ul class="arch-list">
+                <li>pass_4 (bfly4): true 3-multiply radix-4 saves 25% multiplies vs 2 radix-2 layers</li>
+                <li>top_pass_8: fuses odd-log2 top radix-2 + radix-4 on 32-reg CPUs (NEON, AVX-512) while half &le; leaf_len</li>
+                <li>core_even_block: depth-first traversal past 2^(leaf_log &amp; !1) keeps leaves cache-resident</li>
+                <li>narrow_run: bottom layers H &le; V::N run in 4 SIMD registers with ROOT4/8/16 &amp; custom narrow_radix4</li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- Interactive Stages'-Order Visualizer -->
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Interactive Stages'-Order &amp; Conjugate-Mirror Visualizer</div>
+              <div class="control-row" style="margin-bottom:0;gap:10px;">
+                <div class="field" style="min-width:170px;">
+                  <label>Transform size <code>n = o &middot; 2<sup>k</sup></code></label>
+                  <select id="stages-size">
+                    <option value="8">n = 8 (1 &times; 2&sup3;)</option>
+                    <option value="12">n = 12 (3 &times; 2&sup2;)</option>
+                    <option value="16">n = 16 (1 &times; 2&sup4;)</option>
+                    <option value="20">n = 20 (5 &times; 2&sup2;)</option>
+                    <option value="24" selected>n = 24 (3 &times; 2&sup3;)</option>
+                    <option value="30">n = 30 (15 &times; 2&sup1;)</option>
+                    <option value="32">n = 32 (1 &times; 2&sup5;)</option>
+                    <option value="36">n = 36 (9 &times; 2&sup2;)</option>
+                    <option value="40">n = 40 (5 &times; 2&sup3;)</option>
+                    <option value="48">n = 48 (3 &times; 2&sup4;)</option>
+                    <option value="60">n = 60 (15 &times; 2&sup2;)</option>
+                    <option value="64">n = 64 (1 &times; 2&sup6;)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <p style="font-size:13.3px;color:var(--text-muted);margin:0 0 8px;">
+              After forward DIF, slot <code>s = block * core + q</code> holds frequency
+              <code>k = odd &middot; rev<sub>bits</sub>(q) + BLOCK_RESIDUES[part][block]</code>.
+              Click any slot to inspect its exact frequency <code>k</code> and its conjugate mirror
+              <code>(n - k) mod n</code> &mdash; notice how mirror pairs always run <strong>contiguously in reverse</strong>
+              across symmetric residue blocks, which is how <code>Product::recombine</code> avoids bit-reversal!
+            </p>
+
+            <div id="stages-meta" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;"></div>
+            <div id="stages-grid" class="slot-grid"></div>
+            <div id="stages-info" class="callout" style="margin-bottom:0;"></div>
+          </div>
+
+          <!-- Interactive Depth-First Cache Tree Visualizer -->
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Depth-First Cache Blocking Order (<code>core_even_block</code>)</div>
+              <div class="control-row" style="margin-bottom:0;gap:10px;">
+                <div class="field" style="min-width:130px;">
+                  <label>Core size <code>4<sup>p</sup></code></label>
+                  <select id="df-core">
+                    <option value="64">64 (4&sup3;)</option>
+                    <option value="256">256 (4&sup4;)</option>
+                    <option value="1024" selected>1,024 (4&sup5;)</option>
+                    <option value="4096">4,096 (4&sup6;)</option>
+                    <option value="16384">16,384 (4&sup7;)</option>
+                  </select>
+                </div>
+                <div class="field" style="min-width:130px;">
+                  <label><code>Tuning::leaf_log</code></label>
+                  <select id="df-leaf">
+                    <option value="4">4 (leaf = 16)</option>
+                    <option value="6" selected>6 (leaf = 64)</option>
+                    <option value="8">8 (leaf = 256)</option>
+                    <option value="10">10 (leaf = 1,024)</option>
+                    <option value="11">11 &rarr; rounded to 10</option>
+                  </select>
+                </div>
+                <div class="field" style="min-width:140px;">
+                  <label>Direction</label>
+                  <select id="df-dir">
+                    <option value="fwd">FftForward (DIF top-down)</option>
+                    <option value="bwd">FftBackward (DIT bottom-up)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <p id="df-explain" style="font-size:13.3px;color:var(--text-muted);margin:0 0 8px;"></p>
+            <div id="df-timeline" class="df-timeline"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 6: SPECIALIZED ALGORITHMS (PRODUCT & SPECTRUM)
+             ================================================================ -->
+        <section id="algorithms" class="doc-section">
+          <div class="section-kicker emerald">Internal System 3 &middot; src/product.rs &amp; src/spectrum.rs</div>
+          <h2>Specialized Math Inside <code>Product</code> &amp; <code>SpectrumPlan</code></h2>
+          <p class="section-intro">
+            Rather than treating the FFT as a black box with extra passes, Level 1 (<code>Product</code>) and
+            Level 2 (<code>SpectrumPlan</code>) exploit the algebraic structure of stages' order directly.
+          </p>
+
+          <!-- Interactive Balanced-16-bit Digit Playground -->
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">1. Balanced 16-bit Digit Decomposition &amp; Real-FFT Packing (<code>src/product.rs</code>)</div>
+              <span class="pill amber">4&times; more f64 precision headroom</span>
+            </div>
+
+            <p style="font-size:13.5px;color:var(--text-muted);margin:0 0 12px;">
+              Each 64-bit limb splits into four 16-bit digits. Standard unsigned digits lie in <code>[0, 2<sup>16</sup>)</code>;
+              balancing shifts them into signed <code>[-2<sup>15</sup>, 2<sup>15</sup>)</code> via a 3-instruction bit trick
+              using <code>FFT_DIGIT_BIAS = 0x8000_8000_8000_8000</code>, cutting the maximum pairwise product by
+              <strong>4&times;</strong> so exact integer rounding holds to 65,533+ limbs inside IEEE-754 <code>f64</code>'s
+              53-bit significand. Even digits pack into <code>.re</code> and odd digits into <code>.im</code>, halving
+              the complex transform length from <code>N</code> to <code>m = N / 2</code>!
+            </p>
+
+            <div class="control-row" style="margin-bottom:10px;">
+              <div class="field" style="flex:1;min-width:220px;">
+                <label>Enter a 64-bit limb (hex <code>0x...</code> or decimal)</label>
+                <input id="limb-input" type="text" value="0xFFFF_FFFF_FFFF_FFFF" />
+              </div>
+              <div class="field" style="min-width:100px;">
+                <label>Incoming carry (0 or 1)</label>
+                <select id="limb-carry-in">
+                  <option value="0">0</option>
+                  <option value="1">1</option>
+                </select>
+              </div>
+              <div class="field" style="min-width:auto;">
+                <label>Try presets</label>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="btn limb-preset" data-val="0xFFFF_FFFF_FFFF_FFFF">u64::MAX</button>
+                  <button class="btn limb-preset" data-val="0x8000_8000_8000_8000">BIAS</button>
+                  <button class="btn limb-preset" data-val="0x1234_9ABC_5678_F001">Mixed</button>
+                  <button class="btn limb-preset" data-val="0x0007_0000_FFFF_0003">Sparse</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="digit-cards" class="digit-cards"></div>
+            <div id="digit-proof" class="callout amber" style="margin-bottom:14px;"></div>
+
+            <div class="grid-2">
+              <div class="api-card">
+                <div class="api-name" style="font-size:14.5px;">Stages'-Order Real-FFT Recombination (<code>recombine</code>)</div>
+                <p style="font-size:13px;color:var(--text-muted);margin:0;">
+                  With even digits in <code>.re</code> and odd digits in <code>.im</code>, the packed complex DFT
+                  <code>Za[k] = Ea[k] + i&middot;Oa[k]</code> can be separated using its conjugate mirror
+                  <code>Za[m - k]</code>:
+                </p>
+                <pre><code><span class="cmt">// Half-length separation directly in stages' order:</span>
+Ea = (Za[k] + conj(Za[m-k])) / 2
+Oa = (Za[k] - conj(Za[m-k])) / (2i)
+Ec = Ea*Eb + Oa*Ob * w_m^k     <span class="cmt">// uses rec_tw + block_tw</span>
+Oc = Ea*Ob + Oa*Eb
+Zc[k] = Ec + i*Oc              <span class="cmt">// stored at fwd_off + r</span>
+Zc[m-k] = conj(Ec - i*Oc)      <span class="cmt">// stored via store_complex_rev</span></code></pre>
+                <p style="font-size:12.5px;color:var(--text-muted);margin:0;">
+                  In stages' order, slot 0 (<code>w=+1</code>) and slot 1 (<code>w=-1</code>) are self-conjugate;
+                  within block 0, ranges <code>[2h..3h)</code> mirror <code>[4h-1..3h)</code>; and for odd blocks
+                  <code>r = 1..(odd-1)/2</code>, block <code>RESIDUE_BLOCKS[r]</code> mirrors
+                  <code>RESIDUE_BLOCKS[odd-r]</code> in reverse with a single per-block twiddle <code>bt</code>!
+                </p>
+              </div>
+
+              <div class="api-card">
+                <div class="api-name" style="font-size:14.5px;">Single-Pass Magic-Bias Round &amp; <code>i128</code> Carry</div>
+                <p style="font-size:13px;color:var(--text-muted);margin:0;">
+                  After <code>transform::&lt;FftBackward&gt;</code>, <code>scale_and_accumulate_on</code> scales by
+                  <code>1 / (4m)</code>, rounds to integer, and propagates signed carries in one pass:
+                </p>
+                <pre><code><span class="cmt">// Hardware IEEE-754 round-ties-even via FMA (|x| &lt; 2^51):</span>
+<span class="kw">const</span> ROUND_MAGIC: f64 = <span class="num">6_755_399_441_055_744.0</span>; <span class="cmt">// 3 * 2^51</span>
+v = V::load(from).fmadd(inv, magic);
+digit = (bits <span class="kw">as</span> i64).wrapping_sub(ROUND_MAGIC_BITS);
+
+<span class="cmt">// Build full 128-bit limb value OUTSIDE the carry chain:</span>
+lo = d0 <span class="kw">as</span> i128 + ((d1 <span class="kw">as</span> i128) &lt;&lt; <span class="num">16</span>);
+hi = d2 <span class="kw">as</span> i128 + ((d3 <span class="kw">as</span> i128) &lt;&lt; <span class="num">16</span>);
+total = carry + (lo + (hi &lt;&lt; <span class="num">32</span>));
+out[idx] = total <span class="kw">as</span> u64;  carry = total &gt;&gt; <span class="num">64</span>;</code></pre>
+                <p style="font-size:12.5px;color:var(--text-muted);margin:0;">
+                  Isolating <code>limb_value</code> outside the carry chain collapses the loop-carried latency
+                  to a single <code>i128</code> add per limb (cutting carry cost from ~4.4 to ~2.1 ns/limb on Apple M-series).
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- SpectrumPlan Shifted Accumulation & Middle Products -->
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">2. Stages'-Order Shifted Accumulation &amp; Middle Products (<code>src/spectrum.rs</code>)</div>
+              <span class="pill emerald">Zero extra FFTs &middot; Stack-resident twist table</span>
+            </div>
+
+            <div class="grid-2">
+              <div>
+                <h4 style="margin-top:0;">How <code>mul_add_shifted</code> Shifts Without Reordering</h4>
+                <p style="font-size:13.4px;color:var(--text-muted);">
+                  Shifting a polynomial product by <code>d = shift % n</code> multiplies frequency <code>k</code> by
+                  <code>w<sub>n</sub><sup>d&middot;k</sup></code>. In stages' order, slot <code>b&middot;core + h&middot;run + l</code>
+                  has frequency:
+                </p>
+                <pre><code>k = odd &middot; rev<sub>t-r</sub>(h) + r<sub>b</sub> + odd &middot; 2<sup>t-r</sup> &middot; rev<sub>r</sub>(l)
+
+<span class="cmt">// Therefore the twist factors cleanly into TWO terms:</span>
+w<sub>n</sub><sup>d&middot;k</sup> = w<sub>run</sub><sup>d&middot;rev_r(l)</sup>  &times;  w<sub>n</sub><sup>d&middot;(odd&middot;rev_{t-r}(h) + r_b)</sup>
+         &lfloor;__ cached in stack t_run[run] __&rfloor;   &lfloor;__ 1 scalar base per run __&rfloor;</code></pre>
+                <p style="font-size:13px;color:var(--text-muted);margin-top:10px;">
+                  <code>add_shifted_with_buf_on</code> builds <code>t_run</code> on the stack (size <code>twist_run</code>,
+                  default 256, max 1024) using 16-entry anchored SIMD stepping, pre-deinterleaves it into
+                  <code>[re[0..V::N], im[0..V::N]]</code> blocks so inner loads take zero shuffles, and multiplies
+                  every run by a single splatted <code>base = unit_root(d * k_base, n).scale(signed_scale)</code>.
+                </p>
+              </div>
+
+              <div>
+                <h4 style="margin-top:0;">Lazy <code>reach</code> Tracking &amp; <code>invert_band</code></h4>
+                <p style="font-size:13.4px;color:var(--text-muted);">
+                  Every <code>Spectrum&lt;'a&gt;</code> tracks <code>reach: usize</code> (one past the highest
+                  nonzero coefficient any accumulated term can reach):
+                </p>
+                <ul class="arch-list">
+                  <li>plan.zeroed(buf) &rarr; reach = 0 (touches ZERO bytes of buf!)</li>
+                  <li>First accumulation uses const FRESH = true &rarr; overwrites stale storage without reading it</li>
+                  <li>mul_add_shifted updates reach = max(reach, (x.reach + y.reach - 1) + shift)</li>
+                  <li>invert_band(s, from, out) asserts: from + min_len &ge; s.reach</li>
+                </ul>
+                <div class="callout emerald" style="margin-top:10px;margin-bottom:0;">
+                  <strong>Why Middle Products Work:</strong> When computing coefficients <code>[from..from+len)</code>
+                  of a <code>(2s-1) &times; s</code> product (e.g., Newton/Barrett division), the full product reaches
+                  <code>3s - 1</code>, yet a plan of only <code>2s + 1</code> suffices! Any term past <code>2s + 1</code>
+                  wraps cyclically to indices <code>&lt; from</code>, leaving <code>[from..from+len)</code> exact.
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 7: TWIDDLE GENERATION & CACHE SYSTEM
+             ================================================================ -->
+        <section id="twiddles" class="doc-section">
+          <div class="section-kicker rose">Internal System 4 &middot; src/twiddles.rs &amp; src/simd.rs</div>
+          <h2>Pure-<code>core</code> Roots, Block-Anchored Tables &amp; Cache vs Lent Memory</h2>
+          <p class="section-intro">
+            Because the crate supports <code>#![no_std]</code> with zero dependencies (not even <code>libm</code>),
+            every root of unity is synthesized from scratch in <code>core</code> and assembled into compact,
+            cache-aligned tables shared by forward and backward transforms alike.
+          </p>
+
+          <div class="grid-3">
+            <div class="panel" style="margin-bottom:0;">
+              <span class="pill rose">Zero libm</span>
+              <h3><code>sin_cos_turn(k, n)</code></h3>
+              <p style="font-size:13.2px;color:var(--text-muted);margin:6px 0 0;">
+                Reduces <code>2&pi;k/n</code> into an octant <code>0..8</code> using exact integer bit-shifts (for
+                powers of two) or integer division, short-circuits axes (<code>0, &plusmn;1</code>) exactly, splits
+                <code>&pi;/4</code> into <code>HI + LO</code> (~106 bits), and evaluates degree-17 sine &amp; degree-16
+                cosine Horner polynomials: <strong>&le; 1 ULP</strong> accuracy everywhere.
+              </p>
+            </div>
+
+            <div class="panel" style="margin-bottom:0;">
+              <span class="pill amber">ANCHOR_BLOCK = 64</span>
+              <h3>Block-Anchored SIMD Fill</h3>
+              <p style="font-size:13.2px;color:var(--text-muted);margin:6px 0 0;">
+                Computing trig per point is slow; iterative stepping drifts. <code>fill_roots</code> evaluates the
+                first 64 roots directly via <code>sin_cos_turn</code>, then fills every subsequent 64-entry block with
+                SIMD <code>scale_complex</code> against an exact anchor root: <strong>&le; 1.5 ULP, zero drift</strong>.
+                Outer stage legs <code>2..r-1</code> are generated via SIMD <code>sqr_complex</code> / <code>mul_complex</code>!
+              </p>
+            </div>
+
+            <div class="panel" style="margin-bottom:0;">
+              <span class="pill cyan">Single Table</span>
+              <h3>Forward = Conjugate Backward</h3>
+              <p style="font-size:13.2px;color:var(--text-muted);margin:6px 0 0;">
+                Backward DIT calls <code>cmul_conj(y, w)</code> instead of storing conjugated tables, cutting memory
+                footprint in half. In <code>core_even</code>, radix-4 quarter layer <code>q</code> (4, 16, 64, ...) sits
+                at offset <code>q - 4</code> with contiguous <code>w1, w2, w3</code> of length <code>q</code>, 64-byte
+                aligned in <code>AlignedBlock([Complex; 4])</code>.
+              </p>
+            </div>
+          </div>
+
+          <div class="panel" style="margin-top:18px;">
+            <div class="panel-header">
+              <div class="panel-title">Two Twiddle Ownership Modes: <code>new</code> (Cached) vs <code>new_in</code> (Lent)</div>
+              <span class="pill">Dispatched via <code>with_tables!</code> macro</span>
+            </div>
+            <div class="grid-2">
+              <div class="api-card">
+                <div class="api-card-head">
+                  <span class="api-name">DynFftTwiddles (<code>std</code> feature)</span>
+                  <span class="pill cyan">Process-global RwLock</span>
+                </div>
+                <p style="font-size:13.2px;color:var(--text-muted);margin:0;">
+                  Used by <code>Product::new</code>, <code>Convolution::new</code>, and <code>SpectrumPlan::new</code>
+                  (all have lifetime <code>'static</code>). Stored in <code>static DYN_FFT_CACHE: RwLock&lt;DynFftTables&gt;</code>:
+                </p>
+                <ul class="arch-list">
+                  <li>core_even: single growable Arc&lt;Vec&lt;AlignedBlock&gt;&gt; shared across all sizes!</li>
+                  <li>top_rad2: [Option&lt;Arc&lt;Vec&lt;Complex&gt;&gt;&gt;; 16] indexed by log2(core)/2</li>
+                  <li>stages: 9 odd parts &times; 32 twos table of Arc&lt;Vec&lt;Complex&gt;&gt;</li>
+                  <li>recombine: 2 (pow2 vs mixed) &times; 32 twos table for Product</li>
+                </ul>
+                <p style="font-size:12.5px;color:var(--text-muted);margin:0;">
+                  Fast path takes only a read lock + <code>Arc::clone</code>; tables build lazily on first execution.
+                </p>
+              </div>
+
+              <div class="api-card">
+                <div class="api-card-head">
+                  <span class="api-name">SliceFftTwiddles&lt;'t&gt; / ProductLent&lt;'t&gt;</span>
+                  <span class="pill emerald">0 heap allocs &middot; no_std</span>
+                </div>
+                <p style="font-size:13.2px;color:var(--text-muted);margin:0;">
+                  Used by <code>Product::new_in</code>, <code>Convolution::new_in</code>, and
+                  <code>SpectrumPlan::new_in</code>. Packs all stage, top-rad2, and core-even roots linearly into
+                  one caller-lent slice of <code>n - 1</code> <code>Complex</code> entries:
+                </p>
+                <ul class="arch-list">
+                  <li>Layout: [ outer stages (0..3) | top_rad2 (if odd log2) | core_even ]</li>
+                  <li>ProductLent adds recombine_tw_len(m) roots right after complex tables</li>
+                  <li>Never locks DYN_FFT_CACHE (CACHE_FETCHES == 0 in tests)</li>
+                  <li>Verified 0 heap allocations by Counting GlobalAlloc in tests/no_heap.rs</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 8: SIMD ABSTRACTION, LANE LAYOUTS & DISPATCH
+             ================================================================ -->
+        <section id="simd" class="doc-section">
+          <div class="section-kicker violet">Internal System 5 &middot; src/simd.rs</div>
+          <h2>SIMD <code>Lanes</code> Abstraction, Zero-Permute Layouts &amp; Runtime CPUID</h2>
+          <p class="section-intro">
+            Every FFT butterfly, pointwise multiply, recombination loop, and rounding pass is written generically
+            over the <code>Lanes</code> trait and instantiated across targets via <code>by_arch!</code>.
+            Crucially, <code>load_complex</code> and <code>store_complex</code> keep complex values in each
+            architecture's <em>cheapest in-lane register order</em>, eliminating cross-lane shuffles from wide passes.
+          </p>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Interactive SIMD Backend &amp; Register Lane Visualizer</div>
+              <div class="tabs" id="simd-tabs">
+                <button class="tab-btn active" data-simd="neon" data-color="violet">AArch64 NEON (2)</button>
+                <button class="tab-btn" data-simd="avx2" data-color="violet">x86-64 AVX2+FMA (4)</button>
+                <button class="tab-btn" data-simd="avx512" data-color="violet">x86-64 AVX-512F (8)</button>
+                <button class="tab-btn" data-simd="wasm" data-color="violet">Wasm simd128 (2)</button>
+                <button class="tab-btn" data-simd="scalar" data-color="violet">Scalar f64 (1)</button>
+              </div>
+            </div>
+
+            <div id="simd-detail"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel" style="margin-bottom:0;">
+              <div class="panel-title">How <code>by_arch!</code> Dispatches (Compile-Time &amp; Runtime)</div>
+              <p style="font-size:13.3px;color:var(--text-muted);margin:8px 0 10px;">
+                Every kernel function passed into <code>by_arch!</code> is marked <code>#[inline(always)]</code> so
+                wrapper functions tagged with <code>#[target_feature(enable = "...")]</code> compile full hardware SIMD:
+              </p>
+              <ul class="arch-list">
+                <li>AArch64 / Wasm+simd128 / x86+avx512f / x86+avx2+fma &rarr; direct compile-time call</li>
+                <li>Generic x86-64 build &rarr; pure-core simd::cpu (CPUID + _xgetbv XCR0 + SGX guard)</li>
+                <li>dispatch_mode(): 8=AVX-512F, 4=AVX2+FMA, 3=AVX2 unfused, 2=NEON/Wasm, 1=Scalar</li>
+                <li>Tests can dynamically cap lanes (cap_lanes) to cross-check SIMD vs scalar bit-for-bit</li>
+              </ul>
+            </div>
+
+            <div class="panel" style="margin-bottom:0;">
+              <div class="panel-title">Architecture-Specific Fast Paths in <code>Lanes</code></div>
+              <p style="font-size:13.3px;color:var(--text-muted);margin:8px 0 10px;">
+                Beyond generic trait ops, <code>Lanes</code> exposes three optional hooks for target-specific micro-architecture wins:
+              </p>
+              <ul class="arch-list">
+                <li>TOP_RADIX8 = true (NEON, AVX-512): 32 vector registers hold 8 points + 7 twiddles without spilling</li>
+                <li>Avx2::pass_4_fast: AoS interleaved radix-4 using vfmaddsub/vfmsubadd + load-port vmovddup (zero cache-line splits)</li>
+                <li>narrow_radix4 (NEON, Wasm, AVX2): zero-multiply interleaved 4-point butterfly using sign-bit XOR</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 9: TUNING, STACK CALLERS & NO_STD
+             ================================================================ -->
+        <section id="tuning-nostd" class="doc-section">
+          <div class="section-kicker">Configuration &amp; Zero-Heap Portability</div>
+          <h2>Interactive <code>Tuning</code> Workbench &amp; Stack-Allocated <code>#![no_std]</code></h2>
+          <p class="section-intro">
+            <code>Tuning</code> holds speed-only machine parameters &mdash; every setter clamps into valid range
+            so every <code>Tuning</code> yields identical mathematical results. Combined with <code>new_in</code>
+            and compile-time <code>SLOPE</code>/<code>EXTRA</code> bounds, entire FFT plans run cleanly on the stack
+            with zero heap allocations.
+          </p>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Interactive <code>Tuning</code> Inspector &amp; Preset Builder</div>
+              <div class="tabs" id="tuning-target-tabs">
+                <button class="tab-btn active" data-target="aarch64">AArch64 Preset</button>
+                <button class="tab-btn" data-target="x86_64">x86-64 Preset</button>
+                <button class="tab-btn" data-target="wasm">Wasm / Other Preset</button>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="field">
+                <label><code>leaf_log</code> (4..=30) <span id="t-leaf-val" style="color:var(--cyan);">11</span></label>
+                <input id="t-leaf" type="range" min="4" max="20" value="11" />
+              </div>
+              <div class="field">
+                <label><code>prefetch_from</code></label>
+                <select id="t-pfrom">
+                  <option value="none">None (never)</option>
+                  <option value="0">Some(0) (always)</option>
+                  <option value="4096">Some(4096)</option>
+                  <option value="16384">Some(16384)</option>
+                  <option value="65536" selected>Some(65536) [1 &lt;&lt; 16]</option>
+                  <option value="262144">Some(262144)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label><code>prefetch_ahead</code> (0..=2<sup>20</sup>) <span id="t-pahead-val" style="color:var(--cyan);">64</span></label>
+                <input id="t-pahead" type="number" min="0" max="1048576" step="16" value="64" />
+              </div>
+              <div class="field">
+                <label><code>line</code> (8..=4096 bytes)</label>
+                <select id="t-line">
+                  <option value="32">32 B</option>
+                  <option value="64">64 B (x86-64)</option>
+                  <option value="128" selected>128 B (Apple Silicon)</option>
+                  <option value="256">256 B</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div>
+                <h4 style="margin-top:0;">Generated Rust <code>Debug</code> Representation</h4>
+                <div class="code-block-wrap">
+                  <pre><code id="tuning-debug-out"></code></pre>
+                  <button class="copy-btn" data-copy-target="tuning-debug-out">Copy</button>
+                </div>
+                <p id="tuning-impact" style="font-size:13px;color:var(--text-muted);margin:10px 0 0;"></p>
+              </div>
+              <div>
+                <h4 style="margin-top:0;">Internal Subsystem Consumers of Each Knob</h4>
+                <table class="method-table">
+                  <thead>
+                    <tr><th>Knob</th><th>Scope</th><th>Where Read</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>leaf_log</code></td><td><code>pub</code></td><td><code>core_even_block</code> &amp; <code>top_pass_8</code> gate (rounded down to even)</td></tr>
+                    <tr><td><code>prefetch_from</code></td><td><code>pub</code></td><td><code>pass_5</code> &amp; <code>pass_7</code> leg length threshold</td></tr>
+                    <tr><td><code>prefetch_ahead</code></td><td><code>pub</code></td><td><code>ask_legs</code> distance ahead in complex points</td></tr>
+                    <tr><td><code>line</code></td><td><code>pub</code></td><td><code>bit_reverse</code> prefetch stride (<code>dev::fft_natural_order</code>)</td></tr>
+                    <tr><td><code>twist_run</code></td><td><code>crate</code></td><td><code>Spectrum::mul_add_shifted</code> stack table (default 256)</td></tr>
+                    <tr><td><code>tile_ahead</code> / <code>tile_ask_from</code></td><td><code>crate</code></td><td>Tiled 32&times;32 <code>bit_reverse</code> prefetch (default 8 / 8 MiB)</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Zero-Heap Stack Pattern (<code>#![no_std]</code>, <code>default-features = false</code>)</div>
+              <span class="pill emerald">Verified by <code>tests/no_heap.rs</code> &amp; <code>tests/no_std.rs</code></span>
+            </div>
+            <div class="grid-2">
+              <div class="code-block-wrap">
+                <pre><code id="nostd-code"><span class="cmt">// Compile-time stack buffers sized solely by SLOPE &amp; EXTRA:</span>
+<span class="kw">#[repr(C)]</span>
+<span class="kw">struct</span> <span class="ty">Words</span>&lt;<span class="kw">const</span> N: <span class="ty">usize</span>, <span class="kw">const</span> K: <span class="ty">usize</span>, <span class="kw">const</span> E: <span class="ty">usize</span>&gt; {
+    rows: [[<span class="ty">u64</span>; N]; K],
+    extra: [<span class="ty">u64</span>; E],
+}
+
+<span class="kw">fn</span> <span class="fn">mul</span>&lt;<span class="kw">const</span> N: <span class="ty">usize</span>&gt;(a: &amp;[<span class="ty">u64</span>; N], b: &amp;[<span class="ty">u64</span>; N]) -&gt; <span class="ty">Result</span>&lt;[[<span class="ty">u64</span>; N]; <span class="num">2</span>], <span class="ty">FftError</span>&gt; {
+    <span class="kw">let mut</span> tables  = <span class="ty">Words</span>::&lt;N, { <span class="ty">Product</span>::TABLE_SLOPE },   { <span class="ty">Product</span>::TABLE_EXTRA }&gt;::<span class="fn">new</span>();
+    <span class="kw">let mut</span> scratch = <span class="ty">Words</span>::&lt;N, { <span class="ty">Product</span>::SCRATCH_SLOPE }, { <span class="ty">Product</span>::SCRATCH_EXTRA }&gt;::<span class="fn">new</span>();
+    <span class="kw">let mut</span> out = [[<span class="num">0u64</span>; N]; <span class="num">2</span>];
+    <span class="kw">let</span> product = <span class="ty">Product</span>::<span class="fn">new_in</span>(N, N, tables.<span class="fn">words</span>(), &amp;<span class="ty">Tuning</span>::<span class="fn">preset</span>(<span class="num">1</span>))?;
+    product.<span class="fn">mul</span>(a, b, out.<span class="fn">as_flattened_mut</span>(), scratch.<span class="fn">words</span>());
+    <span class="ty">Ok</span>(out)
+}</code></pre>
+                <button class="copy-btn" data-copy-target="nostd-code">Copy</button>
+              </div>
+              <div>
+                <h4 style="margin-top:0;">Strict Portability &amp; Digest Guarantees</h4>
+                <ul class="arch-list">
+                  <li><strong>Zero Heap Proof:</strong> tests/no_heap.rs wraps System in a Counting GlobalAlloc and asserts allocations == 0 for Product, Convolution, SpectrumPlan, and stack Words&lt;N&gt; up to N = 512.</li>
+                  <li><strong>Bit-Exact std vs no_std Digest:</strong> tests/no_std.rs hashes every integer limb written across products &amp; squares and asserts FNV-1a digest == 0xc227_aada_fdf1_4873 in both feature configurations.</li>
+                  <li><strong>Pure-core Runtime CPUID:</strong> Generic x86-64 builds detect AVX2/FMA/AVX-512F via __cpuid + _xgetbv without std::is_x86_feature_detected!.</li>
+                  <li><strong>WASI Verified:</strong> scripts/wasi-run.mjs runs the full unit suite under Node.js WASI with +simd128 and scalar modes.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 10: PERFORMANCE PROFILE & VERIFICATION COMMANDS
+             ================================================================ -->
+        <section id="performance" class="doc-section">
+          <div class="section-kicker amber">Measured Performance &amp; Verification</div>
+          <h2>Optimization Results, Cycle Profile &amp; Test Suite</h2>
+          <p class="section-intro">
+            Measured on Apple Silicon (AArch64 NEON) during the small-product optimization pass
+            (<code>.prof-opt/2026-12-04-small-product/final.md</code>): <code>Product</code> leads BigBits'
+            <code>rustfft</code> path at every measured size from 100 to 10,000 limbs
+            (1.115&times; geomean speedup on <code>mul</code> and 1.152&times; on <code>sqr</code> from O1 <code>i128</code>
+            carry isolation + O2 fused <code>top_pass_8</code>). Note: x86-64 AVX2/AVX-512 and Wasm are test/clippy-verified
+            rather than timed in that pass.
+          </p>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Measured <code>Product</code> Speedup vs <code>rustfft</code> (AArch64 NEON)</div>
+              <div class="tabs" id="perf-tabs">
+                <button class="tab-btn active" data-perf="mul" data-color="cyan">Product::mul</button>
+                <button class="tab-btn" data-perf="sqr" data-color="emerald">Product::sqr</button>
+              </div>
+            </div>
+
+            <div id="perf-chart" class="perf-bars"></div>
+
+            <h4 style="margin-top:22px;">Cycle Breakdown (<code>Product::sqr</code> at 128 limbs, AArch64 NEON)</h4>
+            <div class="stack-bar" title="Cycle distribution in Product::sqr(128)">
+              <div class="stack-seg" style="width:45%;background:#0284c7;">pass_4 (45%)</div>
+              <div class="stack-seg" style="width:24%;background:#d97706;">recombine + carry (24%)</div>
+              <div class="stack-seg" style="width:10%;background:#059669;">top_pass_8 (10%)</div>
+              <div class="stack-seg" style="width:7%;background:#7c3aed;">narrow (7%)</div>
+              <div class="stack-seg" style="width:14%;background:#475569;">other (14%)</div>
+            </div>
+            <p style="font-size:12.5px;color:var(--text-muted);margin:6px 0 0;">
+              Two subtle hardware discoveries shaped <code>src/transform.rs</code>:
+              (1) Fusing <code>top_pass_8</code> above <code>leaf_log</code> caused 4&ndash;6% regression because 8 data + 4 twiddle
+              streams at power-of-two strides &ge; 16 KB aliased into the same L1 cache sets &rarr; solved by gating on
+              <code>half &le; leaf_len</code>.
+              (2) Even-log2 block parity is hoisted once outside the block loop in <code>cores_on</code> so small even-core
+              loops avoid code-layout bloat from the fused radix-8 path.
+            </p>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">Verification, Benchmarks &amp; Cross-Target Commands</div>
+              <span class="pill">All 10 public names exercised in <code>examples/api_tour.rs</code></span>
+            </div>
+            <div class="code-block-wrap">
+              <pre><code id="cmd-block">cargo test                                         <span class="cmt"># unit tests + no_heap + no_std</span>
+cargo test --release                               <span class="cmt"># includes large Product tests to 65,533 limbs</span>
+cargo test --test no_heap                          <span class="cmt"># verifies 0 heap allocations on lent plans</span>
+cargo test --no-default-features --test no_std     <span class="cmt"># builds #![no_std] and verifies bit-exact digest</span>
+cargo test --doc                                   <span class="cmt"># rustdoc + README.md doctests</span>
+cargo run --example api_tour                       <span class="cmt"># exercises every exported name against ground truth</span>
+cargo bench --bench fft                            <span class="cmt"># criterion benchmarks vs rustfft</span>
+
+<span class="cmt"># WebAssembly WASI + simd128 execution via Node.js</span>
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node --no-warnings scripts/wasi-run.mjs" \
+  RUSTFLAGS="-C target-feature=+simd128" cargo test --release --target wasm32-wasip1 --lib</code></pre>
+              <button class="copy-btn" data-copy-target="cmd-block">Copy</button>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </main>
+  </div>
+</body>
+</html>

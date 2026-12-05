@@ -1,5 +1,5 @@
-//! In-place complex FFT kernels: outer radix-3 (up to twice = radix-9), radix-5, and radix-7
-//! stages over a power-of-two radix-4/radix-2 core with depth-first cache blocking.
+//! In-place complex FFT kernels: up to three outer radix-3, radix-5 and radix-7 stages (odd parts
+//! 3, 5, 7, 9, 15, 21, 25, 27, 45) over a power-of-two radix-4/radix-2 core with depth-first cache blocking.
 //!
 //! Forward is decimation-in-frequency (DIF) into stages' order; backward is its exact conjugate
 //! transpose (DIT on the conjugate roots). Backward after forward is `n * x` in natural order with
@@ -73,13 +73,9 @@ pub(crate) const fn fft_radix(n: usize) -> usize {
 /// stages' order (`fft_natural_order` puts it in frequency order); backward (`FftBackward`) takes
 /// stages' order and returns the scaled inverse (`1/n`).
 pub fn fft<D: FftDir>(buf: &mut [Complex], tw: &impl FftTwiddles, tuning: &Tuning) {
-    let n = buf.len();
-    if n < 2 {
-        return;
-    }
     transform::<D>(buf, tw, tuning);
     if D::INV {
-        scale_complex_slice(buf, n);
+        scale_complex_slice(buf, buf.len());
     }
 }
 
@@ -146,7 +142,16 @@ pub(crate) const fn turned_bits(q: usize, bits: u32) -> usize {
     q.reverse_bits() >> 1 >> (usize::BITS - 1 - bits)
 }
 
-pub(crate) const ODD_MAX: usize = 9;
+// The largest odd part (`FFT_ODD_PARTS` ascends); the residue tables hold it in `u8`s.
+pub(crate) const ODD_MAX: usize = FFT_ODD_PARTS[FFT_ODD_PARTS.len() - 1];
+const _: () = {
+    let mut part = 1;
+    while part < FFT_ODD_PARTS.len() {
+        assert!(FFT_ODD_PARTS[part - 1] < FFT_ODD_PARTS[part], "`FFT_ODD_PARTS` ascends");
+        part += 1;
+    }
+    assert!(ODD_MAX <= u8::MAX as usize + 1);
+};
 
 // Per odd part in `FFT_ODD_PARTS`, the residue `k % odd` held by each block `0..odd` in stages' order.
 pub(crate) const BLOCK_RESIDUES: [[u8; ODD_MAX]; FFT_ODD_PARTS.len()] = {
@@ -263,7 +268,7 @@ fn bit_reverse<T: Copy>(x: &mut [T], t: &Tuning) {
     let (mid, len) = (bits - 2 * side, 1usize << side);
     let mut turned = [0usize; 1 << TILE_LOG];
     for (i, slot) in turned[..len].iter_mut().enumerate() {
-        *slot = i.reverse_bits() >> (usize::BITS - side);
+        *slot = turned_bits(i, side);
     }
     let ptr = x.as_mut_ptr();
     if mid <= 1 {
@@ -431,6 +436,32 @@ unsafe fn single_layer<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, h: usize,
     }
 }
 
+// The radix-4 butterfly of `pass_4` on four points and the quarter twiddles `w1, w2, w3`.
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+fn bfly4<V: Lanes, D: FftDir>(
+    (x0, x1, x2, x3): ((V, V), (V, V), (V, V), (V, V)),
+    (w1, w2, w3): ((V, V), (V, V), (V, V)),
+) -> ((V, V), (V, V), (V, V), (V, V)) {
+    if !D::INV {
+        let t0 = cadd(x0, x2);
+        let t2 = csub(x0, x2);
+        let t1 = cadd(x1, x3);
+        let d = csub(x1, x3);
+        let t3 = (d.1, d.0.vneg());
+        (cadd(t0, t1), cmul(csub(t0, t1), w2), cmul(cadd(t2, t3), w1), cmul(csub(t2, t3), w3))
+    } else {
+        let a1 = cmul_conj(x1, w2);
+        let a2 = cmul_conj(x2, w1);
+        let a3 = cmul_conj(x3, w3);
+        let t0 = cadd(x0, a1);
+        let t1 = csub(x0, a1);
+        let t2 = cadd(a2, a3);
+        let t3 = cmul_pos_i(csub(a2, a3));
+        (cadd(t0, t2), cadd(t1, t3), csub(t0, t2), csub(t1, t3))
+    }
+}
+
 // True 3-multiply radix-4 pass over four quarters of `q` points (`q >= V::N`).
 // Preserves exact bit-reversed order of two radix-2 layers while saving 25% of twiddle multiplies.
 #[inline(always)]
@@ -445,40 +476,51 @@ unsafe fn pass_4<V: Lanes, D: FftDir>(x: *mut Complex, q: usize, core_even: *con
     let (p0, p1, p2, p3) = (x, x.add(q), x.add(2 * q), x.add(3 * q));
     let mut j = 0;
     while j < q {
-        let x0 = V::load_complex(p0.add(j));
-        let x1 = V::load_complex(p1.add(j));
-        let x2 = V::load_complex(p2.add(j));
-        let x3 = V::load_complex(p3.add(j));
-        let w1 = V::load_complex(w1_ptr.add(j));
-        let w2 = V::load_complex(w2_ptr.add(j));
-        let w3 = V::load_complex(w3_ptr.add(j));
-        let (y0, y1, y2, y3) = if !D::INV {
-            let t0 = cadd(x0, x2);
-            let t2 = csub(x0, x2);
-            let t1 = cadd(x1, x3);
-            let d = csub(x1, x3);
-            let t3 = (d.1, d.0.vneg());
-            (
-                cadd(t0, t1),
-                cmul(csub(t0, t1), w2),
-                cmul(cadd(t2, t3), w1),
-                cmul(csub(t2, t3), w3),
-            )
-        } else {
-            let a0 = x0;
-            let a1 = cmul_conj(x1, w2);
-            let a2 = cmul_conj(x2, w1);
-            let a3 = cmul_conj(x3, w3);
-            let t0 = cadd(a0, a1);
-            let t1 = csub(a0, a1);
-            let t2 = cadd(a2, a3);
-            let t3 = cmul_pos_i(csub(a2, a3));
-            (cadd(t0, t2), cadd(t1, t3), csub(t0, t2), csub(t1, t3))
-        };
+        let xs = (V::load_complex(p0.add(j)), V::load_complex(p1.add(j)), V::load_complex(p2.add(j)), V::load_complex(p3.add(j)));
+        let ws = (V::load_complex(w1_ptr.add(j)), V::load_complex(w2_ptr.add(j)), V::load_complex(w3_ptr.add(j)));
+        let (y0, y1, y2, y3) = bfly4::<V, D>(xs, ws);
         V::store_complex(p0.add(j), y0.0, y0.1);
         V::store_complex(p1.add(j), y1.0, y1.1);
         V::store_complex(p2.add(j), y2.0, y2.1);
         V::store_complex(p3.add(j), y3.0, y3.1);
+        j += V::N;
+    }
+}
+
+// An odd-log2 core's radix-2 top layer (half `4 q`, twiddles `top_rad2`) fused with the radix-4
+// pass at quarter `q` of each half, in one trip over the `8 q` points (`q >= V::N`): the same
+// arithmetic and order as `single_layer` then `pass_4` on each half, or their reverse backward.
+#[inline(always)]
+unsafe fn top_pass_8<V: Lanes, D: FftDir>(x: *mut Complex, q: usize, top_rad2: *const Complex, core_even: *const Complex) {
+    debug_assert!(q >= V::N && q.is_multiple_of(V::N));
+    let w1_ptr = core_even.add(q - 4);
+    let (w2_ptr, w3_ptr) = (w1_ptr.add(q), w1_ptr.add(2 * q));
+    let mut j = 0;
+    while j < q {
+        let p = |k: usize| x.add(k * q + j);
+        let mut lo = (V::load_complex(p(0)), V::load_complex(p(1)), V::load_complex(p(2)), V::load_complex(p(3)));
+        let mut hi = (V::load_complex(p(4)), V::load_complex(p(5)), V::load_complex(p(6)), V::load_complex(p(7)));
+        let r = |k: usize| V::load_complex(top_rad2.add(k * q + j));
+        let ws = (V::load_complex(w1_ptr.add(j)), V::load_complex(w2_ptr.add(j)), V::load_complex(w3_ptr.add(j)));
+        if !D::INV {
+            (lo.0, hi.0) = dif2(lo.0, hi.0, r(0));
+            (lo.1, hi.1) = dif2(lo.1, hi.1, r(1));
+            (lo.2, hi.2) = dif2(lo.2, hi.2, r(2));
+            (lo.3, hi.3) = dif2(lo.3, hi.3, r(3));
+            lo = bfly4::<V, D>(lo, ws);
+            hi = bfly4::<V, D>(hi, ws);
+        } else {
+            lo = bfly4::<V, D>(lo, ws);
+            hi = bfly4::<V, D>(hi, ws);
+            (lo.0, hi.0) = dit2(lo.0, hi.0, r(0));
+            (lo.1, hi.1) = dit2(lo.1, hi.1, r(1));
+            (lo.2, hi.2) = dit2(lo.2, hi.2, r(2));
+            (lo.3, hi.3) = dit2(lo.3, hi.3, r(3));
+        }
+        let ys = [lo.0, lo.1, lo.2, lo.3, hi.0, hi.1, hi.2, hi.3];
+        for (k, y) in ys.into_iter().enumerate() {
+            V::store_complex(p(k), y.0, y.1);
+        }
         j += V::N;
     }
 }
@@ -636,14 +678,28 @@ unsafe fn unit_pass_4_scalar<D: FftDir>(x: *mut Complex, m: usize) {
     }
 }
 
-// Even-log2 power-of-two leaf (`m = 4^p`).
+// `log2` of the depth-first leaf: `leaf_log` rounded down to even (a leaf is a power of 4).
 #[inline(always)]
-unsafe fn leaf_even<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, core_even: *const Complex) {
+fn leaf_log(t: &Tuning) -> u32 {
+    (t.leaf_log & !1).max(4)
+}
+
+// Smallest radix-4 quarter `leaf_even` runs as a pass: the least power of 4 >= `V::N` (4 for
+// NEON/Wasm/AVX2; 16 for AVX-512). Below it the block's layers are one `narrow_run`.
+const fn min_q(lanes: usize) -> usize {
+    if lanes <= 4 { 4 } else { 16 }
+}
+
+// Even-log2 power-of-two leaf (`m = 4^p`). `TOP_DONE`: its top radix-4 pass (quarter `m / 4`,
+// at least `min_q`) is run by `top_pass_8` instead.
+#[inline(always)]
+unsafe fn leaf_even<V: Lanes, D: FftDir, const TOP_DONE: bool>(x: *mut Complex, m: usize, core_even: *const Complex) {
     debug_assert!(m.is_power_of_two() && m.trailing_zeros().is_multiple_of(2));
     if m < 4 {
         return;
     }
     if V::N == 1 {
+        debug_assert!(!TOP_DONE);
         if !D::INV {
             let mut q = m / 4;
             while q >= 4 {
@@ -662,15 +718,18 @@ unsafe fn leaf_even<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, core_even: *
         return;
     }
     if m < 2 * V::N {
-        return leaf_even::<f64, D>(x, m, core_even);
+        return leaf_even::<f64, D, TOP_DONE>(x, m, core_even);
     }
-    // `min_q`: smallest power of 4 >= V::N (4 for NEON/Wasm/AVX2; 16 for AVX-512).
     // Below `min_q`, the remaining block size is `min_q` (4 for NEON/Wasm/AVX2 -> top=2; 16 for
     // AVX-512 -> top=8), all run in one `narrow_run` pass.
-    let min_q = if V::N <= 4 { 4 } else { 16 };
+    let min_q = min_q(V::N);
     let narrow_top = min_q / 2;
+    debug_assert!(!TOP_DONE || m / 4 >= min_q);
+    let top = if TOP_DONE { m / 16 } else { m / 4 };
+    // The `min_q` pass stays peeled out of the loops: the plain `while q >= min_q` form measured
+    // about 2% slower on power-of-two products (NEON).
     if !D::INV {
-        let mut q = m / 4;
+        let mut q = top;
         while q > min_q {
             double_layer::<V, D>(x, m, q, core_even);
             q /= 4;
@@ -681,10 +740,10 @@ unsafe fn leaf_even<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, core_even: *
         narrow_tail::<V, D>(x, m, narrow_top);
     } else {
         narrow_tail::<V, D>(x, m, narrow_top);
-        if m / 4 >= min_q {
+        if top >= min_q {
             double_layer::<V, D>(x, m, min_q, core_even);
             let mut q = min_q * 4;
-            while q <= m / 4 {
+            while q <= top {
                 double_layer::<V, D>(x, m, q, core_even);
                 q *= 4;
             }
@@ -697,9 +756,9 @@ unsafe fn leaf_even<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, core_even: *
 unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_even: *const Complex, t: &Tuning) {
     debug_assert!(n.is_power_of_two() && n.trailing_zeros().is_multiple_of(2));
     let log = n.trailing_zeros();
-    let leaf_log = (t.leaf_log & !1).max(4);
+    let leaf_log = leaf_log(t);
     if log <= leaf_log {
-        return leaf_even::<V, D>(x, n, core_even);
+        return leaf_even::<V, D, false>(x, n, core_even);
     }
     let leaf_len = 1usize << leaf_log;
     let levels = (log - leaf_log) / 2;
@@ -715,7 +774,7 @@ unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_e
                 level += 1;
             }
         }
-        leaf_even::<V, D>(x.add(at), leaf_len, core_even);
+        leaf_even::<V, D, false>(x.add(at), leaf_len, core_even);
         at += leaf_len;
         if D::INV {
             let mut level = levels;
@@ -755,6 +814,20 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
         return core_block::<f64, D>(x, n, top_rad2, core_even, t);
     }
     let half = n / 2;
+    // Only while the halves are leaves: above them the fused pass's eight data and four twiddle
+    // streams sit a power-of-two stride of at least `16 << leaf_log` bytes apart and share L1 sets.
+    let leaf_halves = half.trailing_zeros() <= leaf_log(t);
+    if V::TOP_RADIX8 && n / 8 >= min_q(V::N) && leaf_halves {
+        if !D::INV {
+            top_pass_8::<V, D>(x, n / 8, top_rad2, core_even);
+        }
+        leaf_even::<V, D, true>(x, half, core_even);
+        leaf_even::<V, D, true>(x.add(half), half, core_even);
+        if D::INV {
+            top_pass_8::<V, D>(x, n / 8, top_rad2, core_even);
+        }
+        return;
+    }
     if !D::INV {
         single_layer::<V, D>(x, n, half, top_rad2);
     }
@@ -813,6 +886,17 @@ unsafe fn pass_3<V: Lanes, D: FftDir>(buf: *mut Complex, leg: usize, tw: *const 
     }
 }
 
+// Prefetch `at` in each of a radix-`r` pass's `r` legs and `r - 1` twiddle legs.
+#[inline(always)]
+fn ask_legs(buf: *mut Complex, tw: *const Complex, r: usize, leg: usize, at: usize) {
+    for i in 0..r {
+        ahead(buf.wrapping_add(i * leg + at));
+        if i + 1 < r {
+            ahead(tw.wrapping_add(i * leg + at));
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn pass_5<V: Lanes, D: FftDir>(
     buf: *mut Complex,
@@ -830,13 +914,7 @@ unsafe fn pass_5<V: Lanes, D: FftDir>(
     let mut j = from;
     while j < to {
         if far {
-            let ah = j + t.prefetch_ahead;
-            for i in 0..5 {
-                ahead(buf.wrapping_add(i * leg + ah));
-                if i < 4 {
-                    ahead(tw.wrapping_add(i * leg + ah));
-                }
-            }
+            ask_legs(buf, tw, 5, leg, j + t.prefetch_ahead);
         }
         let x0 = V::load_complex(buf.add(j));
         let mut x1 = V::load_complex(buf.add(leg + j));
@@ -905,13 +983,7 @@ unsafe fn pass_7<V: Lanes, D: FftDir>(
     let mut j = from;
     while j < to {
         if far {
-            let ah = j + t.prefetch_ahead;
-            for i in 0..7 {
-                ahead(buf.wrapping_add(i * leg + ah));
-                if i < 6 {
-                    ahead(tw.wrapping_add(i * leg + ah));
-                }
-            }
+            ask_legs(buf, tw, 7, leg, j + t.prefetch_ahead);
         }
         let x0 = V::load_complex(buf.add(j));
         let mut x1 = V::load_complex(buf.add(leg + j));
@@ -1032,7 +1104,16 @@ unsafe fn cores_on<V: Lanes, D: FftDir>(
         }
         return;
     }
+    // Every block has one length, so its parity is chosen once: an even-log2 block's loop then
+    // holds no odd-log2 code (whose fused radix-8 pass slows a loop over small blocks).
     let mut at = 0;
+    if core >= 4 && core.trailing_zeros().is_multiple_of(2) {
+        while at < n {
+            core_even_block::<V, D>(x.add(at), core, core_even, t);
+            at += core;
+        }
+        return;
+    }
     while at < n {
         core_block::<V, D>(x.add(at), core, top_rad2, core_even, t);
         at += core;

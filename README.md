@@ -63,7 +63,7 @@ fn main() -> Result<(), bigbits_fft::FftError> {
 ```
 
 `Shape::Cyclic { n }` convolves mod `z^n - 1` for any supported size `n = o * 2^k` with `o` in
-`{1, 3, 5, 7, 9}`; `Convolution::cyclic_len(min)` returns the least valid `n >= min`.
+`{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`; `Convolution::cyclic_len(min)` returns the least valid `n >= min`.
 
 ### Spectra
 
@@ -145,7 +145,7 @@ fn main() -> Result<(), FftError> {
 - **AArch64**: NEON (`float64x2_t`, 2 `f64` lanes, hardware FMA, `vld2q_f64`/`vst2q_f64`, `vrndnq_f64`).
 - **x86-64**: AVX-512F (8 `f64` lanes, FMA) and AVX2+FMA (4 `f64` lanes, in-lane unpack layout with zero cross-lane permutes in wide passes), either compiled in (`-C target-cpu=native` / `-C target-feature=+avx512f`) or detected at runtime via `core`-only CPUID + XCR0 (works in `no_std`).
 - **WebAssembly**: `wasm32` with `simd128` (`v128`, 2 `f64` lanes) and scalar fallback without `simd128`.
-- **Supported sizes (Pass 1)**: `o * 2^k` for `o` in `{1, 3, 5, 7, 9}` (radix-2/4 core with outer radix-3 up to twice, radix-5, and radix-7 stages).
+- **Supported sizes (Pass 1)**: `o * 2^k` for `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}` (radix-2/4 core under up to three outer radix-3, radix-5 and radix-7 stages).
 
 ## Building and testing
 

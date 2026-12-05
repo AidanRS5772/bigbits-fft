@@ -247,6 +247,9 @@ pub(crate) trait Lanes: Copy {
     fn fnmadd(self, b: Self, c: Self) -> Self;
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self);
     fn join<const H: usize>(x: Self, y: Self) -> (Self, Self);
+    // Whether an odd-log2 core fuses its radix-2 top layer and the radix-4 pass under it into one
+    // radix-8 pass (8 points and 7 twiddles live at once): on backends with 32 vector registers.
+    const TOP_RADIX8: bool = false;
     #[inline(always)]
     unsafe fn narrow_radix4(_x: *mut Complex, _n: usize, _inv: bool) -> bool {
         false
@@ -553,6 +556,7 @@ pub(crate) struct Neon(core::arch::aarch64::float64x2_t);
 #[cfg(target_arch = "aarch64")]
 impl Lanes for Neon {
     const N: usize = 2;
+    const TOP_RADIX8: bool = true;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Neon(core::arch::aarch64::vdupq_n_f64(x)) }
@@ -1102,6 +1106,7 @@ impl Avx512 {
 #[cfg(target_arch = "x86_64")]
 impl Lanes for Avx512 {
     const N: usize = 8;
+    const TOP_RADIX8: bool = true;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Avx512(core::arch::x86_64::_mm512_set1_pd(x)) }

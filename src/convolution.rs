@@ -104,7 +104,7 @@ pub enum Shape {
     Linear { a: usize, b: usize },
     /// Cyclic convolution mod `z^n - 1` of sequences of at most `n` points: `n` coefficients,
     /// coefficient `k` = sum of `x[i] * y[j]` over `i + j = k (mod n)`. `n` must be a supported
-    /// transform size (`o * 2^k` with `o` in `{1, 3, 5, 7, 9}`; [`Convolution::cyclic_len`] gives
+    /// transform size (`o * 2^k` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`; [`Convolution::cyclic_len`] gives
     /// the least at or above a length).
     Cyclic { n: usize },
 }
@@ -167,7 +167,7 @@ impl Convolution<'static> {
         Ok(plan_shape(shape)?.0.saturating_sub(1))
     }
 
-    /// The least supported cyclic length `n >= min` (`o * 2^k` with `o` in `{1, 3, 5, 7, 9}`).
+    /// The least supported cyclic length `n >= min` (`o * 2^k` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`).
     pub fn cyclic_len(min: usize) -> Result<usize, FftError> {
         find_fft_size(min).ok_or(FftError::TooLarge { len: min })
     }

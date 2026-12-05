@@ -186,7 +186,7 @@ fn errors_and_tuning_work_without_std() {
     let too_large = Product::table_len(usize::MAX / 2, usize::MAX / 2, &t).unwrap_err();
     assert!(matches!(too_large, FftError::TooLarge { .. }) && !too_large.to_string().is_empty());
     let mut tables = [Complex::ZERO; 64];
-    assert!(matches!(Convolution::new_in(Shape::Cyclic { n: 15 }, &mut tables, &t), Err(FftError::NotASize { n: 15 })));
+    assert!(matches!(Convolution::new_in(Shape::Cyclic { n: 11 }, &mut tables, &t), Err(FftError::NotASize { n: 11 })));
     assert_eq!(format!("{:?}", Tuning::preset(1)), "Tuning::preset(1)");
     assert_eq!(format!("{:?}", Tuning::preset(1).with_leaf_log(12)), "Tuning::preset(1).with_leaf_log(12)");
 }

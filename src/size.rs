@@ -1,9 +1,9 @@
-//! Transform sizes (`o * 2^k` for `o` in `{1, 3, 5, 7, 9}`), `FftError`, and compile-time proved
+//! Transform sizes (`o * 2^k` for `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`), `FftError`, and compile-time proved
 //! linear bounds for every caller-lent buffer.
 
 /// Supported odd parts of transform lengths: a complex transform length is one of these times a
-/// power of two (radix-2 core with radix-3 up to twice, radix-5, or radix-7 outer stage).
-pub const FFT_ODD_PARTS: [usize; 5] = [1, 3, 5, 7, 9];
+/// power of two (radix-2 core under up to three outer radix-3, radix-5 and radix-7 stages).
+pub const FFT_ODD_PARTS: [usize; 10] = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45];
 
 /// Why a plan cannot be made. Every other mistake (a buffer of the wrong length, operands a plan
 /// does not take, spectra of different plans) is the caller's and panics.
@@ -13,7 +13,7 @@ pub enum FftError {
     /// A transform of `len` points exceeds what `usize` can address.
     TooLarge { len: usize },
     /// A cyclic convolution of `n` points: not a supported transform size (`o * 2^k` with `o` in
-    /// `{1, 3, 5, 7, 9}`; [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) gives the
+    /// `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`; [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) gives the
     /// least that is).
     NotASize { n: usize },
 }
@@ -24,7 +24,7 @@ impl core::fmt::Display for FftError {
             FftError::TooLarge { len } => write!(f, "a transform of {len} points exceeds what `usize` can address"),
             FftError::NotASize { n } => write!(
                 f,
-                "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9}}; `Convolution::cyclic_len` gives the least that is)"
+                "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len` gives the least that is)"
             ),
         }
     }
@@ -49,7 +49,7 @@ pub(crate) const fn size_parts(size: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// The least supported complex transform size `o * 2^k >= min` with `o` in `{1, 3, 5, 7, 9}` (1
+/// The least supported complex transform size `o * 2^k >= min` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}` (1
 /// when `min == 0`). `None` only on `usize` overflow.
 pub const fn find_fft_size(min: usize) -> Option<usize> {
     let target = if min == 0 { 1 } else { min };

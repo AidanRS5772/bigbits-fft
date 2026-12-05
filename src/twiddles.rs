@@ -3,9 +3,9 @@
 //! transpose on the same roots, so there is no inverse table.
 
 use super::simd::{as_complex_mut, by_arch, cmul, csqr, unit_root, Complex, Lanes};
-use super::size::{product_table_words, recombine_tw_len};
+use super::size::{product_table_words, recombine_tw_len, FFT_ODD_PARTS};
 #[cfg(feature = "std")]
-use super::size::{size_parts, FFT_ODD_PARTS};
+use super::size::size_parts;
 use super::transform::{fft_radix, turned_bits};
 #[cfg(feature = "std")]
 use std::sync::{Arc, RwLock};
@@ -42,8 +42,24 @@ pub trait Tables: Send + Sync {
     fn core_even(&self) -> &[Complex];
 }
 
-// Maximum outer odd-radix stages: `9 = 3 * 3` has two.
-pub(crate) const MAX_STAGES: usize = 2;
+// Maximum outer odd-radix stages over `FFT_ODD_PARTS` (3: `27` and `45`). Every odd part must
+// factor over the stage radices 3, 5 and 7.
+pub(crate) const MAX_STAGES: usize = {
+    let (mut most, mut part) = (0, 0);
+    while part < FFT_ODD_PARTS.len() {
+        let (mut odd, mut count) = (FFT_ODD_PARTS[part], 0);
+        while odd > 1 {
+            assert!(fft_radix(odd) != 2, "an odd part in `FFT_ODD_PARTS` has a factor past 7");
+            odd /= fft_radix(odd);
+            count += 1;
+        }
+        if count > most {
+            most = count;
+        }
+        part += 1;
+    }
+    most
+};
 
 // Extract outer odd stages (outermost first) and power-of-two core length.
 pub(crate) fn stages(mut n: usize) -> ([(usize, usize); MAX_STAGES], usize) {
@@ -55,7 +71,7 @@ pub(crate) fn stages(mut n: usize) -> ([(usize, usize); MAX_STAGES], usize) {
         cnt += 1;
         n /= radix;
     }
-    debug_assert!(n.is_power_of_two(), "a transform size is 1, 3, 5, 7 or 9 times a power of two");
+    debug_assert!(n.is_power_of_two(), "a transform size is an odd part in `FFT_ODD_PARTS` times a power of two");
     (outer, n)
 }
 
@@ -68,7 +84,7 @@ fn stage_tw_len(radix: usize, len: usize) -> usize {
 const ANCHOR_BLOCK: usize = 64;
 
 #[inline(always)]
-unsafe fn scale_complex_on<V: Lanes>(src: &[Complex], dst: &mut [Complex], anchor: Complex) {
+pub(crate) unsafe fn scale_complex_on<V: Lanes>(src: &[Complex], dst: &mut [Complex], anchor: Complex) {
     debug_assert!(src.len() == dst.len());
     let len = src.len();
     let whole = len - len % V::N;
@@ -137,16 +153,37 @@ fn fill_anchored(base: &[Complex], dst: &mut [Complex], anchor_at: impl Fn(usize
     }
 }
 
-// Fill `dst[j] = unit_root(j, n)`.
-fn fill_powers(n: usize, dst: &mut [Complex]) {
+// Fill `dst[j] = root(j)`: the first `ANCHOR_BLOCK` directly, the rest anchored on them.
+fn fill_roots(dst: &mut [Complex], root: impl Fn(usize) -> Complex) {
     let head = dst.len().min(ANCHOR_BLOCK);
     for (j, slot) in dst[..head].iter_mut().enumerate() {
-        *slot = unit_root(j, n);
+        *slot = root(j);
     }
     if dst.len() > ANCHOR_BLOCK {
         let (base, rest) = dst.split_at_mut(ANCHOR_BLOCK);
-        fill_anchored(base, rest, |off| unit_root(ANCHOR_BLOCK + off, n));
+        fill_anchored(base, rest, |off| root(ANCHOR_BLOCK + off));
     }
+}
+
+// Fill `dst[j] = unit_root(j, n)`.
+fn fill_powers(n: usize, dst: &mut [Complex]) {
+    fill_roots(dst, |j| unit_root(j, n));
+}
+
+// The head of `n`'s first outer stage table that holds `unit_root(j, n)` exactly (`fill_powers`'s
+// direct part; past it the roots are anchored). Empty for a power of two.
+pub(crate) fn exact_roots(tw: &impl Tables, n: usize) -> &[Complex] {
+    match fft_radix(n) {
+        2 => &[],
+        radix => &tw.stage(radix, n)[..(n / radix).min(ANCHOR_BLOCK)],
+    }
+}
+
+// A power-of-two core's split: whether its `log2` is odd (a radix-2 top layer over `core / 2`
+// points) and the even-log2 size its radix-4 layers cover.
+const fn core_split(core: usize) -> (bool, usize) {
+    let odd_log = !core.trailing_zeros().is_multiple_of(2);
+    (odd_log, if odd_log { core / 2 } else { core })
 }
 
 // Fill outer stage `(radix, len)`: legs `1..radix` of length `len / radix`.
@@ -155,9 +192,6 @@ fn fill_stage(radix: usize, len: usize, dst: &mut [Complex]) {
     debug_assert!(dst.len() == (radix - 1) * m);
     let (leg1, rest) = dst.split_at_mut(m);
     fill_powers(len, leg1);
-    if radix <= 2 {
-        return;
-    }
     let (leg2, mut rem) = rest.split_at_mut(m);
     sqr_complex(leg1, leg2);
     let mut prev: &[Complex] = leg2;
@@ -189,15 +223,7 @@ fn fill_recombine_tw(m: usize, dst: &mut [Complex]) {
     let bits = m.trailing_zeros();
     let core = 1usize << bits;
     if m != core {
-        let head = core.min(ANCHOR_BLOCK);
-        for (q, slot) in dst[..head].iter_mut().enumerate() {
-            *slot = unit_root(turned_bits(q, bits), core);
-        }
-        if core > ANCHOR_BLOCK {
-            let (base, rest) = dst.split_at_mut(ANCHOR_BLOCK);
-            fill_anchored(base, rest, |off| unit_root(turned_bits(ANCHOR_BLOCK + off, bits), core));
-        }
-        return;
+        return fill_roots(dst, |q| unit_root(turned_bits(q, bits), core));
     }
     dst[0] = Complex::ONE;
     let mut base_r = [Complex::ZERO; ANCHOR_BLOCK];
@@ -258,7 +284,7 @@ impl<'t> SliceFftTwiddles<'t> {
                 at += sz;
             }
         }
-        let odd_log = !core.trailing_zeros().is_multiple_of(2);
+        let (odd_log, even_size) = core_split(core);
         let top_rad2 = if odd_log {
             let h = core / 2;
             fill_powers(core, &mut buf[at..at + h]);
@@ -268,7 +294,6 @@ impl<'t> SliceFftTwiddles<'t> {
         } else {
             (at, 0)
         };
-        let even_size = if odd_log { core / 2 } else { core };
         let even_len = even_size.saturating_sub(4);
         debug_assert!(at + even_len <= need);
         if even_len > 0 {
@@ -366,8 +391,7 @@ impl DynFftTables {
     }
 
     fn handles(&self, outer: [(usize, usize); MAX_STAGES], core: usize) -> Option<DynFftTwiddles> {
-        let odd_log = core > 1 && !core.trailing_zeros().is_multiple_of(2);
-        let even_size = if odd_log { core / 2 } else { core };
+        let (odd_log, even_size) = core_split(core);
         let core_even = if even_size > 4 {
             Some(Arc::clone(self.core_even.as_ref().filter(|t| t.len() * 4 >= even_size - 4)?))
         } else {
@@ -389,8 +413,7 @@ impl DynFftTables {
     }
 
     fn ensure_fft(&mut self, outer: [(usize, usize); MAX_STAGES], core: usize) {
-        let odd_log = !core.trailing_zeros().is_multiple_of(2);
-        let even_size = if odd_log { core / 2 } else { core };
+        let (odd_log, even_size) = core_split(core);
         if even_size > 4 {
             let have_size = self.core_even.as_ref().map_or(4, |t| t.len() * 4 + 4);
             if even_size > have_size {

@@ -9,7 +9,7 @@ crate is `#![no_std]` with zero dependencies: every plan is built on caller-lent
 
 Pass 1 is single-threaded, CPU-only, in-memory, and unchecked (no fold-check / precision fallback
 yet). Supported radices are radix-2 (with fused 3-multiply radix-4 passes over the power-of-two
-core), radix-3 (up to twice = radix-9), radix-5, and radix-7 (`FFT_ODD_PARTS = [1, 3, 5, 7, 9]`).
+core), and up to three outer radix-3, radix-5 and radix-7 stages (`FFT_ODD_PARTS = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45]`).
 
 ## Commands
 
