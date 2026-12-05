@@ -2,54 +2,37 @@
 
 use super::simd::{by_arch, cmul, csqr, Complex, Lanes};
 use super::size::{
-    check_cyclic, complex_table_len, find_fft_size, least_cyclic, FftError, COMPLEX_SCRATCH_LINE,
-    COMPLEX_TABLE_LINE,
+    find_fft_size, size_parts, FftError, COMPLEX_SCRATCH_LINE, COMPLEX_TABLE_LINE,
 };
-use super::transform::{scale_complex_slice, transform};
+use super::transform::transform;
 use super::twiddles::{with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
 use super::Tuning;
 
-// Pointwise `a[i] *= b[i]` (or `a[i] = a[i]^2` when `b` is `None`).
+// Pointwise `a[i] *= b[i]` (`!SQR`) or `a[i] = a[i]^2` (`SQR`), optionally `* scale` (`SCALE`).
 #[inline(always)]
-unsafe fn pointwise_on<V: Lanes>(a: &mut [Complex], b: Option<&[Complex]>) {
+unsafe fn pointwise_on<V: Lanes, const SCALE: bool, const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) {
     let len = a.len();
+    debug_assert!(SQR || b.len() >= len);
     let whole = len - len % V::N;
-    let ap = a.as_mut_ptr();
-    match b {
-        Some(b) => {
-            debug_assert!(b.len() >= len);
-            let bp = b.as_ptr();
-            let mut i = 0;
-            while i < whole {
-                let x = V::load_complex(ap.add(i));
-                let y = V::load_complex(bp.add(i));
-                let p = cmul(x, y);
-                V::store_complex(ap.add(i), p.0, p.1);
-                i += V::N;
-            }
-            while i < len {
-                *ap.add(i) *= *bp.add(i);
-                i += 1;
-            }
-        }
-        None => {
-            let mut i = 0;
-            while i < whole {
-                let x = V::load_complex(ap.add(i));
-                let p = csqr(x);
-                V::store_complex(ap.add(i), p.0, p.1);
-                i += V::N;
-            }
-            while i < len {
-                let x = *ap.add(i);
-                *ap.add(i) = x * x;
-                i += 1;
-            }
-        }
+    let (ap, bp) = (a.as_mut_ptr(), b.as_ptr());
+    let sv = V::splat(scale);
+    let mut i = 0;
+    while i < whole {
+        let x = V::load_complex(ap.add(i));
+        let p = if SQR { csqr(x) } else { cmul(x, V::load_complex(bp.add(i))) };
+        let (re, im) = if SCALE { (p.0.vmul(sv), p.1.vmul(sv)) } else { p };
+        V::store_complex(ap.add(i), re, im);
+        i += V::N;
+    }
+    while i < len {
+        let x = *ap.add(i);
+        let p = if SQR { x * x } else { x * *bp.add(i) };
+        *ap.add(i) = if SCALE { p.scale(scale) } else { p };
+        i += 1;
     }
 }
 
-by_arch!(pub(crate) fn pointwise<>(a: &mut [Complex], b: Option<&[Complex]>) => pointwise_on);
+by_arch!(pub(crate) fn pointwise_run<const SCALE: bool, const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) => pointwise_on);
 
 // Load `src` into `dst`, zero-padding the tail.
 #[inline(always)]
@@ -90,19 +73,17 @@ fn convolve_raw(
     }
     load_complex_padded(a, res);
     transform::<FftForward>(res, tw, tuning);
-    let second = match b {
+    match b {
         Some(b) => {
             debug_assert!(scratch.len() >= n);
             let s = &mut scratch[..n];
             load_complex_padded(b, s);
             transform::<FftForward>(s, tw, tuning);
-            Some(&*s)
+            pointwise_run::<true, false>(res, s, 1.0 / n as f64);
         }
-        None => None,
-    };
-    pointwise(res, second);
+        None => pointwise_run::<true, true>(res, &[], 1.0 / n as f64),
+    }
     transform::<FftBackward>(res, tw, tuning);
-    scale_complex_slice(res, n);
 }
 
 /// What a complex convolution is of, and so how many coefficients it produces.
@@ -167,8 +148,7 @@ fn plan_shape(shape: Shape) -> Result<(usize, usize), FftError> {
             Ok((size, len))
         }
         Shape::Cyclic { n } => {
-            check_cyclic(n)?;
-            Ok((n, n))
+            if size_parts(n).is_some() { Ok((n, n)) } else { Err(FftError::NotASize { n }) }
         }
     }
 }
@@ -178,23 +158,18 @@ impl Convolution<'static> {
     /// [`Convolution::new_in`]).
     #[cfg(feature = "std")]
     pub fn new(shape: Shape, tuning: &Tuning) -> Result<Self, FftError> {
-        Self::made(shape, tuning)
-    }
-
-    fn made(shape: Shape, tuning: &Tuning) -> Result<Self, FftError> {
         let (size, len) = plan_shape(shape)?;
         Ok(Convolution { shape, size, len, lent: None, tuning: *tuning })
     }
 
     /// The `Complex` entries of twiddle tables [`new_in`](Convolution::new_in) requires for `shape`.
     pub fn table_len(shape: Shape) -> Result<usize, FftError> {
-        let (size, _) = plan_shape(shape)?;
-        Ok(complex_table_len(size))
+        Ok(plan_shape(shape)?.0.saturating_sub(1))
     }
 
     /// The least supported cyclic length `n >= min` (`o * 2^k` with `o` in `{1, 3, 5, 7, 9}`).
     pub fn cyclic_len(min: usize) -> Result<usize, FftError> {
-        least_cyclic(min)
+        find_fft_size(min).ok_or(FftError::TooLarge { len: min })
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the linear upper bound on [`table_len`](Self::table_len):
@@ -218,11 +193,9 @@ impl<'t> Convolution<'t> {
     /// [`table_len`](Convolution::table_len) `Complex` entries, which need not be zeroed). Never
     /// touches the process cache and allocates nothing. Panics if `tables` is too short.
     pub fn new_in(shape: Shape, tables: &'t mut [Complex], tuning: &Tuning) -> Result<Self, FftError> {
-        let mut conv: Convolution<'t> = Convolution::made(shape, tuning)?;
-        if conv.size > 0 {
-            conv.lent = Some(SliceFftTwiddles::build(conv.size, tables));
-        }
-        Ok(conv)
+        let (size, len) = plan_shape(shape)?;
+        let lent = (size > 0).then(|| SliceFftTwiddles::build(size, tables));
+        Ok(Convolution { shape, size, len, lent, tuning: *tuning })
     }
 
     /// The shape this plan was built for.
@@ -279,11 +252,14 @@ impl<'t> Convolution<'t> {
             return;
         }
         let n = self.size;
-        let (buf_a, rest) = scratch.split_at_mut(n);
-        let buf_b = &mut rest[..n];
         with_tables!(self.lent, n, |tw| {
-            convolve_raw(x, y, buf_a, tw, buf_b, &self.tuning);
+            if self.len == n {
+                convolve_raw(x, y, out, tw, &mut scratch[..n], &self.tuning);
+            } else {
+                let (buf_a, rest) = scratch.split_at_mut(n);
+                convolve_raw(x, y, buf_a, tw, &mut rest[..n], &self.tuning);
+                out.copy_from_slice(&buf_a[..self.len]);
+            }
         });
-        out.copy_from_slice(&buf_a[..self.len]);
     }
 }

@@ -52,80 +52,30 @@ pub mod dev {
 }
 
 const fn within(v: usize, least: usize, most: usize) -> usize {
-    if v < least {
-        least
-    } else if v > most {
-        most
-    } else {
-        v
-    }
-}
-
-#[inline(always)]
-pub(crate) const fn reaches(from: Option<usize>, n: usize) -> bool {
-    match from {
-        Some(from) => n >= from,
-        None => false,
-    }
-}
-
-trait Knob: Sized {
-    fn part(&self, part: &str) -> Option<Option<usize>>;
-    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self>;
-    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result;
-}
-
-impl Knob for usize {
-    fn part(&self, part: &str) -> Option<Option<usize>> {
-        part.is_empty().then_some(Some(*self))
-    }
-    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
-        value.filter(|_| part.is_empty())
-    }
-    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if *self == usize::MAX {
-            f.write_str("usize::MAX")
-        } else {
-            write!(f, "{self}")
-        }
-    }
-}
-
-impl Knob for Option<usize> {
-    fn part(&self, part: &str) -> Option<Option<usize>> {
-        part.is_empty().then_some(*self)
-    }
-    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
-        part.is_empty().then_some(value)
-    }
-    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Some(value) => {
-                f.write_str("Some(")?;
-                value.source(f)?;
-                f.write_str(")")
-            }
-            None => f.write_str("None"),
-        }
-    }
-}
-
-impl Knob for u32 {
-    fn part(&self, part: &str) -> Option<Option<usize>> {
-        part.is_empty().then_some(Some(*self as usize))
-    }
-    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
-        value.filter(|_| part.is_empty()).map(|value| value.min(u32::MAX as usize) as u32)
-    }
-    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{self}")
-    }
+    if v < least { least } else if v > most { most } else { v }
 }
 
 macro_rules! tuning {
+    (@get usize, $v:expr) => { Some($v) };
+    (@get u32, $v:expr) => { Some($v as usize) };
+    (@get Option<usize>, $v:expr) => { $v };
+    (@set usize, $v:expr) => { $v };
+    (@set u32, $v:expr) => { $v.map(|v| v.min(u32::MAX as usize) as u32) };
+    (@set Option<usize>, $v:expr) => { Some($v) };
+    (@fmt usize, $v:expr, $f:expr) => {
+        if $v == usize::MAX { $f.write_str("usize::MAX") } else { write!($f, "{}", $v) }
+    };
+    (@fmt u32, $v:expr, $f:expr) => { write!($f, "{}", $v) };
+    (@fmt Option<usize>, $v:expr, $f:expr) => {
+        match $v {
+            Some(usize::MAX) => $f.write_str("Some(usize::MAX)"),
+            Some(v) => write!($f, "Some({v})"),
+            None => $f.write_str("None"),
+        }
+    };
     (
-        pub { $( $(#[$doc:meta])* $field:ident, $with:ident: $ty:ty = |$v:ident| $fix:expr; )* }
-        crate { $( $(#[$cdoc:meta])* $cfield:ident, $cwith:ident: $cty:ty = |$cv:ident| $cfix:expr; )* }
+        pub { $( $(#[$doc:meta])* $field:ident, $with:ident: $ty:ident $(<$arg:ident>)? = |$v:ident| $fix:expr; )* }
+        crate { $( $(#[$cdoc:meta])* $cfield:ident, $cwith:ident: $cty:ident $(<$carg:ident>)? = |$cv:ident| $cfix:expr; )* }
     ) => {
         /// Speed-only tuning knobs that differ by machine. Passed to every plan constructor.
         ///
@@ -145,22 +95,22 @@ macro_rules! tuning {
         /// ```
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub struct Tuning {
-            $(pub(crate) $field: $ty,)*
-            $(pub(crate) $cfield: $cty,)*
+            $(pub(crate) $field: $ty $(<$arg>)?,)*
+            $(pub(crate) $cfield: $cty $(<$carg>)?,)*
         }
 
         impl Tuning {
             $(
                 $(#[$doc])*
                 #[inline]
-                pub const fn $field(&self) -> $ty {
+                pub const fn $field(&self) -> $ty $(<$arg>)? {
                     self.$field
                 }
 
                 #[doc = concat!("This tuning with [`", stringify!($field), "`](Self::", stringify!($field), ") set, clamped to its valid range.")]
                 #[inline]
                 #[must_use]
-                pub const fn $with(mut self, $v: $ty) -> Self {
+                pub const fn $with(mut self, $v: $ty $(<$arg>)?) -> Self {
                     self.$field = $fix;
                     self
                 }
@@ -168,22 +118,13 @@ macro_rules! tuning {
             $(
                 $(#[$cdoc])*
                 #[inline]
-                #[allow(dead_code)]
-                pub(crate) const fn $cfield(&self) -> $cty {
-                    self.$cfield
-                }
-
-                #[inline]
                 #[must_use]
-                #[allow(dead_code)]
-                pub(crate) const fn $cwith(mut self, $cv: $cty) -> Self {
+                pub(crate) const fn $cwith(mut self, $cv: $cty $(<$carg>)?) -> Self {
                     self.$cfield = $cfix;
                     self
                 }
             )*
-        }
 
-        impl Tuning {
             /// Public field names for [`with_named`](Self::with_named) and [`named`](Self::named).
             pub const NAMES: &'static [&'static str] = &[$(stringify!($field),)*];
 
@@ -191,59 +132,29 @@ macro_rules! tuning {
             /// `None` is passed to a plain numeric field.
             #[must_use]
             pub fn with_named(self, name: &str, value: Option<usize>) -> Option<Self> {
-                $(
-                    if let Some(part) = name.strip_prefix(stringify!($field)) {
-                        if part.is_empty() || part.starts_with('.') {
-                            return Some(self.$with(Knob::with_part(self.$field, part, value)?));
-                        }
-                    }
-                )*
-                None
+                match name {
+                    $(stringify!($field) => Some(self.$with(tuning!(@set $ty $(<$arg>)?, value)?)),)*
+                    _ => None,
+                }
             }
 
             /// Read a public field by name; plain numbers return `Some(Some(v))`, `None` for unknown.
             pub fn named(&self, name: &str) -> Option<Option<usize>> {
-                $(
-                    if let Some(part) = name.strip_prefix(stringify!($field)) {
-                        if part.is_empty() || part.starts_with('.') {
-                            return Knob::part(&self.$field, part);
-                        }
-                    }
-                )*
-                None
+                match name {
+                    $(stringify!($field) => Some(tuning!(@get $ty $(<$arg>)?, self.$field)),)*
+                    _ => None,
+                }
             }
 
-            #[allow(dead_code)]
+            #[cfg(all(test, feature = "std"))]
             pub(crate) const ALL_NAMES: &'static [&'static str] = &[$(stringify!($field),)* $(stringify!($cfield),)*];
 
-            #[allow(dead_code)]
+            #[cfg(all(test, feature = "std"))]
             pub(crate) fn with_any_named(self, name: &str, value: Option<usize>) -> Option<Self> {
-                if let Some(set) = self.with_named(name, value) {
-                    return Some(set);
-                }
-                $(
-                    if let Some(part) = name.strip_prefix(stringify!($cfield)) {
-                        if part.is_empty() || part.starts_with('.') {
-                            return Some(self.$cwith(Knob::with_part(self.$cfield, part, value)?));
-                        }
-                    }
-                )*
-                None
-            }
-
-            #[allow(dead_code)]
-            pub(crate) fn any_named(&self, name: &str) -> Option<Option<usize>> {
-                if let Some(value) = self.named(name) {
-                    return Some(value);
-                }
-                $(
-                    if let Some(part) = name.strip_prefix(stringify!($cfield)) {
-                        if part.is_empty() || part.starts_with('.') {
-                            return Knob::part(&self.$cfield, part);
-                        }
-                    }
-                )*
-                None
+                self.with_named(name, value).or_else(|| match name {
+                    $(stringify!($cfield) => Some(self.$cwith(tuning!(@set $cty $(<$carg>)?, value)?)),)*
+                    _ => None,
+                })
             }
         }
 
@@ -264,7 +175,7 @@ macro_rules! tuning {
                 $(
                     if self.$field != base.$field {
                         write!(f, ".{}(", stringify!($with))?;
-                        Knob::source(&self.$field, f)?;
+                        tuning!(@fmt $ty $(<$arg>)?, self.$field, f)?;
                         f.write_str(")")?;
                     }
                 )*
@@ -272,7 +183,7 @@ macro_rules! tuning {
                     $(
                         if self.$cfield != base.$cfield {
                             write!(f, " {}=", stringify!($cfield))?;
-                            Knob::source(&self.$cfield, f)?;
+                            tuning!(@fmt $cty $(<$carg>)?, self.$cfield, f)?;
                         }
                     )*
                 }

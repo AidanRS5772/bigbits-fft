@@ -1,11 +1,10 @@
 //! Reusable complex spectra for batches of products: each operand transformed once, linear
 //! combinations of shifted and scaled products accumulated in the spectrum, and inverted once.
 
-use super::convolution::{load_complex_padded, pointwise};
-use super::simd::{by_arch, cmul, typed, unit_root, Complex, Flag, Lanes};
+use super::convolution::{load_complex_padded, pointwise_run};
+use super::simd::{by_arch, cmul, unit_root, Complex, Lanes};
 use super::size::{
-    complex_table_len, find_fft_size, size_parts, FftError, COMPLEX_SPECTRUM_LINE,
-    COMPLEX_TABLE_LINE, FFT_ODD_PARTS,
+    find_fft_size, size_parts, FftError, COMPLEX_SPECTRUM_LINE, COMPLEX_TABLE_LINE, FFT_ODD_PARTS,
 };
 use super::transform::{scale_complex_slice, transform, turned_bits, BLOCK_RESIDUES};
 use super::twiddles::{with_tables, FftBackward, FftForward, SliceFftTwiddles};
@@ -59,10 +58,6 @@ impl SpectrumPlan<'static> {
     /// (`std` feature; without `std`, use [`SpectrumPlan::new_in`]).
     #[cfg(feature = "std")]
     pub fn new(min_len: usize, tuning: &Tuning) -> Result<Self, FftError> {
-        Self::made(min_len, tuning)
-    }
-
-    fn made(min_len: usize, tuning: &Tuning) -> Result<Self, FftError> {
         let size = find_fft_size(min_len.max(1)).ok_or(FftError::TooLarge { len: min_len })?;
         Ok(SpectrumPlan { size, min_len, lent: None, tuning: *tuning })
     }
@@ -70,7 +65,7 @@ impl SpectrumPlan<'static> {
     /// The `Complex` entries of twiddle tables [`new_in`](SpectrumPlan::new_in) requires for `min_len`.
     pub fn table_len(min_len: usize) -> Result<usize, FftError> {
         let size = find_fft_size(min_len.max(1)).ok_or(FftError::TooLarge { len: min_len })?;
-        Ok(complex_table_len(size))
+        Ok(size.saturating_sub(1))
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the linear upper bound on [`table_len`](Self::table_len):
@@ -93,9 +88,9 @@ impl<'t> SpectrumPlan<'t> {
     /// [`table_len`](SpectrumPlan::table_len) `Complex` entries, which need not be zeroed). Never
     /// touches the process cache and allocates nothing. Panics if `tables` is too short.
     pub fn new_in(min_len: usize, tables: &'t mut [Complex], tuning: &Tuning) -> Result<Self, FftError> {
-        let mut plan: SpectrumPlan<'t> = SpectrumPlan::made(min_len, tuning)?;
-        plan.lent = Some(SliceFftTwiddles::build(plan.size, tables));
-        Ok(plan)
+        let size = find_fft_size(min_len.max(1)).ok_or(FftError::TooLarge { len: min_len })?;
+        let lent = Some(SliceFftTwiddles::build(size, tables));
+        Ok(SpectrumPlan { size, min_len, lent, tuning: *tuning })
     }
 
     /// The coefficient span `min_len` this plan was made for.
@@ -239,10 +234,18 @@ impl Spectrum<'_> {
         let reach = (x.reach + y.reach - 1).saturating_add(shift);
         let fresh = self.fresh;
         if d == 0 {
-            typed!(F = fresh => add_plain::<F>(self.points, x.points, y.points, signed_scale));
+            if fresh {
+                add_plain::<true>(self.points, x.points, y.points, signed_scale);
+            } else {
+                add_plain::<false>(self.points, x.points, y.points, signed_scale);
+            }
         } else {
             let run = self.plan.tuning.twist_run;
-            typed!(F = fresh => add_shifted::<F>(self.points, x.points, y.points, d, signed_scale, run));
+            if fresh {
+                add_shifted::<true>(self.points, x.points, y.points, d, signed_scale, run);
+            } else {
+                add_shifted::<false>(self.points, x.points, y.points, d, signed_scale, run);
+            }
         }
         self.reach = if fresh { reach } else { self.reach.max(reach) };
         self.fresh = false;
@@ -259,14 +262,14 @@ impl Spectrum<'_> {
             self.reach = 0;
             return;
         }
-        pointwise(self.points, Some(y.points));
+        pointwise_run::<false, false>(self.points, y.points, 1.0);
         self.reach = self.reach + y.reach - 1;
     }
 
     /// `self = self^2` (pointwise square in the spectrum).
     pub fn square(&mut self) {
         if !self.fresh {
-            pointwise(self.points, None);
+            pointwise_run::<false, true>(self.points, &[], 1.0);
             self.reach = 2 * self.reach - 1;
         }
     }
@@ -286,7 +289,7 @@ impl Spectrum<'_> {
 // -----------------------------------------------------------------------------
 
 #[inline(always)]
-unsafe fn add_plain_on<V: Lanes, F: Flag>(acc: &mut [Complex], x: &[Complex], y: &[Complex], scale: f64) {
+unsafe fn add_plain_on<V: Lanes, const FRESH: bool>(acc: &mut [Complex], x: &[Complex], y: &[Complex], scale: f64) {
     let len = acc.len();
     debug_assert!(x.len() == len && y.len() == len);
     let whole = len - len % V::N;
@@ -295,7 +298,7 @@ unsafe fn add_plain_on<V: Lanes, F: Flag>(acc: &mut [Complex], x: &[Complex], y:
     let mut i = 0;
     while i < whole {
         let p = cmul(V::load_complex(xp.add(i)), V::load_complex(yp.add(i)));
-        let (re, im) = if F::ON {
+        let (re, im) = if FRESH {
             (p.0.vmul(s), p.1.vmul(s))
         } else {
             let a = V::load_complex(ap.add(i));
@@ -306,7 +309,7 @@ unsafe fn add_plain_on<V: Lanes, F: Flag>(acc: &mut [Complex], x: &[Complex], y:
     }
     while i < len {
         let p = (*xp.add(i) * *yp.add(i)).scale(scale);
-        if F::ON {
+        if FRESH {
             *ap.add(i) = p;
         } else {
             *ap.add(i) += p;
@@ -315,56 +318,120 @@ unsafe fn add_plain_on<V: Lanes, F: Flag>(acc: &mut [Complex], x: &[Complex], y:
     }
 }
 
-by_arch!(fn add_plain<F: Flag>(acc: &mut [Complex], x: &[Complex], y: &[Complex], scale: f64) => add_plain_on);
+by_arch!(fn add_plain<const FRESH: bool>(acc: &mut [Complex], x: &[Complex], y: &[Complex], scale: f64) => add_plain_on);
 
-// One contiguous run of `len` slots: `acc[i] (+)= (x[i] * y[i]) * (t_run[i] * base)`.
+const MAX_TWIST_RUN: usize = 1024;
+
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn add_run_on<V: Lanes, F: Flag>(
+unsafe fn add_shifted_with_buf_on<V: Lanes, const FRESH: bool>(
     acc: &mut [Complex],
     x: &[Complex],
     y: &[Complex],
-    t_run: &[Complex],
-    base: Complex,
+    d: usize,
+    scale: f64,
+    part: usize,
+    twos: usize,
+    t_run: &mut [Complex],
 ) {
-    let len = acc.len();
-    debug_assert!(x.len() == len && y.len() == len && t_run.len() == len);
-    let whole = len - len % V::N;
-    let (ap, xp, yp, tp) = (acc.as_mut_ptr(), x.as_ptr(), y.as_ptr(), t_run.as_ptr());
-    let b = (V::splat(base.re), V::splat(base.im));
+    let n = acc.len();
+    let odd = FFT_ODD_PARTS[part];
+    let core = 1usize << twos;
+    let run = t_run.len();
+    let r = run.trailing_zeros();
+    let hi_bits = twos as u32 - r;
+
+    // Fill `t_run[l] = w_run^(d * rev_r(l))` via 16-entry anchored SIMD stepping, then
+    // pre-deinterleave the vectorized prefix into `[re[0..V::N], im[0..V::N]]` blocks.
+    let r_mask = run - 1;
+    let head = run.min(16);
+    for (l, slot) in t_run[..head].iter_mut().enumerate() {
+        *slot = unit_root(d.wrapping_mul(turned_bits(l, r)) & r_mask, run);
+    }
+    let ptr = t_run.as_mut_ptr();
+    if run > head {
+        debug_assert!(head == 16 && run.is_multiple_of(16) && head.is_multiple_of(V::N));
+        let mut base = head;
+        while base < run {
+            let anchor = unit_root(d.wrapping_mul(turned_bits(base, r)) & r_mask, run);
+            let a = (V::splat(anchor.re), V::splat(anchor.im));
+            let mut i = 0;
+            while i < head {
+                let (yr, yi) = cmul(V::load_complex(ptr.add(i)), a);
+                V::store_complex(ptr.add(base + i), yr, yi);
+                i += V::N;
+            }
+            base += head;
+        }
+    }
+    let whole = run - run % V::N;
+    let df = ptr as *mut f64;
     let mut i = 0;
     while i < whole {
-        let p = cmul(V::load_complex(xp.add(i)), V::load_complex(yp.add(i)));
-        let w = cmul(V::load_complex(tp.add(i)), b);
-        let t = cmul(p, w);
-        let (re, im) = if F::ON {
-            t
-        } else {
-            let a = V::load_complex(ap.add(i));
-            (a.0.vadd(t.0), a.1.vadd(t.1))
-        };
-        V::store_complex(ap.add(i), re, im);
+        let (tr, ti) = V::load_complex(ptr.add(i));
+        tr.store(df.add(2 * i));
+        ti.store(df.add(2 * i + V::N));
         i += V::N;
     }
-    while i < len {
-        let t = (*xp.add(i) * *yp.add(i)) * (*tp.add(i) * base);
-        if F::ON {
-            *ap.add(i) = t;
-        } else {
-            *ap.add(i) += t;
+
+    let tp = t_run.as_ptr();
+    let tf = tp as *const f64;
+    let (ap, xp, yp) = (acc.as_mut_ptr(), x.as_ptr(), y.as_ptr());
+    let (pow2, mask) = (n.is_power_of_two(), n - 1);
+    let runs_per_block = core / run;
+    for (b, &r_b) in BLOCK_RESIDUES[part][..odd].iter().enumerate() {
+        let r_b = r_b as usize;
+        let block_off = b * core;
+        for h in 0..runs_per_block {
+            let k_base = odd * turned_bits(h, hi_bits) + r_b;
+            let idx = if pow2 {
+                d.wrapping_mul(k_base) & mask
+            } else if let Some(p) = d.checked_mul(k_base) {
+                p % n
+            } else {
+                ((d as u128 * k_base as u128) % n as u128) as usize
+            };
+            let base = unit_root(idx, n).scale(scale);
+            let bv = (V::splat(base.re), V::splat(base.im));
+            let at = block_off + h * run;
+            let (ao, xo, yo) = (ap.add(at), xp.add(at), yp.add(at));
+            let mut i = 0;
+            while i < whole {
+                let p = cmul(V::load_complex(xo.add(i)), V::load_complex(yo.add(i)));
+                let w = cmul((V::load(tf.add(2 * i)), V::load(tf.add(2 * i + V::N))), bv);
+                let (re, im) = if FRESH {
+                    cmul(p, w)
+                } else {
+                    let a = V::load_complex(ao.add(i));
+                    (p.1.fnmadd(w.1, p.0.fmadd(w.0, a.0)), p.1.fmadd(w.0, p.0.fmadd(w.1, a.1)))
+                };
+                V::store_complex(ao.add(i), re, im);
+                i += V::N;
+            }
+            while i < run {
+                let t = (*xo.add(i) * *yo.add(i)) * (*tp.add(i) * base);
+                if FRESH { *ao.add(i) = t; } else { *ao.add(i) += t; }
+                i += 1;
+            }
         }
-        i += 1;
     }
 }
 
-by_arch!(fn add_run<F: Flag>(acc: &mut [Complex], x: &[Complex], y: &[Complex], t_run: &[Complex], base: Complex) => add_run_on);
+by_arch!(
+    fn add_shifted_with_buf<const FRESH: bool>(
+        acc: &mut [Complex],
+        x: &[Complex],
+        y: &[Complex],
+        d: usize,
+        scale: f64,
+        part: usize,
+        twos: usize,
+        t_run: &mut [Complex],
+    ) => add_shifted_with_buf_on
+);
 
-// Maximum `Tuning::twist_run`: 1024 entries on the stack (16 KB).
-const MAX_TWIST_RUN: usize = 1024;
-
-// Stages'-order shifted accumulation: slot `b * 2^t + (h * run + l)` holds frequency
-// `k = odd * rev_t(h * run + l) + r_b = odd * 2^(t - r) * rev_r(l) + (odd * rev_{t-r}(h) + r_b)`.
-// Thus `w_n^(d * k) = w_run^(d * rev_r(l)) * w_n^(d * (odd * rev_{t-r}(h) + r_b))`.
-fn add_shifted<F: Flag>(
+// Stages'-order shifted accumulation: `w_n^(d*k) = w_run^(d*rev_r(l)) * w_n^(d*(odd*rev_{t-r}(h)+r_b))`.
+fn add_shifted<const FRESH: bool>(
     acc: &mut [Complex],
     x: &[Complex],
     y: &[Complex],
@@ -374,30 +441,13 @@ fn add_shifted<F: Flag>(
 ) {
     let n = acc.len();
     let (part, twos) = size_parts(n).expect("valid transform size");
-    let odd = FFT_ODD_PARTS[part];
     let core = 1usize << twos;
     let run = twist_run.min(MAX_TWIST_RUN).min(core);
-    let r = run.trailing_zeros();
-    let hi_bits = twos as u32 - r;
-
-    let mut t_run = [Complex::ZERO; MAX_TWIST_RUN];
-    for (l, slot) in t_run[..run].iter_mut().enumerate() {
-        let rev_l = turned_bits(l, r);
-        let idx = ((d as u128 * rev_l as u128) % run as u128) as usize;
-        *slot = unit_root(idx, run);
-    }
-    let t_run = &t_run[..run];
-
-    let runs_per_block = core / run;
-    for (b, &r_b) in BLOCK_RESIDUES[part][..odd].iter().enumerate() {
-        let r_b = r_b as usize;
-        let block_off = b * core;
-        for h in 0..runs_per_block {
-            let k_base = odd * turned_bits(h, hi_bits) + r_b;
-            let idx = ((d as u128 * k_base as u128) % n as u128) as usize;
-            let base = unit_root(idx, n).scale(scale);
-            let at = block_off + h * run;
-            add_run::<F>(&mut acc[at..at + run], &x[at..at + run], &y[at..at + run], t_run, base);
-        }
+    if run <= 256 {
+        let mut buf = [Complex::ZERO; 256];
+        add_shifted_with_buf::<FRESH>(acc, x, y, d, scale, part, twos, &mut buf[..run]);
+    } else {
+        let mut buf = [Complex::ZERO; MAX_TWIST_RUN];
+        add_shifted_with_buf::<FRESH>(acc, x, y, d, scale, part, twos, &mut buf[..run]);
     }
 }

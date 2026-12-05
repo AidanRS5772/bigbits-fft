@@ -134,49 +134,26 @@ pub(crate) fn round_ties_even(x: f64) -> f64 {
     f64::from_bits(sign | out)
 }
 
-// High/low split of pi / 4: FRAC_PI_4_HI + FRAC_PI_4_LO = pi/4 to ~106 bits.
+// High/low split of pi/4 (~106 bits).
 const FRAC_PI_4_HI: f64 = core::f64::consts::FRAC_PI_4;
 const FRAC_PI_4_LO: f64 = 3.061_616_997_868_383e-17;
 
-// Evaluate (sin(theta), cos(theta)) for theta = hi + lo in [0, pi/4], accurate to < 1 ULP in pure
-// `core` (zero external dependencies).
-#[inline(always)]
-fn sin_cos_octant(hi: f64, lo: f64) -> (f64, f64) {
-    let x2 = hi * hi;
-    // sin(hi) / hi - 1 via Horner's method through x^16 / 17!.
-    let s_poly = x2
-        * (-1.0 / 6.0
-            + x2 * (1.0 / 120.0
-                + x2 * (-1.0 / 5_040.0
-                    + x2 * (1.0 / 362_880.0
-                        + x2 * (-1.0 / 39_916_800.0
-                            + x2 * (1.0 / 6_227_020_800.0
-                                + x2 * (-1.0 / 1_307_674_368_000.0 + x2 * (1.0 / 355_687_428_096_000.0))))))));
-    let s0 = hi + hi * s_poly;
-    // cos(hi) - 1 + hi^2/2 via Horner's method through x^16 / 16!.
-    let c_poly = x2
-        * x2
-        * (1.0 / 24.0
-            + x2 * (-1.0 / 720.0
-                + x2 * (1.0 / 40_320.0
-                    + x2 * (-1.0 / 3_628_800.0
-                        + x2 * (1.0 / 479_001_600.0
-                            + x2 * (-1.0 / 87_178_291_200.0 + x2 * (1.0 / 20_922_789_888_000.0)))))));
-    let c0 = 1.0 - 0.5 * x2 + c_poly;
-    // First-order correction for `lo` (|lo| <= 3.1e-17).
-    (s0 + lo * c0, c0 - lo * s0)
-}
-
-// Exact octant-reduced (sin(2 pi k / n), cos(2 pi k / n)) in pure `core`.
-// Exact at every multiple of pi / 2; <= 1 ULP elsewhere.
+// Octant-reduced (sin(2 pi k / n), cos(2 pi k / n)) in `core`: exact on axes, <= 1 ULP elsewhere.
 #[inline(always)]
 pub(crate) fn sin_cos_turn(k: usize, n: usize) -> (f64, f64) {
     debug_assert!(n > 0);
-    let u = (k % n) as u128;
-    let t = 8 * u;
-    let n128 = n as u128;
-    let oct = (t / n128) as u32;
-    let rem = (t % n128) as u64;
+    let pow2 = n.is_power_of_two() && (n as u64) <= (1u64 << 60);
+    let (oct, rem) = if pow2 {
+        let mask = (n - 1) as u64;
+        let t = ((k as u64) & mask) << 3;
+        ((t >> n.trailing_zeros()) as u32, t & mask)
+    } else if (n as u64) < (1u64 << 60) {
+        let t = ((if k < n { k } else { k % n }) as u64) << 3;
+        ((t / n as u64) as u32, t % n as u64)
+    } else {
+        let t = ((if k < n { k } else { k % n }) as u128) << 3;
+        ((t / n as u128) as u32, (t % n as u128) as u64)
+    };
     if rem == 0 && (oct & 1) == 0 {
         return match oct {
             0 => (0.0, 1.0),
@@ -186,10 +163,28 @@ pub(crate) fn sin_cos_turn(k: usize, n: usize) -> (f64, f64) {
         };
     }
     let r = if (oct & 1) == 1 { n as u64 - rem } else { rem };
-    let q = (r as f64) / (n as f64);
-    let hi = q * FRAC_PI_4_HI;
-    let lo = q * FRAC_PI_4_LO;
-    let (s, c) = sin_cos_octant(hi, lo);
+    let q = if pow2 { (r as f64) * (1.0 / (n as f64)) } else { (r as f64) / (n as f64) };
+    let (hi, lo) = (q * FRAC_PI_4_HI, q * FRAC_PI_4_LO);
+    let x2 = hi * hi;
+    let s_poly = x2
+        * (-1.0 / 6.0
+            + x2 * (1.0 / 120.0
+                + x2 * (-1.0 / 5_040.0
+                    + x2 * (1.0 / 362_880.0
+                        + x2 * (-1.0 / 39_916_800.0
+                            + x2 * (1.0 / 6_227_020_800.0
+                                + x2 * (-1.0 / 1_307_674_368_000.0 + x2 * (1.0 / 355_687_428_096_000.0))))))));
+    let s0 = hi + hi * s_poly;
+    let c_poly = x2
+        * x2
+        * (1.0 / 24.0
+            + x2 * (-1.0 / 720.0
+                + x2 * (1.0 / 40_320.0
+                    + x2 * (-1.0 / 3_628_800.0
+                        + x2 * (1.0 / 479_001_600.0
+                            + x2 * (-1.0 / 87_178_291_200.0 + x2 * (1.0 / 20_922_789_888_000.0)))))));
+    let c0 = 1.0 - 0.5 * x2 + c_poly;
+    let (s, c) = (s0 + lo * c0, c0 - lo * s0);
     match oct {
         0 => (s, c),
         1 => (c, s),
@@ -247,22 +242,19 @@ pub(crate) trait Lanes: Copy {
     fn vadd(self, rhs: Self) -> Self;
     fn vsub(self, rhs: Self) -> Self;
     fn vmul(self, rhs: Self) -> Self;
-    fn vdiv(self, rhs: Self) -> Self;
     fn vneg(self) -> Self;
-    fn vabs(self) -> Self;
-    fn vmax(self, rhs: Self) -> Self;
-    fn vround(self) -> Self;
-    fn hmax(self) -> f64;
-    // self * b + c
     fn fmadd(self, b: Self, c: Self) -> Self;
-    // c - self * b
     fn fnmadd(self, b: Self, c: Self) -> Self;
-    // Narrow-layer shuffles for half-size H < N: two vectors of N complex components into every
-    // block's first and second halves, and back.
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self);
     fn join<const H: usize>(x: Self, y: Self) -> (Self, Self);
     #[inline(always)]
-    fn prefetch(_ptr: *const Complex) {}
+    unsafe fn narrow_radix4(_x: *mut Complex, _n: usize, _inv: bool) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn pass_4_fast(_x: *mut Complex, _q: usize, _core_even: *const Complex, _inv: bool) -> bool {
+        false
+    }
 }
 
 // Complex arithmetic helpers over `V: Lanes`.
@@ -295,46 +287,15 @@ pub(crate) fn csqr<V: Lanes>((ar, ai): (V, V)) -> (V, V) {
     (ai.fnmadd(ai, ar.vmul(ar)), two_ar.vmul(ai))
 }
 
-// Multiply by -i: (re, im) -> (im, -re)
-#[inline(always)]
-pub(crate) fn cmul_neg_i<V: Lanes>((re, im): (V, V)) -> (V, V) {
-    (im, re.vneg())
-}
-
-// Multiply by +i: (re, im) -> (-im, re)
 #[inline(always)]
 pub(crate) fn cmul_pos_i<V: Lanes>((re, im): (V, V)) -> (V, V) {
     (im.vneg(), re)
 }
 
-// Permute tables for AVX-512 `split`/`join` on its `load_complex` lane order
-// `[0, 4, 1, 5, 2, 6, 3, 7]`. Checked by `test_shuffle_tables` on every target.
+// Permute tables for AVX-512 `split`/`join` on lane order `[0, 4, 1, 5, 2, 6, 3, 7]`.
 #[cfg(any(target_arch = "x86_64", test))]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
 pub(crate) const AVX512_ORDER: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
-
-#[cfg(any(target_arch = "x86_64", test))]
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
-const fn avx512_in_point(lane: usize) -> usize {
-    if lane < 8 {
-        AVX512_ORDER[lane]
-    } else {
-        8 + AVX512_ORDER[lane - 8]
-    }
-}
-
-#[cfg(any(target_arch = "x86_64", test))]
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
-const fn avx512_pos_of(point: usize) -> u64 {
-    let mut lane = 0;
-    while lane < 16 {
-        if avx512_in_point(lane) == point {
-            return lane as u64;
-        }
-        lane += 1;
-    }
-    unreachable!()
-}
 
 #[cfg(any(target_arch = "x86_64", test))]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
@@ -343,8 +304,16 @@ pub(crate) const fn split_lanes_512(h: usize) -> [[u64; 8]; 2] {
     let (mut point, mut lane) = (0, 0);
     while point < 16 {
         if point % (2 * h) < h {
-            out[0][lane] = avx512_pos_of(point);
-            out[1][lane] = avx512_pos_of(point + h);
+            let mut k = 0;
+            while k < 16 {
+                let p = (k & 8) + AVX512_ORDER[k & 7];
+                if p == point {
+                    out[0][lane] = k as u64;
+                } else if p == point + h {
+                    out[1][lane] = k as u64;
+                }
+                k += 1;
+            }
             lane += 1;
         }
         point += 1;
@@ -358,7 +327,7 @@ pub(crate) const fn join_lanes_512(h: usize) -> [[u64; 8]; 2] {
     let mut out = [[0u64; 8]; 2];
     let mut lane = 0;
     while lane < 16 {
-        let point = avx512_in_point(lane);
+        let point = (lane & 8) + AVX512_ORDER[lane & 7];
         let idx = point / (2 * h) * h + point % h;
         let from = if point % (2 * h) < h { idx } else { 8 + idx };
         out[lane / 8][lane % 8] = from as u64;
@@ -554,32 +523,8 @@ impl Lanes for f64 {
         self * rhs
     }
     #[inline(always)]
-    fn vdiv(self, rhs: Self) -> Self {
-        self / rhs
-    }
-    #[inline(always)]
     fn vneg(self) -> Self {
         -self
-    }
-    #[inline(always)]
-    fn vabs(self) -> Self {
-        abs_f64(self)
-    }
-    #[inline(always)]
-    fn vmax(self, rhs: Self) -> Self {
-        if self > rhs {
-            self
-        } else {
-            rhs
-        }
-    }
-    #[inline(always)]
-    fn vround(self) -> Self {
-        round_ties_even(self)
-    }
-    #[inline(always)]
-    fn hmax(self) -> f64 {
-        self
     }
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
@@ -657,28 +602,8 @@ impl Lanes for Neon {
         unsafe { Neon(core::arch::aarch64::vmulq_f64(self.0, rhs.0)) }
     }
     #[inline(always)]
-    fn vdiv(self, rhs: Self) -> Self {
-        unsafe { Neon(core::arch::aarch64::vdivq_f64(self.0, rhs.0)) }
-    }
-    #[inline(always)]
     fn vneg(self) -> Self {
         unsafe { Neon(core::arch::aarch64::vnegq_f64(self.0)) }
-    }
-    #[inline(always)]
-    fn vabs(self) -> Self {
-        unsafe { Neon(core::arch::aarch64::vabsq_f64(self.0)) }
-    }
-    #[inline(always)]
-    fn vmax(self, rhs: Self) -> Self {
-        unsafe { Neon(core::arch::aarch64::vmaxq_f64(self.0, rhs.0)) }
-    }
-    #[inline(always)]
-    fn vround(self) -> Self {
-        unsafe { Neon(core::arch::aarch64::vrndnq_f64(self.0)) }
-    }
-    #[inline(always)]
-    fn hmax(self) -> f64 {
-        unsafe { core::arch::aarch64::vmaxvq_f64(self.0) }
     }
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
@@ -705,8 +630,45 @@ impl Lanes for Neon {
         Self::split::<H>(x, y)
     }
     #[inline(always)]
-    fn prefetch(ptr: *const Complex) {
-        ahead(ptr)
+    unsafe fn narrow_radix4(x: *mut Complex, n: usize, inv: bool) -> bool {
+        use core::arch::aarch64::*;
+        const SIGN_FWD: [u64; 2] = [0, 1u64 << 63];
+        const SIGN_BWD: [u64; 2] = [1u64 << 63, 0];
+        debug_assert!(n.is_multiple_of(4));
+        let sign = vld1q_u64(if !inv { SIGN_FWD.as_ptr() } else { SIGN_BWD.as_ptr() });
+        let mut p = x as *mut f64;
+        let end = p.add(2 * n);
+        while p < end {
+            let x0 = vld1q_f64(p);
+            let x1 = vld1q_f64(p.add(2));
+            let x2 = vld1q_f64(p.add(4));
+            let x3 = vld1q_f64(p.add(6));
+            if !inv {
+                let t0 = vaddq_f64(x0, x2);
+                let t2 = vsubq_f64(x0, x2);
+                let t1 = vaddq_f64(x1, x3);
+                let d = vsubq_f64(x1, x3);
+                let swp = vextq_f64::<1>(d, d);
+                let t3 = vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(swp), sign));
+                vst1q_f64(p, vaddq_f64(t0, t1));
+                vst1q_f64(p.add(2), vsubq_f64(t0, t1));
+                vst1q_f64(p.add(4), vaddq_f64(t2, t3));
+                vst1q_f64(p.add(6), vsubq_f64(t2, t3));
+            } else {
+                let t0 = vaddq_f64(x0, x1);
+                let t1 = vsubq_f64(x0, x1);
+                let t2 = vaddq_f64(x2, x3);
+                let d = vsubq_f64(x2, x3);
+                let swp = vextq_f64::<1>(d, d);
+                let t3 = vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(swp), sign));
+                vst1q_f64(p, vaddq_f64(t0, t2));
+                vst1q_f64(p.add(2), vaddq_f64(t1, t3));
+                vst1q_f64(p.add(4), vsubq_f64(t0, t2));
+                vst1q_f64(p.add(6), vsubq_f64(t1, t3));
+            }
+            p = p.add(8);
+        }
+        true
     }
 }
 
@@ -774,31 +736,8 @@ impl Lanes for Wasm {
         Wasm(core::arch::wasm32::f64x2_mul(self.0, rhs.0))
     }
     #[inline(always)]
-    fn vdiv(self, rhs: Self) -> Self {
-        Wasm(core::arch::wasm32::f64x2_div(self.0, rhs.0))
-    }
-    #[inline(always)]
     fn vneg(self) -> Self {
         Wasm(core::arch::wasm32::f64x2_neg(self.0))
-    }
-    #[inline(always)]
-    fn vabs(self) -> Self {
-        Wasm(core::arch::wasm32::f64x2_abs(self.0))
-    }
-    #[inline(always)]
-    fn vmax(self, rhs: Self) -> Self {
-        Wasm(core::arch::wasm32::f64x2_max(self.0, rhs.0))
-    }
-    #[inline(always)]
-    fn vround(self) -> Self {
-        Wasm(core::arch::wasm32::f64x2_nearest(self.0))
-    }
-    #[inline(always)]
-    fn hmax(self) -> f64 {
-        use core::arch::wasm32::*;
-        let a = f64x2_extract_lane::<0>(self.0);
-        let b = f64x2_extract_lane::<1>(self.0);
-        if a > b { a } else { b }
     }
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
@@ -819,6 +758,43 @@ impl Lanes for Wasm {
     #[inline(always)]
     fn join<const H: usize>(x: Self, y: Self) -> (Self, Self) {
         Self::split::<H>(x, y)
+    }
+    #[inline(always)]
+    unsafe fn narrow_radix4(x: *mut Complex, n: usize, inv: bool) -> bool {
+        use core::arch::wasm32::*;
+        debug_assert!(n.is_multiple_of(4));
+        let sign = if !inv { f64x2(0.0, -0.0) } else { f64x2(-0.0, 0.0) };
+        let mut p = x as *mut v128;
+        let end = p.add(n);
+        while p < end {
+            let x0 = v128_load(p);
+            let x1 = v128_load(p.add(1));
+            let x2 = v128_load(p.add(2));
+            let x3 = v128_load(p.add(3));
+            if !inv {
+                let t0 = f64x2_add(x0, x2);
+                let t2 = f64x2_sub(x0, x2);
+                let t1 = f64x2_add(x1, x3);
+                let d = f64x2_sub(x1, x3);
+                let t3 = v128_xor(i64x2_shuffle::<1, 0>(d, d), sign);
+                v128_store(p, f64x2_add(t0, t1));
+                v128_store(p.add(1), f64x2_sub(t0, t1));
+                v128_store(p.add(2), f64x2_add(t2, t3));
+                v128_store(p.add(3), f64x2_sub(t2, t3));
+            } else {
+                let t0 = f64x2_add(x0, x1);
+                let t1 = f64x2_sub(x0, x1);
+                let t2 = f64x2_add(x2, x3);
+                let d = f64x2_sub(x2, x3);
+                let t3 = v128_xor(i64x2_shuffle::<1, 0>(d, d), sign);
+                v128_store(p, f64x2_add(t0, t2));
+                v128_store(p.add(1), f64x2_add(t1, t3));
+                v128_store(p.add(2), f64x2_sub(t0, t2));
+                v128_store(p.add(3), f64x2_sub(t1, t3));
+            }
+            p = p.add(4);
+        }
+        true
     }
 }
 
@@ -897,39 +873,9 @@ macro_rules! impl_avx2_lanes {
                 unsafe { $name(core::arch::x86_64::_mm256_mul_pd(self.0, rhs.0)) }
             }
             #[inline(always)]
-            fn vdiv(self, rhs: Self) -> Self {
-                unsafe { $name(core::arch::x86_64::_mm256_div_pd(self.0, rhs.0)) }
-            }
-            #[inline(always)]
             fn vneg(self) -> Self {
                 use core::arch::x86_64::*;
                 unsafe { $name(_mm256_xor_pd(self.0, _mm256_set1_pd(-0.0))) }
-            }
-            #[inline(always)]
-            fn vabs(self) -> Self {
-                use core::arch::x86_64::*;
-                unsafe { $name(_mm256_andnot_pd(_mm256_set1_pd(-0.0), self.0)) }
-            }
-            #[inline(always)]
-            fn vmax(self, rhs: Self) -> Self {
-                unsafe { $name(core::arch::x86_64::_mm256_max_pd(self.0, rhs.0)) }
-            }
-            #[inline(always)]
-            fn vround(self) -> Self {
-                use core::arch::x86_64::*;
-                const MODE: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-                unsafe { $name(_mm256_round_pd::<MODE>(self.0)) }
-            }
-            #[inline(always)]
-            fn hmax(self) -> f64 {
-                use core::arch::x86_64::*;
-                unsafe {
-                    let hi = _mm256_extractf128_pd::<1>(self.0);
-                    let lo = _mm256_castpd256_pd128(self.0);
-                    let m = _mm_max_pd(lo, hi);
-                    let shuf = _mm_unpackhi_pd(m, m);
-                    _mm_cvtsd_f64(_mm_max_sd(m, shuf))
-                }
             }
             impl_avx2_fma!($name, $fma);
             // Under lane order [0, 2, 1, 3], H=2 is in-lane unpack and H=1 is permute2f128; both
@@ -949,9 +895,63 @@ macro_rules! impl_avx2_lanes {
             fn join<const H: usize>(x: Self, y: Self) -> (Self, Self) {
                 Self::split::<H>(x, y)
             }
+            // Zero-multiply interleaved radix-4 over two 4-point blocks (8 Complex) per iteration.
             #[inline(always)]
-            fn prefetch(ptr: *const Complex) {
-                ahead(ptr)
+            unsafe fn narrow_radix4(x: *mut Complex, n: usize, inv: bool) -> bool {
+                use core::arch::x86_64::*;
+                debug_assert!(n.is_multiple_of(8));
+                let sign = if !inv {
+                    _mm256_set_pd(-0.0, 0.0, -0.0, 0.0)
+                } else {
+                    _mm256_set_pd(0.0, -0.0, 0.0, -0.0)
+                };
+                let mut p = x as *mut f64;
+                let end = p.add(2 * n);
+                while p < end {
+                    let v0 = _mm256_loadu_pd(p);
+                    let v1 = _mm256_loadu_pd(p.add(4));
+                    let v2 = _mm256_loadu_pd(p.add(8));
+                    let v3 = _mm256_loadu_pd(p.add(12));
+                    let (y0, y1, y2, y3) = if !inv {
+                        let s0 = _mm256_add_pd(v0, v1);
+                        let d0 = _mm256_sub_pd(v0, v1);
+                        let s1 = _mm256_add_pd(v2, v3);
+                        let d1 = _mm256_sub_pd(v2, v3);
+                        let t0 = _mm256_permute2f128_pd::<0x20>(s0, s1);
+                        let t1 = _mm256_permute2f128_pd::<0x31>(s0, s1);
+                        let t2 = _mm256_permute2f128_pd::<0x20>(d0, d1);
+                        let u3 = _mm256_permute2f128_pd::<0x31>(d0, d1);
+                        let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
+                        (
+                            _mm256_add_pd(t0, t1),
+                            _mm256_sub_pd(t0, t1),
+                            _mm256_add_pd(t2, t3),
+                            _mm256_sub_pd(t2, t3),
+                        )
+                    } else {
+                        let a0 = _mm256_permute2f128_pd::<0x20>(v0, v2);
+                        let a1 = _mm256_permute2f128_pd::<0x31>(v0, v2);
+                        let a2 = _mm256_permute2f128_pd::<0x20>(v1, v3);
+                        let a3 = _mm256_permute2f128_pd::<0x31>(v1, v3);
+                        let t0 = _mm256_add_pd(a0, a1);
+                        let t1 = _mm256_sub_pd(a0, a1);
+                        let t2 = _mm256_add_pd(a2, a3);
+                        let u3 = _mm256_sub_pd(a2, a3);
+                        let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
+                        (
+                            _mm256_add_pd(t0, t2),
+                            _mm256_add_pd(t1, t3),
+                            _mm256_sub_pd(t0, t2),
+                            _mm256_sub_pd(t1, t3),
+                        )
+                    };
+                    _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(y0, y1));
+                    _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x20>(y2, y3));
+                    _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x31>(y0, y1));
+                    _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(y2, y3));
+                    p = p.add(16);
+                }
+                true
             }
         }
     };
@@ -967,6 +967,91 @@ macro_rules! impl_avx2_fma {
         #[inline(always)]
         fn fnmadd(self, b: Self, c: Self) -> Self {
             unsafe { $name(core::arch::x86_64::_mm256_fnmadd_pd(self.0, b.0, c.0)) }
+        }
+        // Interleaved AoS radix-4 pass (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
+        #[inline(always)]
+        unsafe fn pass_4_fast(x: *mut Complex, q: usize, core_even: *const Complex, inv: bool) -> bool {
+            use core::arch::x86_64::*;
+            debug_assert!(q >= 4 && q.is_multiple_of(4));
+
+            #[inline(always)]
+            unsafe fn cmul_aos<const SAFE: bool>(z: __m256d, wp: *const f64, inv: bool) -> __m256d {
+                let (wr, wi) = if SAFE {
+                    let w = _mm256_loadu_pd(wp);
+                    (_mm256_movedup_pd(w), _mm256_unpackhi_pd(w, w))
+                } else {
+                    (_mm256_movedup_pd(_mm256_loadu_pd(wp)), _mm256_movedup_pd(_mm256_loadu_pd(wp.add(1))))
+                };
+                let prod = _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi);
+                if !inv { _mm256_fmaddsub_pd(z, wr, prod) } else { _mm256_fmsubadd_pd(z, wr, prod) }
+            }
+
+            #[inline(always)]
+            unsafe fn step<const SAFE: bool>(
+                (p0, p1, p2, p3): (*mut f64, *mut f64, *mut f64, *mut f64),
+                (w1, w2, w3): (*const f64, *const f64, *const f64),
+                sign: __m256d,
+                inv: bool,
+            ) {
+                if !inv {
+                    let (x0, x1) = (_mm256_loadu_pd(p0), _mm256_loadu_pd(p1));
+                    let (x2, x3) = (_mm256_loadu_pd(p2), _mm256_loadu_pd(p3));
+                    let (t0, t2) = (_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2));
+                    let (t1, d) = (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3));
+                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+                    _mm256_storeu_pd(p0, _mm256_add_pd(t0, t1));
+                    _mm256_storeu_pd(p1, cmul_aos::<SAFE>(_mm256_sub_pd(t0, t1), w2, false));
+                    _mm256_storeu_pd(p2, cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
+                    _mm256_storeu_pd(p3, cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
+                } else {
+                    let x0 = _mm256_loadu_pd(p0);
+                    let a1 = cmul_aos::<SAFE>(_mm256_loadu_pd(p1), w2, true);
+                    let a2 = cmul_aos::<SAFE>(_mm256_loadu_pd(p2), w1, true);
+                    let a3 = cmul_aos::<SAFE>(_mm256_loadu_pd(p3), w3, true);
+                    let (t0, t1) = (_mm256_add_pd(x0, a1), _mm256_sub_pd(x0, a1));
+                    let (t2, d) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
+                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+                    _mm256_storeu_pd(p0, _mm256_add_pd(t0, t2));
+                    _mm256_storeu_pd(p1, _mm256_add_pd(t1, t3));
+                    _mm256_storeu_pd(p2, _mm256_sub_pd(t0, t2));
+                    _mm256_storeu_pd(p3, _mm256_sub_pd(t1, t3));
+                }
+            }
+
+            let sign = if !inv {
+                _mm256_set_pd(-0.0, 0.0, -0.0, 0.0)
+            } else {
+                _mm256_set_pd(0.0, -0.0, 0.0, -0.0)
+            };
+            let w1_base = core_even.add(q - 4) as *const f64;
+            let stride = 2 * q;
+            let w2_base = w1_base.add(stride);
+            let w3_base = w2_base.add(stride);
+            let p0_base = x as *mut f64;
+            let p1_base = p0_base.add(stride);
+            let p2_base = p1_base.add(stride);
+            let p3_base = p2_base.add(stride);
+            let mut off = 0;
+            // Two pairs (4 Complex = 64 B) per iteration: first half uses load-port `vmovddup`
+            // within bytes 0..40 of the 64-byte-aligned twiddle line; second half uses a single
+            // 32-byte load over bytes 32..64 (zero cache-line splits, zero OOB, 14 p5 vs 15 FP cyc).
+            while off < stride {
+                step::<false>(
+                    (p0_base.add(off), p1_base.add(off), p2_base.add(off), p3_base.add(off)),
+                    (w1_base.add(off), w2_base.add(off), w3_base.add(off)),
+                    sign,
+                    inv,
+                );
+                let off2 = off + 4;
+                step::<true>(
+                    (p0_base.add(off2), p1_base.add(off2), p2_base.add(off2), p3_base.add(off2)),
+                    (w1_base.add(off2), w2_base.add(off2), w3_base.add(off2)),
+                    sign,
+                    inv,
+                );
+                off += 8;
+            }
+            true
         }
     };
     ($name:ident, false) => {
@@ -1073,39 +1158,13 @@ impl Lanes for Avx512 {
         unsafe { Avx512(core::arch::x86_64::_mm512_mul_pd(self.0, rhs.0)) }
     }
     #[inline(always)]
-    fn vdiv(self, rhs: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_div_pd(self.0, rhs.0)) }
-    }
-    #[inline(always)]
     fn vneg(self) -> Self {
         use core::arch::x86_64::*;
         unsafe {
-            // Bitwise sign flip in integer domain (AVX-512F has no _mm512_xor_pd without DQ).
+            // Integer-domain sign flip (AVX-512F lacks _mm512_xor_pd without DQ).
             let sign = _mm512_set1_epi64(i64::MIN);
             Avx512(_mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(self.0), sign)))
         }
-    }
-    #[inline(always)]
-    fn vabs(self) -> Self {
-        use core::arch::x86_64::*;
-        unsafe {
-            let mask = _mm512_set1_epi64(i64::MAX);
-            Avx512(_mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(self.0), mask)))
-        }
-    }
-    #[inline(always)]
-    fn vmax(self, rhs: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_max_pd(self.0, rhs.0)) }
-    }
-    #[inline(always)]
-    fn vround(self) -> Self {
-        use core::arch::x86_64::*;
-        const MODE: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-        unsafe { Avx512(_mm512_roundscale_pd::<MODE>(self.0)) }
-    }
-    #[inline(always)]
-    fn hmax(self) -> f64 {
-        unsafe { core::arch::x86_64::_mm512_reduce_max_pd(self.0) }
     }
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
@@ -1135,94 +1194,60 @@ impl Lanes for Avx512 {
             _ => unreachable!(),
         }
     }
-    #[inline(always)]
-    fn prefetch(ptr: *const Complex) {
-        ahead(ptr)
-    }
 }
 
-// -----------------------------------------------------------------------------
-// Compile-time / runtime architecture dispatch (`by_arch!`) & type-level flags
-// -----------------------------------------------------------------------------
-
-// `by_arch!(vis fn name<generics>(args) [-> Ret] => kernel)` dispatches to `kernel::<V, generics>`
-// where `V` is the build's `Vector`, or on generic x86-64 builds (and tests) chosen via
-// `dispatch_mode()` inside `#[target_feature]` wrappers.
+// Compile-time / runtime architecture dispatch (`by_arch!`).
 macro_rules! by_arch {
-    ($(#[$attr:meta])* $vis:vis fn $name:ident<$($g:ident: $bound:path),*>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $kernel:ident) => {
+    (@emit $(#[$attr:meta])* $vis:vis fn $name:ident [$($decl:tt)*] [$($pass:tt)*] ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $kernel:ident) => {
         $(#[$attr])*
         #[allow(clippy::too_many_arguments)]
-        $vis fn $name<$($g: $bound),*>($($arg: $ty),*) $(-> $ret)? {
+        $vis fn $name<$($decl)*>($($arg: $ty),*) $(-> $ret)? {
             // SAFETY: `Vector` is enabled at compile time on this target.
             #[cfg(not(any(all(test, feature = "std"), all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))))]
             unsafe {
-                $kernel::<$crate::simd::Vector, $($g),*>($($arg),*)
+                $kernel::<$crate::simd::Vector, $($pass)*>($($arg),*)
             }
             #[cfg(all(any(all(test, feature = "std"), all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma")))), target_arch = "x86_64"))]
             {
                 #[target_feature(enable = "avx512f")]
                 #[allow(clippy::too_many_arguments)]
-                unsafe fn avx512<$($g: $bound),*>($($arg: $ty),*) $(-> $ret)? {
-                    $kernel::<$crate::simd::Avx512, $($g),*>($($arg),*)
+                unsafe fn avx512<$($decl)*>($($arg: $ty),*) $(-> $ret)? {
+                    $kernel::<$crate::simd::Avx512, $($pass)*>($($arg),*)
                 }
                 #[target_feature(enable = "avx2,fma")]
                 #[allow(clippy::too_many_arguments)]
-                unsafe fn avx2_fma<$($g: $bound),*>($($arg: $ty),*) $(-> $ret)? {
-                    $kernel::<$crate::simd::Avx2, $($g),*>($($arg),*)
+                unsafe fn avx2_fma<$($decl)*>($($arg: $ty),*) $(-> $ret)? {
+                    $kernel::<$crate::simd::Avx2, $($pass)*>($($arg),*)
                 }
                 #[target_feature(enable = "avx2")]
                 #[allow(clippy::too_many_arguments)]
-                unsafe fn avx2<$($g: $bound),*>($($arg: $ty),*) $(-> $ret)? {
-                    $kernel::<$crate::simd::Avx2NoFma, $($g),*>($($arg),*)
+                unsafe fn avx2<$($decl)*>($($arg: $ty),*) $(-> $ret)? {
+                    $kernel::<$crate::simd::Avx2NoFma, $($pass)*>($($arg),*)
                 }
                 // SAFETY: `dispatch_mode` reports 8 only with AVX-512F, 4 only with AVX2+FMA, 3 only with AVX2.
                 match $crate::simd::dispatch_mode() {
-                    8 => unsafe { avx512::<$($g),*>($($arg),*) },
-                    4 => unsafe { avx2_fma::<$($g),*>($($arg),*) },
-                    3 => unsafe { avx2::<$($g),*>($($arg),*) },
-                    _ => unsafe { $kernel::<f64, $($g),*>($($arg),*) },
+                    8 => unsafe { avx512::<$($pass)*>($($arg),*) },
+                    4 => unsafe { avx2_fma::<$($pass)*>($($arg),*) },
+                    3 => unsafe { avx2::<$($pass)*>($($arg),*) },
+                    _ => unsafe { $kernel::<f64, $($pass)*>($($arg),*) },
                 }
             }
             #[cfg(all(test, feature = "std", not(target_arch = "x86_64")))]
             match $crate::simd::dispatch_mode() {
-                1 => unsafe { $kernel::<f64, $($g),*>($($arg),*) },
-                _ => unsafe { $kernel::<$crate::simd::Vector, $($g),*>($($arg),*) },
+                1 => unsafe { $kernel::<f64, $($pass)*>($($arg),*) },
+                _ => unsafe { $kernel::<$crate::simd::Vector, $($pass)*>($($arg),*) },
             }
         }
+    };
+    ($(#[$attr:meta])* $vis:vis fn $name:ident<$(const $c:ident: bool),+>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $kernel:ident) => {
+        $crate::simd::by_arch!(@emit $(#[$attr])* $vis fn $name [$(const $c: bool),+] [$($c),+] ($($arg: $ty),*) $(-> $ret)? => $kernel);
+    };
+    ($(#[$attr:meta])* $vis:vis fn $name:ident<$($g:ident: $bound:path),*>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $kernel:ident) => {
+        $crate::simd::by_arch!(@emit $(#[$attr])* $vis fn $name [$($g: $bound),*] [$($g),*] ($($arg: $ty),*) $(-> $ret)? => $kernel);
     };
 }
 pub(crate) use by_arch;
 
-// A flag as a type, so no hot loop branches on a runtime boolean.
-pub(crate) trait Flag {
-    const ON: bool;
-}
-pub(crate) struct On;
-pub(crate) struct Off;
-impl Flag for On {
-    const ON: bool = true;
-}
-impl Flag for Off {
-    const ON: bool = false;
-}
-
-macro_rules! typed {
-    ($ty:ident = $flag:expr $(, $rest:ident = $more:expr)* => $body:expr) => {
-        if $flag {
-            type $ty = $crate::simd::On;
-            $crate::simd::typed!($($rest = $more),* => $body)
-        } else {
-            type $ty = $crate::simd::Off;
-            $crate::simd::typed!($($rest = $more),* => $body)
-        }
-    };
-    (=> $body:expr) => {
-        $body
-    };
-}
-pub(crate) use typed;
-
-// Reinterpret a `u64` buffer as `Complex` points (two `u64` words per `Complex`, identical 8-byte alignment).
 #[inline(always)]
 pub(crate) fn as_complex_mut(words: &mut [u64]) -> &mut [Complex] {
     // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s (16 bytes, align 8), `u64` is 8 bytes align 8.

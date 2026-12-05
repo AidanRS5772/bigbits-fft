@@ -175,7 +175,7 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), FftError> {
     sp.mul_assign(&plan.forward(&cy, &mut sb));
     let mut sout = vec![Complex::ZERO; len];
     plan.invert(sp, &mut sout);
-    assert_eq!(sout, cout);
+    assert!(rel_err(&sout, &cout) < 1e-13);
     println!("Lent tables: Product, Convolution, and SpectrumPlan");
     Ok(())
 }

@@ -237,7 +237,20 @@ fn on_the_stack<const N: usize>() {
         plan.invert(prod, s_out.as_flattened_mut());
     });
     assert_eq!(made, 0, "stack SpectrumPlan<{N}> allocated");
-    assert_eq!(&c_out.as_flattened()[..2 * N - 1], &s_out.as_flattened()[..2 * N - 1]);
+    let diff = c_out
+        .as_flattened()
+        .iter()
+        .zip(s_out.as_flattened())
+        .take(2 * N - 1)
+        .map(|(x, y)| ((x.re - y.re).powi(2) + (x.im - y.im).powi(2)).sqrt())
+        .fold(0.0f64, f64::max);
+    let norm = s_out
+        .as_flattened()
+        .iter()
+        .take(2 * N - 1)
+        .map(|x| (x.re * x.re + x.im * x.im).sqrt())
+        .fold(1.0f64, f64::max);
+    assert!(diff / norm < 1e-13, "stack Convolution<{N}> vs SpectrumPlan<{N}> rel diff {}", diff / norm);
 }
 
 #[test]
