@@ -255,7 +255,70 @@ pub(crate) trait Lanes: Copy {
         false
     }
     #[inline(always)]
-    unsafe fn pass_4_fast(_x: *mut Complex, _q: usize, _core_even: *const Complex, _inv: bool) -> bool {
+    unsafe fn leaf_16_fast(_x: *mut Complex, _n: usize, _inv: bool) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn single_layer_fast(_x: *mut Complex, _m: usize, _h: usize, _tw: *const Complex, _inv: bool) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn single_layer_zp_fast(_x: *mut Complex, _h: usize, _tw: *const Complex) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn pass_4_fast<const ZP: bool>(_x: *mut Complex, _q: usize, _core_even: *const Complex, _inv: bool) -> bool {
+        false
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_3_fast<const ZP: bool>(
+        _buf: *mut Complex,
+        _total: usize,
+        _len: usize,
+        _leg: usize,
+        _tw: *const Complex,
+        _whole: usize,
+        _inv: bool,
+    ) -> bool {
+        false
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_5_fast<const ZP: bool>(
+        _buf: *mut Complex,
+        _total: usize,
+        _len: usize,
+        _leg: usize,
+        _tw: *const Complex,
+        _whole: usize,
+        _inv: bool,
+        _prefetch: Option<usize>,
+    ) -> bool {
+        false
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_7_fast<const ZP: bool>(
+        _buf: *mut Complex,
+        _total: usize,
+        _len: usize,
+        _leg: usize,
+        _tw: *const Complex,
+        _whole: usize,
+        _inv: bool,
+        _prefetch: Option<usize>,
+    ) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn scale_and_accumulate_4(
+        _coefs: *const f64,
+        _out: *mut u64,
+        _n_limbs: usize,
+        _inv: f64,
+        _carry: &mut i64,
+    ) -> bool {
         false
     }
 }
@@ -275,6 +338,12 @@ pub(crate) fn csub<V: Lanes>((ar, ai): (V, V), (br, bi): (V, V)) -> (V, V) {
 #[inline(always)]
 pub(crate) fn cmul<V: Lanes>((ar, ai): (V, V), (wr, wi): (V, V)) -> (V, V) {
     (ai.fnmadd(wi, ar.vmul(wr)), ai.fmadd(wr, ar.vmul(wi)))
+}
+
+// (cr + i ci) + (ar + i ai) * (br + i bi)
+#[inline(always)]
+pub(crate) fn cmadd<V: Lanes>((cr, ci): (V, V), (ar, ai): (V, V), (br, bi): (V, V)) -> (V, V) {
+    (ar.fmadd(br, ai.fnmadd(bi, cr)), ar.fmadd(bi, ai.fmadd(br, ci)))
 }
 
 // (ar + i ai) * (wr - i wi) = (ar wr + ai wi) + i (ai wr - ar wi)
@@ -852,17 +921,20 @@ macro_rules! impl_avx2_lanes {
             unsafe fn load_complex_rev(src: *const Complex) -> (Self, Self) {
                 use core::arch::x86_64::*;
                 let p = src as *const f64;
-                let (a, b) = (_mm256_loadu_pd(p.sub(2)), _mm256_loadu_pd(p.sub(6)));
-                let (re, im) = (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b));
-                ($name(_mm256_permute2f128_pd(re, re, 0x01)), $name(_mm256_permute2f128_pd(im, im, 0x01)))
+                // Build `[z[r], z[r-1]]` and `[z[r-2], z[r-3]]` via 128-bit loads + `vinsertf128`
+                // so LLVM does not lower `vperm2f128(vunpck)` into four 3-cycle `vpermpd`s.
+                let a = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(p)), _mm_loadu_pd(p.sub(2)));
+                let b = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(p.sub(4))), _mm_loadu_pd(p.sub(6)));
+                ($name(_mm256_unpacklo_pd(a, b)), $name(_mm256_unpackhi_pd(a, b)))
             }
             #[inline(always)]
             unsafe fn store_complex_rev(dst: *mut Complex, re: Self, im: Self) {
                 use core::arch::x86_64::*;
                 let p = dst as *mut f64;
-                let (lo, hi) = (_mm256_unpacklo_pd(re.0, im.0), _mm256_unpackhi_pd(re.0, im.0));
-                _mm256_storeu_pd(p.sub(2), _mm256_permute2f128_pd(lo, lo, 0x01));
-                _mm256_storeu_pd(p.sub(6), _mm256_permute2f128_pd(hi, hi, 0x01));
+                let re_swp = _mm256_permute2f128_pd::<0x01>(re.0, re.0);
+                let im_swp = _mm256_permute2f128_pd::<0x01>(im.0, im.0);
+                _mm256_storeu_pd(p.sub(2), _mm256_unpacklo_pd(re_swp, im_swp));
+                _mm256_storeu_pd(p.sub(6), _mm256_unpackhi_pd(re_swp, im_swp));
             }
             #[inline(always)]
             fn vadd(self, rhs: Self) -> Self {
@@ -957,8 +1029,105 @@ macro_rules! impl_avx2_lanes {
                 }
                 true
             }
+            // 4-limb SIMD scale, magic-bias round to unsigned 52-bit digits (u_k = d_k + 2^51),
+            // 4x4 transpose, unbiased (lo: u64, hi: i64) split, and 1-carry-add/limb propagation.
+            #[inline(always)]
+            unsafe fn scale_and_accumulate_4(
+                coefs: *const f64,
+                out: *mut u64,
+                n_limbs: usize,
+                inv_s: f64,
+                carry: &mut i64,
+            ) -> bool {
+                use core::arch::x86_64::*;
+                const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
+                debug_assert!(n_limbs.is_multiple_of(4));
+                let inv = Self::splat(inv_s);
+                let magic = Self::splat(ROUND_MAGIC);
+                let mask52 = _mm256_set1_epi64x((1i64 << 52) - 1);
+                let mask16 = _mm256_set1_epi64x(0xFFFF);
+                let mask32 = _mm256_set1_epi64x(0xFFFF_FFFF);
+                // Bias of u_k = d_k + 2^51 is 2^51 + ((1<<3)+(1<<19)+(1<<35))*2^64;
+                // subtracting 2^19 from `b` (weight 2^32) cancels 2^51 without underflow (u2 > 2^50).
+                let bias_b = _mm256_set1_epi64x(1i64 << 19);
+                let bias_hi = _mm256_set1_epi64x((1i64 << 3) | (1i64 << 19) | (1i64 << 35));
+
+                let mut c = *carry;
+                let mut k = 0;
+                while k < n_limbs {
+                    let p = coefs.add(4 * k);
+                    let r0 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p).fmadd(inv, magic).0), mask52);
+                    let r1 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p.add(4)).fmadd(inv, magic).0), mask52);
+                    let r2 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p.add(8)).fmadd(inv, magic).0), mask52);
+                    let r3 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p.add(12)).fmadd(inv, magic).0), mask52);
+
+                    let t0 = _mm256_unpacklo_epi64(r0, r1);
+                    let t1 = _mm256_unpackhi_epi64(r0, r1);
+                    let t2 = _mm256_unpacklo_epi64(r2, r3);
+                    let t3 = _mm256_unpackhi_epi64(r2, r3);
+                    let u0 = _mm256_permute2x128_si256::<0x20>(t0, t2);
+                    let u1 = _mm256_permute2x128_si256::<0x20>(t1, t3);
+                    let u2 = _mm256_permute2x128_si256::<0x31>(t0, t2);
+                    let u3 = _mm256_permute2x128_si256::<0x31>(t1, t3);
+
+                    let a = _mm256_add_epi64(u0, _mm256_slli_epi64::<16>(_mm256_and_si256(u1, mask16)));
+                    let b = _mm256_sub_epi64(
+                        _mm256_add_epi64(
+                            _mm256_add_epi64(u2, _mm256_srli_epi64::<16>(u1)),
+                            _mm256_slli_epi64::<16>(_mm256_and_si256(u3, mask16)),
+                        ),
+                        bias_b,
+                    );
+                    let b2 = _mm256_add_epi64(b, _mm256_srli_epi64::<32>(a));
+                    let lo_v = _mm256_or_si256(_mm256_and_si256(a, mask32), _mm256_slli_epi64::<32>(b2));
+                    let hi_v = _mm256_sub_epi64(
+                        _mm256_add_epi64(_mm256_srli_epi64::<16>(u3), _mm256_srli_epi64::<32>(b2)),
+                        bias_hi,
+                    );
+
+                    let lo01 = _mm256_castsi256_si128(lo_v);
+                    let lo23 = _mm256_extracti128_si256::<1>(lo_v);
+                    let hi01 = _mm256_castsi256_si128(hi_v);
+                    let hi23 = _mm256_extracti128_si256::<1>(hi_v);
+                    let dst = out.add(k);
+
+                    #[inline(always)]
+                    unsafe fn prop(lo: u64, hi: i64, dst: *mut u64, c: &mut i64) {
+                        let prev = *c;
+                        let (w, cf) = lo.carrying_add(prev as u64, false);
+                        *dst = w;
+                        *c = (hi as u64).carrying_add((prev >> 63) as u64, cf).0 as i64;
+                    }
+                    prop(_mm_cvtsi128_si64(lo01) as u64, _mm_cvtsi128_si64(hi01), dst, &mut c);
+                    prop(_mm_extract_epi64::<1>(lo01) as u64, _mm_extract_epi64::<1>(hi01), dst.add(1), &mut c);
+                    prop(_mm_cvtsi128_si64(lo23) as u64, _mm_cvtsi128_si64(hi23), dst.add(2), &mut c);
+                    prop(_mm_extract_epi64::<1>(lo23) as u64, _mm_extract_epi64::<1>(hi23), dst.add(3), &mut c);
+                    k += 4;
+                }
+                *carry = c;
+                true
+            }
         }
     };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_cmul_aos<const SAFE: bool>(
+    z: core::arch::x86_64::__m256d,
+    wp: *const f64,
+    inv: bool,
+) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::*;
+    let (wr, wi) = if SAFE {
+        let w = _mm256_loadu_pd(wp);
+        (_mm256_movedup_pd(w), _mm256_unpackhi_pd(w, w))
+    } else {
+        (_mm256_movedup_pd(_mm256_loadu_pd(wp)), _mm256_movedup_pd(_mm256_loadu_pd(wp.add(1))))
+    };
+    let prod = _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi);
+    if !inv { _mm256_fmaddsub_pd(z, wr, prod) } else { _mm256_fmsubadd_pd(z, wr, prod) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -972,26 +1141,72 @@ macro_rules! impl_avx2_fma {
         fn fnmadd(self, b: Self, c: Self) -> Self {
             unsafe { $name(core::arch::x86_64::_mm256_fnmadd_pd(self.0, b.0, c.0)) }
         }
-        // Interleaved AoS radix-4 pass (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
+        // Interleaved AoS radix-2 top layer using single 32-byte twiddle loads (zero split loads).
         #[inline(always)]
-        unsafe fn pass_4_fast(x: *mut Complex, q: usize, core_even: *const Complex, inv: bool) -> bool {
+        unsafe fn single_layer_fast(x: *mut Complex, m: usize, h: usize, tw: *const Complex, inv: bool) -> bool {
             use core::arch::x86_64::*;
-            debug_assert!(q >= 4 && q.is_multiple_of(4));
+            debug_assert!(h >= 4 && h.is_multiple_of(4));
 
             #[inline(always)]
-            unsafe fn cmul_aos<const SAFE: bool>(z: __m256d, wp: *const f64, inv: bool) -> __m256d {
-                let (wr, wi) = if SAFE {
-                    let w = _mm256_loadu_pd(wp);
-                    (_mm256_movedup_pd(w), _mm256_unpackhi_pd(w, w))
+            unsafe fn step(ap: *mut f64, bp: *mut f64, wp: *const f64, inv: bool) {
+                let a = _mm256_loadu_pd(ap);
+                let b = _mm256_loadu_pd(bp);
+                if !inv {
+                    let u = _mm256_add_pd(a, b);
+                    let v = avx2_cmul_aos::<true>(_mm256_sub_pd(a, b), wp, false);
+                    _mm256_storeu_pd(ap, u);
+                    _mm256_storeu_pd(bp, v);
                 } else {
-                    (_mm256_movedup_pd(_mm256_loadu_pd(wp)), _mm256_movedup_pd(_mm256_loadu_pd(wp.add(1))))
-                };
-                let prod = _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi);
-                if !inv { _mm256_fmaddsub_pd(z, wr, prod) } else { _mm256_fmsubadd_pd(z, wr, prod) }
+                    let bw = avx2_cmul_aos::<true>(b, wp, true);
+                    _mm256_storeu_pd(ap, _mm256_add_pd(a, bw));
+                    _mm256_storeu_pd(bp, _mm256_sub_pd(a, bw));
+                }
             }
 
+            let tw_f = tw as *const f64;
+            let end = 2 * h;
+            let mut k = 0;
+            while k < m {
+                let a = x.add(k) as *mut f64;
+                let b = x.add(k + h) as *mut f64;
+                let mut off = 0;
+                while off < end {
+                    step(a.add(off), b.add(off), tw_f.add(off), inv);
+                    let off2 = off + 4;
+                    step(a.add(off2), b.add(off2), tw_f.add(off2), inv);
+                    off += 8;
+                }
+                k += 2 * h;
+            }
+            true
+        }
+        // Zero-padded forward top radix-2 layer (`b == 0`): `a` stays unchanged, `b = a * w`.
+        #[inline(always)]
+        unsafe fn single_layer_zp_fast(x: *mut Complex, h: usize, tw: *const Complex) -> bool {
+            use core::arch::x86_64::*;
+            debug_assert!(h >= 4 && h.is_multiple_of(4));
+            let a = x as *const f64;
+            let b = x.add(h) as *mut f64;
+            let tw_f = tw as *const f64;
+            let end = 2 * h;
+            let mut off = 0;
+            while off < end {
+                _mm256_storeu_pd(b.add(off), avx2_cmul_aos::<false>(_mm256_loadu_pd(a.add(off)), tw_f.add(off), false));
+                let off2 = off + 4;
+                _mm256_storeu_pd(b.add(off2), avx2_cmul_aos::<true>(_mm256_loadu_pd(a.add(off2)), tw_f.add(off2), false));
+                off += 8;
+            }
+            true
+        }
+        // Interleaved AoS radix-4 pass (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
+        #[inline(always)]
+        unsafe fn pass_4_fast<const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex, inv: bool) -> bool {
+            use core::arch::x86_64::*;
+            debug_assert!(q >= 4 && q.is_multiple_of(4));
+            debug_assert!(!ZP || !inv);
+
             #[inline(always)]
-            unsafe fn step<const SAFE: bool>(
+            unsafe fn step<const SAFE: bool, const ZP: bool>(
                 (p0, p1, p2, p3): (*mut f64, *mut f64, *mut f64, *mut f64),
                 (w1, w2, w3): (*const f64, *const f64, *const f64),
                 sign: __m256d,
@@ -999,19 +1214,22 @@ macro_rules! impl_avx2_fma {
             ) {
                 if !inv {
                     let (x0, x1) = (_mm256_loadu_pd(p0), _mm256_loadu_pd(p1));
-                    let (x2, x3) = (_mm256_loadu_pd(p2), _mm256_loadu_pd(p3));
-                    let (t0, t2) = (_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2));
-                    let (t1, d) = (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3));
+                    let ((t0, t2), (t1, d)) = if ZP {
+                        ((x0, x0), (x1, x1))
+                    } else {
+                        let (x2, x3) = (_mm256_loadu_pd(p2), _mm256_loadu_pd(p3));
+                        ((_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2)), (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3)))
+                    };
                     let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
                     _mm256_storeu_pd(p0, _mm256_add_pd(t0, t1));
-                    _mm256_storeu_pd(p1, cmul_aos::<SAFE>(_mm256_sub_pd(t0, t1), w2, false));
-                    _mm256_storeu_pd(p2, cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
-                    _mm256_storeu_pd(p3, cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
+                    _mm256_storeu_pd(p1, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t0, t1), w2, false));
+                    _mm256_storeu_pd(p2, avx2_cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
+                    _mm256_storeu_pd(p3, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
                 } else {
                     let x0 = _mm256_loadu_pd(p0);
-                    let a1 = cmul_aos::<SAFE>(_mm256_loadu_pd(p1), w2, true);
-                    let a2 = cmul_aos::<SAFE>(_mm256_loadu_pd(p2), w1, true);
-                    let a3 = cmul_aos::<SAFE>(_mm256_loadu_pd(p3), w3, true);
+                    let a1 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p1), w2, true);
+                    let a2 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p2), w1, true);
+                    let a3 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p3), w3, true);
                     let (t0, t1) = (_mm256_add_pd(x0, a1), _mm256_sub_pd(x0, a1));
                     let (t2, d) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
                     let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
@@ -1040,20 +1258,549 @@ macro_rules! impl_avx2_fma {
             // within bytes 0..40 of the 64-byte-aligned twiddle line; second half uses a single
             // 32-byte load over bytes 32..64 (zero cache-line splits, zero OOB, 14 p5 vs 15 FP cyc).
             while off < stride {
-                step::<false>(
+                step::<false, ZP>(
                     (p0_base.add(off), p1_base.add(off), p2_base.add(off), p3_base.add(off)),
                     (w1_base.add(off), w2_base.add(off), w3_base.add(off)),
                     sign,
                     inv,
                 );
                 let off2 = off + 4;
-                step::<true>(
+                step::<true, ZP>(
                     (p0_base.add(off2), p1_base.add(off2), p2_base.add(off2), p3_base.add(off2)),
                     (w1_base.add(off2), w2_base.add(off2), w3_base.add(off2)),
                     sign,
                     inv,
                 );
                 off += 8;
+            }
+            true
+        }
+        // Fused radix-16 leaf: `pass_4(q=4)` + 4-point XMM butterflies with compile-time roots.
+        #[inline(always)]
+        unsafe fn leaf_16_fast(x: *mut Complex, n: usize, inv: bool) -> bool {
+            use core::arch::x86_64::*;
+            const COS_PI_8: f64 = 0.923_879_532_511_286_7;
+            const SIN_PI_8: f64 = 0.382_683_432_365_089_8;
+            const R: f64 = core::f64::consts::FRAC_1_SQRT_2;
+            debug_assert!(n.is_multiple_of(16));
+
+            #[inline(always)]
+            unsafe fn wi_alt(im0: f64, im1: f64, inv: bool) -> __m256d {
+                if !inv {
+                    _mm256_set_pd(im1, -im1, im0, -im0)
+                } else {
+                    _mm256_set_pd(-im1, im1, -im0, im0)
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn cmul_k(z: __m256d, wr: __m256d, wi: __m256d) -> __m256d {
+                _mm256_fmadd_pd(z, wr, _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi))
+            }
+
+            #[inline(always)]
+            unsafe fn pair_4_fwd(
+                (v0, v1, v2, v3): (__m256d, __m256d, __m256d, __m256d),
+                sign: __m256d,
+                p: *mut f64,
+            ) {
+                let s0 = _mm256_add_pd(v0, v1);
+                let d0 = _mm256_sub_pd(v0, v1);
+                let s1 = _mm256_add_pd(v2, v3);
+                let d1 = _mm256_sub_pd(v2, v3);
+                let t0 = _mm256_permute2f128_pd::<0x20>(s0, s1);
+                let t1 = _mm256_permute2f128_pd::<0x31>(s0, s1);
+                let t2 = _mm256_permute2f128_pd::<0x20>(d0, d1);
+                let u3 = _mm256_permute2f128_pd::<0x31>(d0, d1);
+                let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
+                let (y0, y1) = (_mm256_add_pd(t0, t1), _mm256_sub_pd(t0, t1));
+                let (y2, y3) = (_mm256_add_pd(t2, t3), _mm256_sub_pd(t2, t3));
+                _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(y0, y1));
+                _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x20>(y2, y3));
+                _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x31>(y0, y1));
+                _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(y2, y3));
+            }
+
+            #[inline(always)]
+            unsafe fn pair_4_inv(p: *const f64, sign: __m256d) -> (__m256d, __m256d, __m256d, __m256d) {
+                let (v0, v1) = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(4)));
+                let (v2, v3) = (_mm256_loadu_pd(p.add(8)), _mm256_loadu_pd(p.add(12)));
+                let a0 = _mm256_permute2f128_pd::<0x20>(v0, v2);
+                let a1 = _mm256_permute2f128_pd::<0x31>(v0, v2);
+                let a2 = _mm256_permute2f128_pd::<0x20>(v1, v3);
+                let a3 = _mm256_permute2f128_pd::<0x31>(v1, v3);
+                let (t0, t1) = (_mm256_add_pd(a0, a1), _mm256_sub_pd(a0, a1));
+                let (t2, u3) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
+                let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
+                let (y0, y1) = (_mm256_add_pd(t0, t2), _mm256_add_pd(t1, t3));
+                let (y2, y3) = (_mm256_sub_pd(t0, t2), _mm256_sub_pd(t1, t3));
+                (
+                    _mm256_permute2f128_pd::<0x20>(y0, y1),
+                    _mm256_permute2f128_pd::<0x20>(y2, y3),
+                    _mm256_permute2f128_pd::<0x31>(y0, y1),
+                    _mm256_permute2f128_pd::<0x31>(y2, y3),
+                )
+            }
+
+            let sign = if !inv {
+                _mm256_set_pd(-0.0, 0.0, -0.0, 0.0)
+            } else {
+                _mm256_set_pd(0.0, -0.0, 0.0, -0.0)
+            };
+            let w1a_r = _mm256_set_pd(COS_PI_8, COS_PI_8, 1.0, 1.0);
+            let w1a_i = wi_alt(0.0, -SIN_PI_8, inv);
+            let w2a_r = _mm256_set_pd(R, R, 1.0, 1.0);
+            let w2a_i = wi_alt(0.0, -R, inv);
+            let w3a_r = _mm256_set_pd(SIN_PI_8, SIN_PI_8, 1.0, 1.0);
+            let w3a_i = wi_alt(0.0, -COS_PI_8, inv);
+            let w1b_r = _mm256_set_pd(SIN_PI_8, SIN_PI_8, R, R);
+            let w1b_i = wi_alt(-R, -COS_PI_8, inv);
+            let w2b_r = _mm256_set_pd(-R, -R, 0.0, 0.0);
+            let w2b_i = wi_alt(-1.0, -R, inv);
+            let w3b_r = _mm256_set_pd(-COS_PI_8, -COS_PI_8, -R, -R);
+            let w3b_i = wi_alt(-R, SIN_PI_8, inv);
+
+            let mut p = x as *mut f64;
+            let end = p.add(2 * n);
+            if !inv {
+                while p < end {
+                    let (a0, a1) = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(8)));
+                    let (a2, a3) = (_mm256_loadu_pd(p.add(16)), _mm256_loadu_pd(p.add(24)));
+                    let (t0, t2) = (_mm256_add_pd(a0, a2), _mm256_sub_pd(a0, a2));
+                    let (t1, d) = (_mm256_add_pd(a1, a3), _mm256_sub_pd(a1, a3));
+                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+                    let u0a = _mm256_add_pd(t0, t1);
+                    let u1a = cmul_k(_mm256_sub_pd(t0, t1), w2a_r, w2a_i);
+                    let u2a = cmul_k(_mm256_add_pd(t2, t3), w1a_r, w1a_i);
+                    let u3a = cmul_k(_mm256_sub_pd(t2, t3), w3a_r, w3a_i);
+
+                    let (b0, b1) = (_mm256_loadu_pd(p.add(4)), _mm256_loadu_pd(p.add(12)));
+                    let (b2, b3) = (_mm256_loadu_pd(p.add(20)), _mm256_loadu_pd(p.add(28)));
+                    let (s0, s2) = (_mm256_add_pd(b0, b2), _mm256_sub_pd(b0, b2));
+                    let (s1, e) = (_mm256_add_pd(b1, b3), _mm256_sub_pd(b1, b3));
+                    let s3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(e), sign);
+                    let u0b = _mm256_add_pd(s0, s1);
+                    let u1b = cmul_k(_mm256_sub_pd(s0, s1), w2b_r, w2b_i);
+                    let u2b = cmul_k(_mm256_add_pd(s2, s3), w1b_r, w1b_i);
+                    let u3b = cmul_k(_mm256_sub_pd(s2, s3), w3b_r, w3b_i);
+
+                    pair_4_fwd((u0a, u0b, u1a, u1b), sign, p);
+                    pair_4_fwd((u2a, u2b, u3a, u3b), sign, p.add(16));
+                    p = p.add(32);
+                }
+            } else {
+                while p < end {
+                    let (u0a, u0b, u1a, u1b) = pair_4_inv(p, sign);
+                    let (u2a, u2b, u3a, u3b) = pair_4_inv(p.add(16), sign);
+
+                    let q1a = cmul_k(u1a, w2a_r, w2a_i);
+                    let q2a = cmul_k(u2a, w1a_r, w1a_i);
+                    let q3a = cmul_k(u3a, w3a_r, w3a_i);
+                    let (t0, t1) = (_mm256_add_pd(u0a, q1a), _mm256_sub_pd(u0a, q1a));
+                    let (t2, d) = (_mm256_add_pd(q2a, q3a), _mm256_sub_pd(q2a, q3a));
+                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+                    _mm256_storeu_pd(p, _mm256_add_pd(t0, t2));
+                    _mm256_storeu_pd(p.add(8), _mm256_add_pd(t1, t3));
+                    _mm256_storeu_pd(p.add(16), _mm256_sub_pd(t0, t2));
+                    _mm256_storeu_pd(p.add(24), _mm256_sub_pd(t1, t3));
+
+                    let q1b = cmul_k(u1b, w2b_r, w2b_i);
+                    let q2b = cmul_k(u2b, w1b_r, w1b_i);
+                    let q3b = cmul_k(u3b, w3b_r, w3b_i);
+                    let (s0, s1) = (_mm256_add_pd(u0b, q1b), _mm256_sub_pd(u0b, q1b));
+                    let (s2, e) = (_mm256_add_pd(q2b, q3b), _mm256_sub_pd(q2b, q3b));
+                    let s3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(e), sign);
+                    _mm256_storeu_pd(p.add(4), _mm256_add_pd(s0, s2));
+                    _mm256_storeu_pd(p.add(12), _mm256_add_pd(s1, s3));
+                    _mm256_storeu_pd(p.add(20), _mm256_sub_pd(s0, s2));
+                    _mm256_storeu_pd(p.add(28), _mm256_sub_pd(s1, s3));
+                    p = p.add(32);
+                }
+            }
+            true
+        }
+        // Interleaved AoS radix-3 pass (3 data YMMs, zero spills, 8 Port-5 shuffles vs 16).
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn pass_3_fast<const ZP: bool>(
+            buf: *mut Complex,
+            total: usize,
+            len: usize,
+            leg: usize,
+            tw: *const Complex,
+            whole: usize,
+            inv: bool,
+        ) -> bool {
+            use core::arch::x86_64::*;
+            const R3_S1: f64 = 0.866_025_403_784_438_6;
+            debug_assert!(whole.is_multiple_of(4));
+            debug_assert!(!ZP || (!inv && total == len));
+
+            #[inline(always)]
+            unsafe fn step<const SAFE: bool, const ZP: bool>(
+                (p0, p1, p2): (*mut f64, *mut f64, *mut f64),
+                (w1, w2): (*const f64, *const f64),
+                half: __m256d,
+                s1_alt: __m256d,
+                inv: bool,
+            ) {
+                let x0 = _mm256_loadu_pd(p0);
+                let mut x1 = _mm256_loadu_pd(p1);
+                let (t1, t2) = if ZP {
+                    (x1, x1)
+                } else {
+                    let mut x2 = _mm256_loadu_pd(p2);
+                    if inv {
+                        x1 = avx2_cmul_aos::<SAFE>(x1, w1, true);
+                        x2 = avx2_cmul_aos::<SAFE>(x2, w2, true);
+                    }
+                    (_mm256_add_pd(x1, x2), _mm256_sub_pd(x1, x2))
+                };
+                let y0 = _mm256_add_pd(x0, t1);
+                let m1 = _mm256_fnmadd_pd(half, t1, x0);
+                let m2 = _mm256_mul_pd(_mm256_permute_pd::<0x5>(t2), s1_alt);
+                let mut y1 = _mm256_add_pd(m1, m2);
+                let mut y2 = _mm256_sub_pd(m1, m2);
+                if !inv {
+                    y1 = avx2_cmul_aos::<SAFE>(y1, w1, false);
+                    y2 = avx2_cmul_aos::<SAFE>(y2, w2, false);
+                }
+                _mm256_storeu_pd(p0, y0);
+                _mm256_storeu_pd(p1, y1);
+                _mm256_storeu_pd(p2, y2);
+            }
+
+            let half = _mm256_set1_pd(0.5);
+            let s1_alt = if inv {
+                _mm256_set_pd(R3_S1, -R3_S1, R3_S1, -R3_S1)
+            } else {
+                _mm256_set_pd(-R3_S1, R3_S1, -R3_S1, R3_S1)
+            };
+            let stride = 2 * leg;
+            let end = 2 * whole;
+            let w1_base = tw as *const f64;
+            let w2_base = w1_base.add(stride);
+            let mut block = 0;
+            while block < total {
+                let p0_base = buf.add(block) as *mut f64;
+                let p1_base = p0_base.add(stride);
+                let p2_base = p1_base.add(stride);
+                let mut off = 0;
+                while off < end {
+                    step::<false, ZP>(
+                        (p0_base.add(off), p1_base.add(off), p2_base.add(off)),
+                        (w1_base.add(off), w2_base.add(off)),
+                        half,
+                        s1_alt,
+                        inv,
+                    );
+                    let off2 = off + 4;
+                    step::<true, ZP>(
+                        (p0_base.add(off2), p1_base.add(off2), p2_base.add(off2)),
+                        (w1_base.add(off2), w2_base.add(off2)),
+                        half,
+                        s1_alt,
+                        inv,
+                    );
+                    off += 8;
+                }
+                if ZP {
+                    break;
+                }
+                block += len;
+            }
+            true
+        }
+        // Interleaved AoS radix-5 pass (Winograd, 5 data YMMs, zero YMM spills, 16 P5 vs 30).
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn pass_5_fast<const ZP: bool>(
+            buf: *mut Complex,
+            total: usize,
+            len: usize,
+            leg: usize,
+            tw: *const Complex,
+            whole: usize,
+            inv: bool,
+            prefetch: Option<usize>,
+        ) -> bool {
+            use core::arch::x86_64::*;
+            const R5_C2: f64 = 0.559_016_994_374_947_5;
+            const R5_S1: f64 = 0.951_056_516_295_153_5;
+            const R5_S2: f64 = 0.587_785_252_292_473_1;
+            debug_assert!(whole.is_multiple_of(4));
+            debug_assert!(!ZP || (!inv && total == len));
+
+            #[inline(always)]
+            unsafe fn step<const SAFE: bool, const ZP: bool>(
+                base: *mut f64,
+                tw: *const f64,
+                stride: usize,
+                off: usize,
+                (quarter, c2, s1_alt, s2_alt): (__m256d, __m256d, __m256d, __m256d),
+                inv: bool,
+            ) {
+                let p = |k: usize| base.add(k * stride + off);
+                let w = |k: usize| tw.add((k - 1) * stride + off);
+                let x0 = _mm256_loadu_pd(p(0));
+                let mut x1 = _mm256_loadu_pd(p(1));
+                let (t1, t3) = if ZP {
+                    (x1, x1)
+                } else {
+                    let mut x4 = _mm256_loadu_pd(p(4));
+                    if inv {
+                        x1 = avx2_cmul_aos::<SAFE>(x1, w(1), true);
+                        x4 = avx2_cmul_aos::<SAFE>(x4, w(4), true);
+                    }
+                    (_mm256_add_pd(x1, x4), _mm256_sub_pd(x1, x4))
+                };
+                let mut x2 = _mm256_loadu_pd(p(2));
+                let (t2, t4) = if ZP {
+                    (x2, x2)
+                } else {
+                    let mut x3 = _mm256_loadu_pd(p(3));
+                    if inv {
+                        x2 = avx2_cmul_aos::<SAFE>(x2, w(2), true);
+                        x3 = avx2_cmul_aos::<SAFE>(x3, w(3), true);
+                    }
+                    (_mm256_add_pd(x2, x3), _mm256_sub_pd(x2, x3))
+                };
+                let t5 = _mm256_add_pd(t1, t2);
+                let y0 = _mm256_add_pd(x0, t5);
+                let m1 = _mm256_fnmadd_pd(quarter, t5, x0);
+                let m2 = _mm256_mul_pd(c2, _mm256_sub_pd(t1, t2));
+                let (a1, a2) = (_mm256_add_pd(m1, m2), _mm256_sub_pd(m1, m2));
+                let (t3s, t4s) = (_mm256_permute_pd::<0x5>(t3), _mm256_permute_pd::<0x5>(t4));
+                let ib1 = _mm256_fmadd_pd(s2_alt, t4s, _mm256_mul_pd(s1_alt, t3s));
+                let ib2 = _mm256_fnmadd_pd(s1_alt, t4s, _mm256_mul_pd(s2_alt, t3s));
+                let (mut y1, mut y4) = (_mm256_add_pd(a1, ib1), _mm256_sub_pd(a1, ib1));
+                let (mut y2, mut y3) = (_mm256_add_pd(a2, ib2), _mm256_sub_pd(a2, ib2));
+                if !inv {
+                    y1 = avx2_cmul_aos::<SAFE>(y1, w(1), false);
+                    y4 = avx2_cmul_aos::<SAFE>(y4, w(4), false);
+                    y2 = avx2_cmul_aos::<SAFE>(y2, w(2), false);
+                    y3 = avx2_cmul_aos::<SAFE>(y3, w(3), false);
+                }
+                _mm256_storeu_pd(p(0), y0);
+                _mm256_storeu_pd(p(1), y1);
+                _mm256_storeu_pd(p(4), y4);
+                _mm256_storeu_pd(p(2), y2);
+                _mm256_storeu_pd(p(3), y3);
+            }
+
+            let quarter = _mm256_set1_pd(0.25);
+            let c2 = _mm256_set1_pd(R5_C2);
+            let (s1_alt, s2_alt) = if inv {
+                (
+                    _mm256_set_pd(R5_S1, -R5_S1, R5_S1, -R5_S1),
+                    _mm256_set_pd(R5_S2, -R5_S2, R5_S2, -R5_S2),
+                )
+            } else {
+                (
+                    _mm256_set_pd(-R5_S1, R5_S1, -R5_S1, R5_S1),
+                    _mm256_set_pd(-R5_S2, R5_S2, -R5_S2, R5_S2),
+                )
+            };
+            let consts = (quarter, c2, s1_alt, s2_alt);
+            let stride = 2 * leg;
+            let end = 2 * whole;
+            let tw_f = tw as *const f64;
+            let mut block = 0;
+            if let Some(pa) = prefetch {
+                let pa_f = 2 * pa;
+                while block < total {
+                    let base = buf.add(block) as *mut f64;
+                    let mut off = 0;
+                    while off < end {
+                        let at = off + pa_f;
+                        for k in 0..5 {
+                            ahead(base.wrapping_add(k * stride + at));
+                            if k < 4 {
+                                ahead(tw_f.wrapping_add(k * stride + at));
+                            }
+                        }
+                        step::<false, ZP>(base, tw_f, stride, off, consts, inv);
+                        step::<true, ZP>(base, tw_f, stride, off + 4, consts, inv);
+                        off += 8;
+                    }
+                    if ZP {
+                        break;
+                    }
+                    block += len;
+                }
+            } else {
+                while block < total {
+                    let base = buf.add(block) as *mut f64;
+                    let mut off = 0;
+                    while off < end {
+                        step::<false, ZP>(base, tw_f, stride, off, consts, inv);
+                        step::<true, ZP>(base, tw_f, stride, off + 4, consts, inv);
+                        off += 8;
+                    }
+                    if ZP {
+                        break;
+                    }
+                    block += len;
+                }
+            }
+            true
+        }
+        // Interleaved AoS radix-7 pass: keeps all 7 legs in 7 YMMs (zero YMM stack spills).
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn pass_7_fast<const ZP: bool>(
+            buf: *mut Complex,
+            total: usize,
+            len: usize,
+            leg: usize,
+            tw: *const Complex,
+            whole: usize,
+            inv: bool,
+            prefetch: Option<usize>,
+        ) -> bool {
+            use core::arch::x86_64::*;
+            const R7_C1: f64 = 0.623_489_801_858_733_5;
+            const R7_C2: f64 = -0.222_520_933_956_314_4;
+            const R7_C3: f64 = -0.900_968_867_902_419_1;
+            const R7_S1: f64 = 0.781_831_482_468_029_8;
+            const R7_S2: f64 = 0.974_927_912_181_823_6;
+            const R7_S3: f64 = 0.433_883_739_117_558_1;
+            debug_assert!(whole.is_multiple_of(4));
+            debug_assert!(!ZP || (!inv && total == len));
+
+            #[inline(always)]
+            unsafe fn step<const SAFE: bool, const ZP: bool>(base: *mut f64, tw: *const f64, stride: usize, off: usize, inv: bool) {
+                let p = |k: usize| base.add(k * stride + off);
+                let w = |k: usize| tw.add((k - 1) * stride + off);
+                let x0 = _mm256_loadu_pd(p(0));
+                let mut x1 = _mm256_loadu_pd(p(1));
+                let (u1, v1) = if ZP {
+                    (x1, x1)
+                } else {
+                    let mut x6 = _mm256_loadu_pd(p(6));
+                    if inv {
+                        x1 = avx2_cmul_aos::<SAFE>(x1, w(1), true);
+                        x6 = avx2_cmul_aos::<SAFE>(x6, w(6), true);
+                    }
+                    (_mm256_add_pd(x1, x6), _mm256_sub_pd(x1, x6))
+                };
+                let mut x2 = _mm256_loadu_pd(p(2));
+                let (u2, v2) = if ZP {
+                    (x2, x2)
+                } else {
+                    let mut x5 = _mm256_loadu_pd(p(5));
+                    if inv {
+                        x2 = avx2_cmul_aos::<SAFE>(x2, w(2), true);
+                        x5 = avx2_cmul_aos::<SAFE>(x5, w(5), true);
+                    }
+                    (_mm256_add_pd(x2, x5), _mm256_sub_pd(x2, x5))
+                };
+                let mut x3 = _mm256_loadu_pd(p(3));
+                let (u3, v3) = if ZP {
+                    (x3, x3)
+                } else {
+                    let mut x4 = _mm256_loadu_pd(p(4));
+                    if inv {
+                        x3 = avx2_cmul_aos::<SAFE>(x3, w(3), true);
+                        x4 = avx2_cmul_aos::<SAFE>(x4, w(4), true);
+                    }
+                    (_mm256_add_pd(x3, x4), _mm256_sub_pd(x3, x4))
+                };
+
+                let y0 = _mm256_add_pd(_mm256_add_pd(x0, u1), _mm256_add_pd(u2, u3));
+                if !ZP {
+                    _mm256_storeu_pd(p(0), y0);
+                }
+
+                let (c1, c2, c3) = (_mm256_set1_pd(R7_C1), _mm256_set1_pd(R7_C2), _mm256_set1_pd(R7_C3));
+                let r1 = _mm256_fmadd_pd(c3, u3, _mm256_fmadd_pd(c2, u2, _mm256_fmadd_pd(c1, u1, x0)));
+                let r2 = _mm256_fmadd_pd(c1, u3, _mm256_fmadd_pd(c3, u2, _mm256_fmadd_pd(c2, u1, x0)));
+                let r3 = _mm256_fmadd_pd(c2, u3, _mm256_fmadd_pd(c1, u2, _mm256_fmadd_pd(c3, u1, x0)));
+
+                let (v1s, v2s, v3s) = (
+                    _mm256_permute_pd::<0x5>(v1),
+                    _mm256_permute_pd::<0x5>(v2),
+                    _mm256_permute_pd::<0x5>(v3),
+                );
+                let (s1, s2, s3) = if inv {
+                    (
+                        _mm256_set_pd(R7_S1, -R7_S1, R7_S1, -R7_S1),
+                        _mm256_set_pd(R7_S2, -R7_S2, R7_S2, -R7_S2),
+                        _mm256_set_pd(R7_S3, -R7_S3, R7_S3, -R7_S3),
+                    )
+                } else {
+                    (
+                        _mm256_set_pd(-R7_S1, R7_S1, -R7_S1, R7_S1),
+                        _mm256_set_pd(-R7_S2, R7_S2, -R7_S2, R7_S2),
+                        _mm256_set_pd(-R7_S3, R7_S3, -R7_S3, R7_S3),
+                    )
+                };
+                let iq1 = _mm256_fmadd_pd(s3, v3s, _mm256_fmadd_pd(s2, v2s, _mm256_mul_pd(s1, v1s)));
+                let iq2 = _mm256_fnmadd_pd(s1, v3s, _mm256_fnmadd_pd(s3, v2s, _mm256_mul_pd(s2, v1s)));
+                let iq3 = _mm256_fmadd_pd(s2, v3s, _mm256_fnmadd_pd(s1, v2s, _mm256_mul_pd(s3, v1s)));
+
+                let (mut y1, mut y6) = (_mm256_add_pd(r1, iq1), _mm256_sub_pd(r1, iq1));
+                let (mut y2, mut y5) = (_mm256_add_pd(r2, iq2), _mm256_sub_pd(r2, iq2));
+                let (mut y3, mut y4) = (_mm256_add_pd(r3, iq3), _mm256_sub_pd(r3, iq3));
+                if !inv {
+                    y1 = avx2_cmul_aos::<SAFE>(y1, w(1), false);
+                    y6 = avx2_cmul_aos::<SAFE>(y6, w(6), false);
+                    y2 = avx2_cmul_aos::<SAFE>(y2, w(2), false);
+                    y5 = avx2_cmul_aos::<SAFE>(y5, w(5), false);
+                    y3 = avx2_cmul_aos::<SAFE>(y3, w(3), false);
+                    y4 = avx2_cmul_aos::<SAFE>(y4, w(4), false);
+                }
+                if ZP {
+                    _mm256_storeu_pd(p(0), y0);
+                }
+                _mm256_storeu_pd(p(1), y1);
+                _mm256_storeu_pd(p(6), y6);
+                _mm256_storeu_pd(p(2), y2);
+                _mm256_storeu_pd(p(5), y5);
+                _mm256_storeu_pd(p(3), y3);
+                _mm256_storeu_pd(p(4), y4);
+            }
+
+            let stride = 2 * leg;
+            let end = 2 * whole;
+            let tw_f = tw as *const f64;
+            let mut block = 0;
+            if let Some(pa) = prefetch {
+                let pa_f = 2 * pa;
+                while block < total {
+                    let base = buf.add(block) as *mut f64;
+                    let mut off = 0;
+                    while off < end {
+                        let at = off + pa_f;
+                        for k in 0..7 {
+                            ahead(base.wrapping_add(k * stride + at));
+                            if k < 6 {
+                                ahead(tw_f.wrapping_add(k * stride + at));
+                            }
+                        }
+                        step::<false, ZP>(base, tw_f, stride, off, inv);
+                        step::<true, ZP>(base, tw_f, stride, off + 4, inv);
+                        off += 8;
+                    }
+                    if ZP {
+                        break;
+                    }
+                    block += len;
+                }
+            } else {
+                while block < total {
+                    let base = buf.add(block) as *mut f64;
+                    let mut off = 0;
+                    while off < end {
+                        step::<false, ZP>(base, tw_f, stride, off, inv);
+                        step::<true, ZP>(base, tw_f, stride, off + 4, inv);
+                        off += 8;
+                    }
+                    if ZP {
+                        break;
+                    }
+                    block += len;
+                }
             }
             true
         }

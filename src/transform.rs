@@ -7,7 +7,7 @@
 
 use super::simd::{ahead, by_arch, cadd, cmul, cmul_conj, cmul_pos_i, csub, Complex, Lanes, MAX_LANES};
 use super::size::{size_parts, FFT_ODD_PARTS};
-use super::twiddles::{stages, FftDir, FftTwiddles, MAX_STAGES};
+use super::twiddles::{stages_with_legs, FftDir, FftTwiddles, MAX_STAGES};
 use super::Tuning;
 
 // -----------------------------------------------------------------------------
@@ -87,9 +87,9 @@ pub fn transform<D: FftDir>(buf: &mut [Complex], tw: &impl FftTwiddles, tuning: 
         return;
     }
     if n.is_power_of_two() {
-        return core_2::<D>(buf, tw.top_rad2(), tw.core_even(), tuning);
+        return core_2::<D>(buf, tw.top_rad2(), tw.core_even(), tuning, false);
     }
-    fft_serial::<D>(buf, &StageTables::of(n, tw), tuning);
+    fft_serial::<D>(buf, &StageTables::of(n, tw), tuning, 0);
 }
 
 #[inline(always)]
@@ -386,21 +386,56 @@ fn interleave<T: Copy>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (turn, back
 }
 
 #[derive(Clone, Copy)]
-struct StageTables<'a> {
-    outer: [(usize, &'a [Complex]); MAX_STAGES],
+pub(crate) struct StageTables<'a> {
+    outer: [(usize, usize, usize, &'a [Complex]); MAX_STAGES],
+    core: usize,
     top_rad2: &'a [Complex],
     core_even: &'a [Complex],
 }
 
 impl<'a> StageTables<'a> {
-    fn of(n: usize, tw: &'a impl FftTwiddles) -> Self {
-        let mut outer: [(usize, &[Complex]); MAX_STAGES] = [(0, &[]); MAX_STAGES];
-        for (slot, (radix, len)) in outer.iter_mut().zip(stages(n).0) {
+    #[inline(always)]
+    pub(crate) fn of(n: usize, tw: &'a impl FftTwiddles) -> Self {
+        let (raw, core) = stages_with_legs(n);
+        let mut outer: [(usize, usize, usize, &[Complex]); MAX_STAGES] = [(0, 0, 0, &[]); MAX_STAGES];
+        for (slot, (radix, len, leg)) in outer.iter_mut().zip(raw) {
             if radix != 0 {
-                *slot = (radix, tw.stage(radix, len));
+                *slot = (radix, len, leg, tw.stage(radix, len));
             }
         }
-        StageTables { outer, top_rad2: tw.top_rad2(), core_even: tw.core_even() }
+        StageTables { outer, core, top_rad2: tw.top_rad2(), core_even: tw.core_even() }
+    }
+
+    // Complex point boundary past which the outermost forward odd stage reads only zeros.
+    #[inline(always)]
+    pub(crate) fn zp_cutoff(&self) -> usize {
+        let (radix, _, leg, _) = self.outer[0];
+        debug_assert!(radix != 0);
+        (radix / 2 + 1) * leg
+    }
+}
+
+#[inline(always)]
+pub(crate) fn transform_with_tables<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, tuning: &Tuning) {
+    let n = buf.len();
+    if n < 2 {
+        return;
+    }
+    if n.is_power_of_two() {
+        return core_2::<D>(buf, tables.top_rad2, tables.core_even, tuning, false);
+    }
+    fft_serial::<D>(buf, tables, tuning, 0);
+}
+
+#[inline(always)]
+pub(crate) fn transform_with_tables_fwd_zp(buf: &mut [Complex], tables: &StageTables<'_>, tuning: &Tuning, zp: bool) {
+    debug_assert!(!buf.len().is_power_of_two());
+    if zp {
+        let (radix, _, leg, tw) = tables.outer[0];
+        stage_0_zp(buf, radix, leg, tw, tuning);
+        fft_serial::<super::twiddles::FftForward>(buf, tables, tuning, 1);
+    } else {
+        fft_serial::<super::twiddles::FftForward>(buf, tables, tuning, 0);
     }
 }
 
@@ -419,6 +454,9 @@ fn dit2<V: Lanes>(x: (V, V), y: (V, V), w: (V, V)) -> ((V, V), (V, V)) {
 #[inline(always)]
 unsafe fn single_layer<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, h: usize, tw: *const Complex) {
     debug_assert!(h >= V::N && h.is_multiple_of(V::N));
+    if V::single_layer_fast(x, m, h, tw, D::INV) {
+        return;
+    }
     let mut k = 0;
     while k < m {
         let (a_ptr, b_ptr) = (x.add(k), x.add(k + h));
@@ -433,6 +471,24 @@ unsafe fn single_layer<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, h: usize,
             j += V::N;
         }
         k += 2 * h;
+    }
+}
+
+// Zero-padded forward top radix-2 layer (`x[h..2h] == 0`): `a` stays unchanged, `b = a * w`.
+#[inline(always)]
+unsafe fn single_layer_zp<V: Lanes>(x: *mut Complex, h: usize, tw: *const Complex) {
+    debug_assert!(h >= V::N && h.is_multiple_of(V::N));
+    if V::single_layer_zp_fast(x, h, tw) {
+        return;
+    }
+    let (a_ptr, b_ptr) = (x as *const Complex, x.add(h));
+    let mut j = 0;
+    while j < h {
+        let a = V::load_complex(a_ptr.add(j));
+        let w = V::load_complex(tw.add(j));
+        let v = cmul(a, w);
+        V::store_complex(b_ptr.add(j), v.0, v.1);
+        j += V::N;
     }
 }
 
@@ -465,9 +521,10 @@ fn bfly4<V: Lanes, D: FftDir>(
 // True 3-multiply radix-4 pass over four quarters of `q` points (`q >= V::N`).
 // Preserves exact bit-reversed order of two radix-2 layers while saving 25% of twiddle multiplies.
 #[inline(always)]
-unsafe fn pass_4<V: Lanes, D: FftDir>(x: *mut Complex, q: usize, core_even: *const Complex) {
+unsafe fn pass_4<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex) {
     debug_assert!(q >= V::N && q.is_multiple_of(V::N));
-    if V::pass_4_fast(x, q, core_even, D::INV) {
+    debug_assert!(!ZP || !D::INV);
+    if V::pass_4_fast::<ZP>(x, q, core_even, D::INV) {
         return;
     }
     let w1_ptr = core_even.add(q - 4);
@@ -476,9 +533,16 @@ unsafe fn pass_4<V: Lanes, D: FftDir>(x: *mut Complex, q: usize, core_even: *con
     let (p0, p1, p2, p3) = (x, x.add(q), x.add(2 * q), x.add(3 * q));
     let mut j = 0;
     while j < q {
-        let xs = (V::load_complex(p0.add(j)), V::load_complex(p1.add(j)), V::load_complex(p2.add(j)), V::load_complex(p3.add(j)));
+        let x0 = V::load_complex(p0.add(j));
+        let x1 = V::load_complex(p1.add(j));
         let ws = (V::load_complex(w1_ptr.add(j)), V::load_complex(w2_ptr.add(j)), V::load_complex(w3_ptr.add(j)));
-        let (y0, y1, y2, y3) = bfly4::<V, D>(xs, ws);
+        let (y0, y1, y2, y3) = if ZP {
+            let t3 = (x1.1, x1.0.vneg());
+            (cadd(x0, x1), cmul(csub(x0, x1), ws.1), cmul(cadd(x0, t3), ws.0), cmul(csub(x0, t3), ws.2))
+        } else {
+            let xs = (x0, x1, V::load_complex(p2.add(j)), V::load_complex(p3.add(j)));
+            bfly4::<V, D>(xs, ws)
+        };
         V::store_complex(p0.add(j), y0.0, y0.1);
         V::store_complex(p1.add(j), y1.0, y1.1);
         V::store_complex(p2.add(j), y2.0, y2.1);
@@ -491,32 +555,45 @@ unsafe fn pass_4<V: Lanes, D: FftDir>(x: *mut Complex, q: usize, core_even: *con
 // pass at quarter `q` of each half, in one trip over the `8 q` points (`q >= V::N`): the same
 // arithmetic and order as `single_layer` then `pass_4` on each half, or their reverse backward.
 #[inline(always)]
-unsafe fn top_pass_8<V: Lanes, D: FftDir>(x: *mut Complex, q: usize, top_rad2: *const Complex, core_even: *const Complex) {
+unsafe fn top_pass_8<V: Lanes, D: FftDir, const ZP: bool>(
+    x: *mut Complex,
+    q: usize,
+    top_rad2: *const Complex,
+    core_even: *const Complex,
+) {
     debug_assert!(q >= V::N && q.is_multiple_of(V::N));
+    debug_assert!(!ZP || !D::INV);
     let w1_ptr = core_even.add(q - 4);
     let (w2_ptr, w3_ptr) = (w1_ptr.add(q), w1_ptr.add(2 * q));
     let mut j = 0;
     while j < q {
         let p = |k: usize| x.add(k * q + j);
         let mut lo = (V::load_complex(p(0)), V::load_complex(p(1)), V::load_complex(p(2)), V::load_complex(p(3)));
-        let mut hi = (V::load_complex(p(4)), V::load_complex(p(5)), V::load_complex(p(6)), V::load_complex(p(7)));
         let r = |k: usize| V::load_complex(top_rad2.add(k * q + j));
         let ws = (V::load_complex(w1_ptr.add(j)), V::load_complex(w2_ptr.add(j)), V::load_complex(w3_ptr.add(j)));
-        if !D::INV {
-            (lo.0, hi.0) = dif2(lo.0, hi.0, r(0));
-            (lo.1, hi.1) = dif2(lo.1, hi.1, r(1));
-            (lo.2, hi.2) = dif2(lo.2, hi.2, r(2));
-            (lo.3, hi.3) = dif2(lo.3, hi.3, r(3));
+        let hi = if ZP {
+            let hi = (cmul(lo.0, r(0)), cmul(lo.1, r(1)), cmul(lo.2, r(2)), cmul(lo.3, r(3)));
             lo = bfly4::<V, D>(lo, ws);
-            hi = bfly4::<V, D>(hi, ws);
+            bfly4::<V, D>(hi, ws)
         } else {
-            lo = bfly4::<V, D>(lo, ws);
-            hi = bfly4::<V, D>(hi, ws);
-            (lo.0, hi.0) = dit2(lo.0, hi.0, r(0));
-            (lo.1, hi.1) = dit2(lo.1, hi.1, r(1));
-            (lo.2, hi.2) = dit2(lo.2, hi.2, r(2));
-            (lo.3, hi.3) = dit2(lo.3, hi.3, r(3));
-        }
+            let mut hi = (V::load_complex(p(4)), V::load_complex(p(5)), V::load_complex(p(6)), V::load_complex(p(7)));
+            if !D::INV {
+                (lo.0, hi.0) = dif2(lo.0, hi.0, r(0));
+                (lo.1, hi.1) = dif2(lo.1, hi.1, r(1));
+                (lo.2, hi.2) = dif2(lo.2, hi.2, r(2));
+                (lo.3, hi.3) = dif2(lo.3, hi.3, r(3));
+                lo = bfly4::<V, D>(lo, ws);
+                hi = bfly4::<V, D>(hi, ws);
+            } else {
+                lo = bfly4::<V, D>(lo, ws);
+                hi = bfly4::<V, D>(hi, ws);
+                (lo.0, hi.0) = dit2(lo.0, hi.0, r(0));
+                (lo.1, hi.1) = dit2(lo.1, hi.1, r(1));
+                (lo.2, hi.2) = dit2(lo.2, hi.2, r(2));
+                (lo.3, hi.3) = dit2(lo.3, hi.3, r(3));
+            }
+            hi
+        };
         let ys = [lo.0, lo.1, lo.2, lo.3, hi.0, hi.1, hi.2, hi.3];
         for (k, y) in ys.into_iter().enumerate() {
             V::store_complex(p(k), y.0, y.1);
@@ -529,7 +606,7 @@ unsafe fn top_pass_8<V: Lanes, D: FftDir>(x: *mut Complex, q: usize, top_rad2: *
 unsafe fn double_layer<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, q: usize, core_even: *const Complex) {
     let mut k = 0;
     while k < m {
-        pass_4::<V, D>(x.add(k), q, core_even);
+        pass_4::<V, D, false>(x.add(k), q, core_even);
         k += 4 * q;
     }
 }
@@ -699,15 +776,15 @@ unsafe fn leaf_even<V: Lanes, D: FftDir, const TOP_DONE: bool>(x: *mut Complex, 
         return;
     }
     if V::N == 1 {
-        debug_assert!(!TOP_DONE);
         if !D::INV {
-            let mut q = m / 4;
+            let mut q = if TOP_DONE { m / 16 } else { m / 4 };
             while q >= 4 {
                 double_layer::<f64, D>(x, m, q, core_even);
                 q /= 4;
             }
             unit_pass_4_scalar::<D>(x, m);
         } else {
+            debug_assert!(!TOP_DONE);
             unit_pass_4_scalar::<D>(x, m);
             let mut q = 4;
             while q <= m / 4 {
@@ -735,29 +812,40 @@ unsafe fn leaf_even<V: Lanes, D: FftDir, const TOP_DONE: bool>(x: *mut Complex, 
             q /= 4;
         }
         if q == min_q {
+            if !(min_q == 4 && V::leaf_16_fast(x, m, D::INV)) {
+                double_layer::<V, D>(x, m, min_q, core_even);
+                narrow_tail::<V, D>(x, m, narrow_top);
+            }
+        } else {
+            narrow_tail::<V, D>(x, m, narrow_top);
+        }
+    } else if top >= min_q {
+        if !(min_q == 4 && V::leaf_16_fast(x, m, D::INV)) {
+            narrow_tail::<V, D>(x, m, narrow_top);
             double_layer::<V, D>(x, m, min_q, core_even);
         }
-        narrow_tail::<V, D>(x, m, narrow_top);
+        let mut q = min_q * 4;
+        while q <= top {
+            double_layer::<V, D>(x, m, q, core_even);
+            q *= 4;
+        }
     } else {
         narrow_tail::<V, D>(x, m, narrow_top);
-        if top >= min_q {
-            double_layer::<V, D>(x, m, min_q, core_even);
-            let mut q = min_q * 4;
-            while q <= top {
-                double_layer::<V, D>(x, m, q, core_even);
-                q *= 4;
-            }
-        }
     }
 }
 
 // Even-power-of-two block `n = 4^p`, depth-first past `leaf_log`.
 #[inline(always)]
-unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_even: *const Complex, t: &Tuning) {
+unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_even: *const Complex, t: &Tuning, zp: bool) {
     debug_assert!(n.is_power_of_two() && n.trailing_zeros().is_multiple_of(2));
     let log = n.trailing_zeros();
     let leaf_log = leaf_log(t);
     if log <= leaf_log {
+        if !D::INV && zp {
+            debug_assert!(n >= 64);
+            pass_4::<V, D, true>(x, n / 4, core_even);
+            return leaf_even::<V, D, true>(x, n, core_even);
+        }
         return leaf_even::<V, D, false>(x, n, core_even);
     }
     let leaf_len = 1usize << leaf_log;
@@ -769,7 +857,11 @@ unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_e
             while level < levels {
                 let len = n >> (2 * level);
                 if at & (len - 1) == 0 {
-                    pass_4::<V, D>(x.add(at), len / 4, core_even);
+                    if zp && at == 0 && level == 0 {
+                        pass_4::<V, D, true>(x, len / 4, core_even);
+                    } else {
+                        pass_4::<V, D, false>(x.add(at), len / 4, core_even);
+                    }
                 }
                 level += 1;
             }
@@ -782,7 +874,7 @@ unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_e
                 level -= 1;
                 let len = n >> (2 * level);
                 if at & (len - 1) == 0 {
-                    pass_4::<V, D>(x.add(at - len), len / 4, core_even);
+                    pass_4::<V, D, false>(x.add(at - len), len / 4, core_even);
                 }
             }
         }
@@ -796,6 +888,7 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
     top_rad2: *const Complex,
     core_even: *const Complex,
     t: &Tuning,
+    zp: bool,
 ) {
     debug_assert!(n.is_power_of_two());
     if n < 2 {
@@ -808,10 +901,10 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
         return;
     }
     if n.trailing_zeros().is_multiple_of(2) {
-        return core_even_block::<V, D>(x, n, core_even, t);
+        return core_even_block::<V, D>(x, n, core_even, t, zp);
     }
     if V::N > 1 && n < 2 * V::N {
-        return core_block::<f64, D>(x, n, top_rad2, core_even, t);
+        return core_block::<f64, D>(x, n, top_rad2, core_even, t, zp);
     }
     let half = n / 2;
     // Only while the halves are leaves: above them the fused pass's eight data and four twiddle
@@ -819,21 +912,29 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
     let leaf_halves = half.trailing_zeros() <= leaf_log(t);
     if V::TOP_RADIX8 && n / 8 >= min_q(V::N) && leaf_halves {
         if !D::INV {
-            top_pass_8::<V, D>(x, n / 8, top_rad2, core_even);
+            if zp {
+                top_pass_8::<V, D, true>(x, n / 8, top_rad2, core_even);
+            } else {
+                top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
+            }
         }
         leaf_even::<V, D, true>(x, half, core_even);
         leaf_even::<V, D, true>(x.add(half), half, core_even);
         if D::INV {
-            top_pass_8::<V, D>(x, n / 8, top_rad2, core_even);
+            top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
         }
         return;
     }
     if !D::INV {
-        single_layer::<V, D>(x, n, half, top_rad2);
+        if zp {
+            single_layer_zp::<V>(x, half, top_rad2);
+        } else {
+            single_layer::<V, D>(x, n, half, top_rad2);
+        }
     }
     if half >= 2 * V::N || V::N == 1 {
-        core_even_block::<V, D>(x, half, core_even, t);
-        core_even_block::<V, D>(x.add(half), half, core_even, t);
+        core_even_block::<V, D>(x, half, core_even, t, false);
+        core_even_block::<V, D>(x.add(half), half, core_even, t, false);
     } else {
         narrow_tail::<V, D>(x, n, half / 2);
     }
@@ -843,46 +944,74 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
 }
 
 #[inline(always)]
-unsafe fn core_2_on<V: Lanes, D: FftDir>(buf: &mut [Complex], top_rad2: &[Complex], core_even: &[Complex], t: &Tuning) {
-    core_block::<V, D>(buf.as_mut_ptr(), buf.len(), top_rad2.as_ptr(), core_even.as_ptr(), t);
+unsafe fn core_2_on<V: Lanes, D: FftDir>(
+    buf: &mut [Complex],
+    top_rad2: &[Complex],
+    core_even: &[Complex],
+    t: &Tuning,
+    zp: bool,
+) {
+    core_block::<V, D>(buf.as_mut_ptr(), buf.len(), top_rad2.as_ptr(), core_even.as_ptr(), t, !D::INV && zp);
 }
 
-by_arch!(fn core_2<D: FftDir>(buf: &mut [Complex], top_rad2: &[Complex], core_even: &[Complex], t: &Tuning) => core_2_on);
+by_arch!(pub(crate) fn core_2<D: FftDir>(buf: &mut [Complex], top_rad2: &[Complex], core_even: &[Complex], t: &Tuning, zp: bool) => core_2_on);
 
 // Outer odd-radix stages: radix-3, radix-5, radix-7.
 #[inline(always)]
-unsafe fn pass_3<V: Lanes, D: FftDir>(buf: *mut Complex, leg: usize, tw: *const Complex, (from, to): (usize, usize)) {
+unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    tw: *const Complex,
+    (from, to): (usize, usize),
+) {
     debug_assert!((to - from).is_multiple_of(V::N));
+    debug_assert!(!ZP || (!D::INV && total == len));
+    if from == 0 && V::pass_3_fast::<ZP>(buf, total, len, leg, tw, to, D::INV) {
+        return;
+    }
     let half = V::splat(0.5);
     let s1 = V::splat(if D::INV { R3_S1 } else { -R3_S1 });
-    let (p0, p1, p2) = (buf, buf.add(leg), buf.add(2 * leg));
     let (w1_ptr, w2_ptr) = (tw, tw.add(leg));
-    let mut j = from;
-    while j < to {
-        let x0 = V::load_complex(p0.add(j));
-        let mut x1 = V::load_complex(p1.add(j));
-        let mut x2 = V::load_complex(p2.add(j));
-        let w1 = V::load_complex(w1_ptr.add(j));
-        let w2 = V::load_complex(w2_ptr.add(j));
-        if D::INV {
-            x1 = cmul_conj(x1, w1);
-            x2 = cmul_conj(x2, w2);
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block);
+        let (p0, p1, p2) = (base, base.add(leg), base.add(2 * leg));
+        let mut j = from;
+        while j < to {
+            let x0 = V::load_complex(p0.add(j));
+            let mut x1 = V::load_complex(p1.add(j));
+            let w1 = V::load_complex(w1_ptr.add(j));
+            let w2 = V::load_complex(w2_ptr.add(j));
+            let (t1, t2) = if ZP {
+                (x1, x1)
+            } else {
+                let mut x2 = V::load_complex(p2.add(j));
+                if D::INV {
+                    x1 = cmul_conj(x1, w1);
+                    x2 = cmul_conj(x2, w2);
+                }
+                (cadd(x1, x2), csub(x1, x2))
+            };
+            let y0 = cadd(x0, t1);
+            let m1 = (half.fnmadd(t1.0, x0.0), half.fnmadd(t1.1, x0.1));
+            let m2 = (s1.vmul(t2.1).vneg(), s1.vmul(t2.0));
+            let mut y1 = cadd(m1, m2);
+            let mut y2 = csub(m1, m2);
+            if !D::INV {
+                y1 = cmul(y1, w1);
+                y2 = cmul(y2, w2);
+            }
+            V::store_complex(p0.add(j), y0.0, y0.1);
+            V::store_complex(p1.add(j), y1.0, y1.1);
+            V::store_complex(p2.add(j), y2.0, y2.1);
+            j += V::N;
         }
-        let t1 = cadd(x1, x2);
-        let t2 = csub(x1, x2);
-        let y0 = cadd(x0, t1);
-        let m1 = (half.fnmadd(t1.0, x0.0), half.fnmadd(t1.1, x0.1));
-        let m2 = (s1.vmul(t2.1).vneg(), s1.vmul(t2.0));
-        let mut y1 = cadd(m1, m2);
-        let mut y2 = csub(m1, m2);
-        if !D::INV {
-            y1 = cmul(y1, w1);
-            y2 = cmul(y2, w2);
+        if ZP {
+            break;
         }
-        V::store_complex(p0.add(j), y0.0, y0.1);
-        V::store_complex(p1.add(j), y1.0, y1.1);
-        V::store_complex(p2.add(j), y2.0, y2.1);
-        j += V::N;
+        block += len;
     }
 }
 
@@ -898,184 +1027,224 @@ fn ask_legs(buf: *mut Complex, tw: *const Complex, r: usize, leg: usize, at: usi
 }
 
 #[inline(always)]
-unsafe fn pass_5<V: Lanes, D: FftDir>(
+unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
     buf: *mut Complex,
+    total: usize,
+    len: usize,
     leg: usize,
     tw: *const Complex,
     (from, to): (usize, usize),
     t: &Tuning,
 ) {
     debug_assert!((to - from).is_multiple_of(V::N));
+    debug_assert!(!ZP || (!D::INV && total == len));
+    let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
+    if from == 0 && V::pass_5_fast::<ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
+        return;
+    }
     let quarter = V::splat(0.25);
     let c2 = V::splat(R5_C2);
     let s1 = V::splat(if D::INV { R5_S1 } else { -R5_S1 });
     let s2 = V::splat(if D::INV { R5_S2 } else { -R5_S2 });
-    let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
-    let mut j = from;
-    while j < to {
-        if far {
-            ask_legs(buf, tw, 5, leg, j + t.prefetch_ahead);
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block);
+        let mut j = from;
+        while j < to {
+            if far {
+                ask_legs(base, tw, 5, leg, j + t.prefetch_ahead);
+            }
+            let x0 = V::load_complex(base.add(j));
+            let mut x1 = V::load_complex(base.add(leg + j));
+            let mut x2 = V::load_complex(base.add(2 * leg + j));
+            let w1 = V::load_complex(tw.add(j));
+            let w2 = V::load_complex(tw.add(leg + j));
+            let w3 = V::load_complex(tw.add(2 * leg + j));
+            let w4 = V::load_complex(tw.add(3 * leg + j));
+            let (t1, t2, t3, t4) = if ZP {
+                (x1, x2, x1, x2)
+            } else {
+                let mut x3 = V::load_complex(base.add(3 * leg + j));
+                let mut x4 = V::load_complex(base.add(4 * leg + j));
+                if D::INV {
+                    x1 = cmul_conj(x1, w1);
+                    x2 = cmul_conj(x2, w2);
+                    x3 = cmul_conj(x3, w3);
+                    x4 = cmul_conj(x4, w4);
+                }
+                (cadd(x1, x4), cadd(x2, x3), csub(x1, x4), csub(x2, x3))
+            };
+            let t5 = cadd(t1, t2);
+            let y0 = cadd(x0, t5);
+            let m1 = (quarter.fnmadd(t5.0, x0.0), quarter.fnmadd(t5.1, x0.1));
+            let td = csub(t1, t2);
+            let m2 = (c2.vmul(td.0), c2.vmul(td.1));
+            let a1 = cadd(m1, m2);
+            let a2 = csub(m1, m2);
+            let b1 = (s2.fmadd(t4.0, s1.vmul(t3.0)), s2.fmadd(t4.1, s1.vmul(t3.1)));
+            let b2 = (s1.fnmadd(t4.0, s2.vmul(t3.0)), s1.fnmadd(t4.1, s2.vmul(t3.1)));
+            let (ib1, ib2) = (cmul_pos_i(b1), cmul_pos_i(b2));
+            let mut y1 = cadd(a1, ib1);
+            let mut y4 = csub(a1, ib1);
+            let mut y2 = cadd(a2, ib2);
+            let mut y3 = csub(a2, ib2);
+            if !D::INV {
+                y1 = cmul(y1, w1);
+                y2 = cmul(y2, w2);
+                y3 = cmul(y3, w3);
+                y4 = cmul(y4, w4);
+            }
+            V::store_complex(base.add(j), y0.0, y0.1);
+            V::store_complex(base.add(leg + j), y1.0, y1.1);
+            V::store_complex(base.add(2 * leg + j), y2.0, y2.1);
+            V::store_complex(base.add(3 * leg + j), y3.0, y3.1);
+            V::store_complex(base.add(4 * leg + j), y4.0, y4.1);
+            j += V::N;
         }
-        let x0 = V::load_complex(buf.add(j));
-        let mut x1 = V::load_complex(buf.add(leg + j));
-        let mut x2 = V::load_complex(buf.add(2 * leg + j));
-        let mut x3 = V::load_complex(buf.add(3 * leg + j));
-        let mut x4 = V::load_complex(buf.add(4 * leg + j));
-        let w1 = V::load_complex(tw.add(j));
-        let w2 = V::load_complex(tw.add(leg + j));
-        let w3 = V::load_complex(tw.add(2 * leg + j));
-        let w4 = V::load_complex(tw.add(3 * leg + j));
-        if D::INV {
-            x1 = cmul_conj(x1, w1);
-            x2 = cmul_conj(x2, w2);
-            x3 = cmul_conj(x3, w3);
-            x4 = cmul_conj(x4, w4);
+        if ZP {
+            break;
         }
-        let t1 = cadd(x1, x4);
-        let t2 = cadd(x2, x3);
-        let t3 = csub(x1, x4);
-        let t4 = csub(x2, x3);
-        let t5 = cadd(t1, t2);
-        let y0 = cadd(x0, t5);
-        let m1 = (quarter.fnmadd(t5.0, x0.0), quarter.fnmadd(t5.1, x0.1));
-        let td = csub(t1, t2);
-        let m2 = (c2.vmul(td.0), c2.vmul(td.1));
-        let a1 = cadd(m1, m2);
-        let a2 = csub(m1, m2);
-        let b1 = (s2.fmadd(t4.0, s1.vmul(t3.0)), s2.fmadd(t4.1, s1.vmul(t3.1)));
-        let b2 = (s1.fnmadd(t4.0, s2.vmul(t3.0)), s1.fnmadd(t4.1, s2.vmul(t3.1)));
-        let (ib1, ib2) = (cmul_pos_i(b1), cmul_pos_i(b2));
-        let mut y1 = cadd(a1, ib1);
-        let mut y4 = csub(a1, ib1);
-        let mut y2 = cadd(a2, ib2);
-        let mut y3 = csub(a2, ib2);
-        if !D::INV {
-            y1 = cmul(y1, w1);
-            y2 = cmul(y2, w2);
-            y3 = cmul(y3, w3);
-            y4 = cmul(y4, w4);
-        }
-        V::store_complex(buf.add(j), y0.0, y0.1);
-        V::store_complex(buf.add(leg + j), y1.0, y1.1);
-        V::store_complex(buf.add(2 * leg + j), y2.0, y2.1);
-        V::store_complex(buf.add(3 * leg + j), y3.0, y3.1);
-        V::store_complex(buf.add(4 * leg + j), y4.0, y4.1);
-        j += V::N;
+        block += len;
     }
 }
 
 #[inline(always)]
-unsafe fn pass_7<V: Lanes, D: FftDir>(
+unsafe fn pass_7<V: Lanes, D: FftDir, const ZP: bool>(
     buf: *mut Complex,
+    total: usize,
+    len: usize,
     leg: usize,
     tw: *const Complex,
     (from, to): (usize, usize),
     t: &Tuning,
 ) {
     debug_assert!((to - from).is_multiple_of(V::N));
+    debug_assert!(!ZP || (!D::INV && total == len));
+    let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
+    if from == 0 && V::pass_7_fast::<ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
+        return;
+    }
     let (c1, c2, c3) = (V::splat(R7_C1), V::splat(R7_C2), V::splat(R7_C3));
     let (s1, s2, s3) = if D::INV {
         (V::splat(R7_S1), V::splat(R7_S2), V::splat(R7_S3))
     } else {
         (V::splat(-R7_S1), V::splat(-R7_S2), V::splat(-R7_S3))
     };
-    let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
-    let mut j = from;
-    while j < to {
-        if far {
-            ask_legs(buf, tw, 7, leg, j + t.prefetch_ahead);
-        }
-        let x0 = V::load_complex(buf.add(j));
-        let mut x1 = V::load_complex(buf.add(leg + j));
-        let mut x2 = V::load_complex(buf.add(2 * leg + j));
-        let mut x3 = V::load_complex(buf.add(3 * leg + j));
-        let mut x4 = V::load_complex(buf.add(4 * leg + j));
-        let mut x5 = V::load_complex(buf.add(5 * leg + j));
-        let mut x6 = V::load_complex(buf.add(6 * leg + j));
-        let w1 = V::load_complex(tw.add(j));
-        let w2 = V::load_complex(tw.add(leg + j));
-        let w3 = V::load_complex(tw.add(2 * leg + j));
-        let w4 = V::load_complex(tw.add(3 * leg + j));
-        let w5 = V::load_complex(tw.add(4 * leg + j));
-        let w6 = V::load_complex(tw.add(5 * leg + j));
-        if D::INV {
-            x1 = cmul_conj(x1, w1);
-            x2 = cmul_conj(x2, w2);
-            x3 = cmul_conj(x3, w3);
-            x4 = cmul_conj(x4, w4);
-            x5 = cmul_conj(x5, w5);
-            x6 = cmul_conj(x6, w6);
-        }
-        let (u1, u2, u3) = (cadd(x1, x6), cadd(x2, x5), cadd(x3, x4));
-        let (v1, v2, v3) = (csub(x1, x6), csub(x2, x5), csub(x3, x4));
-        let y0 = cadd(cadd(x0, u1), cadd(u2, u3));
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block);
+        let mut j = from;
+        while j < to {
+            if far {
+                ask_legs(base, tw, 7, leg, j + t.prefetch_ahead);
+            }
+            let x0 = V::load_complex(base.add(j));
+            let mut x1 = V::load_complex(base.add(leg + j));
+            let mut x2 = V::load_complex(base.add(2 * leg + j));
+            let mut x3 = V::load_complex(base.add(3 * leg + j));
+            let w1 = V::load_complex(tw.add(j));
+            let w2 = V::load_complex(tw.add(leg + j));
+            let w3 = V::load_complex(tw.add(2 * leg + j));
+            let w4 = V::load_complex(tw.add(3 * leg + j));
+            let w5 = V::load_complex(tw.add(4 * leg + j));
+            let w6 = V::load_complex(tw.add(5 * leg + j));
+            let ((u1, u2, u3), (v1, v2, v3)) = if ZP {
+                ((x1, x2, x3), (x1, x2, x3))
+            } else {
+                let mut x4 = V::load_complex(base.add(4 * leg + j));
+                let mut x5 = V::load_complex(base.add(5 * leg + j));
+                let mut x6 = V::load_complex(base.add(6 * leg + j));
+                if D::INV {
+                    x1 = cmul_conj(x1, w1);
+                    x2 = cmul_conj(x2, w2);
+                    x3 = cmul_conj(x3, w3);
+                    x4 = cmul_conj(x4, w4);
+                    x5 = cmul_conj(x5, w5);
+                    x6 = cmul_conj(x6, w6);
+                }
+                ((cadd(x1, x6), cadd(x2, x5), cadd(x3, x4)), (csub(x1, x6), csub(x2, x5), csub(x3, x4)))
+            };
+            let y0 = cadd(cadd(x0, u1), cadd(u2, u3));
 
-        let r1 = (
-            c3.fmadd(u3.0, c2.fmadd(u2.0, c1.fmadd(u1.0, x0.0))),
-            c3.fmadd(u3.1, c2.fmadd(u2.1, c1.fmadd(u1.1, x0.1))),
-        );
-        let r2 = (
-            c1.fmadd(u3.0, c3.fmadd(u2.0, c2.fmadd(u1.0, x0.0))),
-            c1.fmadd(u3.1, c3.fmadd(u2.1, c2.fmadd(u1.1, x0.1))),
-        );
-        let r3 = (
-            c2.fmadd(u3.0, c1.fmadd(u2.0, c3.fmadd(u1.0, x0.0))),
-            c2.fmadd(u3.1, c1.fmadd(u2.1, c3.fmadd(u1.1, x0.1))),
-        );
+            let r1 = (
+                c3.fmadd(u3.0, c2.fmadd(u2.0, c1.fmadd(u1.0, x0.0))),
+                c3.fmadd(u3.1, c2.fmadd(u2.1, c1.fmadd(u1.1, x0.1))),
+            );
+            let r2 = (
+                c1.fmadd(u3.0, c3.fmadd(u2.0, c2.fmadd(u1.0, x0.0))),
+                c1.fmadd(u3.1, c3.fmadd(u2.1, c2.fmadd(u1.1, x0.1))),
+            );
+            let r3 = (
+                c2.fmadd(u3.0, c1.fmadd(u2.0, c3.fmadd(u1.0, x0.0))),
+                c2.fmadd(u3.1, c1.fmadd(u2.1, c3.fmadd(u1.1, x0.1))),
+            );
 
-        let q1 = (
-            s3.fmadd(v3.0, s2.fmadd(v2.0, s1.vmul(v1.0))),
-            s3.fmadd(v3.1, s2.fmadd(v2.1, s1.vmul(v1.1))),
-        );
-        let q2 = (
-            s1.fnmadd(v3.0, s3.fnmadd(v2.0, s2.vmul(v1.0))),
-            s1.fnmadd(v3.1, s3.fnmadd(v2.1, s2.vmul(v1.1))),
-        );
-        let q3 = (
-            s2.fmadd(v3.0, s1.fnmadd(v2.0, s3.vmul(v1.0))),
-            s2.fmadd(v3.1, s1.fnmadd(v2.1, s3.vmul(v1.1))),
-        );
+            let q1 = (
+                s3.fmadd(v3.0, s2.fmadd(v2.0, s1.vmul(v1.0))),
+                s3.fmadd(v3.1, s2.fmadd(v2.1, s1.vmul(v1.1))),
+            );
+            let q2 = (
+                s1.fnmadd(v3.0, s3.fnmadd(v2.0, s2.vmul(v1.0))),
+                s1.fnmadd(v3.1, s3.fnmadd(v2.1, s2.vmul(v1.1))),
+            );
+            let q3 = (
+                s2.fmadd(v3.0, s1.fnmadd(v2.0, s3.vmul(v1.0))),
+                s2.fmadd(v3.1, s1.fnmadd(v2.1, s3.vmul(v1.1))),
+            );
 
-        let (iq1, iq2, iq3) = (cmul_pos_i(q1), cmul_pos_i(q2), cmul_pos_i(q3));
-        let mut y1 = cadd(r1, iq1);
-        let mut y6 = csub(r1, iq1);
-        let mut y2 = cadd(r2, iq2);
-        let mut y5 = csub(r2, iq2);
-        let mut y3 = cadd(r3, iq3);
-        let mut y4 = csub(r3, iq3);
-        if !D::INV {
-            y1 = cmul(y1, w1);
-            y2 = cmul(y2, w2);
-            y3 = cmul(y3, w3);
-            y4 = cmul(y4, w4);
-            y5 = cmul(y5, w5);
-            y6 = cmul(y6, w6);
+            let (iq1, iq2, iq3) = (cmul_pos_i(q1), cmul_pos_i(q2), cmul_pos_i(q3));
+            let mut y1 = cadd(r1, iq1);
+            let mut y6 = csub(r1, iq1);
+            let mut y2 = cadd(r2, iq2);
+            let mut y5 = csub(r2, iq2);
+            let mut y3 = cadd(r3, iq3);
+            let mut y4 = csub(r3, iq3);
+            if !D::INV {
+                y1 = cmul(y1, w1);
+                y2 = cmul(y2, w2);
+                y3 = cmul(y3, w3);
+                y4 = cmul(y4, w4);
+                y5 = cmul(y5, w5);
+                y6 = cmul(y6, w6);
+            }
+            V::store_complex(base.add(j), y0.0, y0.1);
+            V::store_complex(base.add(leg + j), y1.0, y1.1);
+            V::store_complex(base.add(2 * leg + j), y2.0, y2.1);
+            V::store_complex(base.add(3 * leg + j), y3.0, y3.1);
+            V::store_complex(base.add(4 * leg + j), y4.0, y4.1);
+            V::store_complex(base.add(5 * leg + j), y5.0, y5.1);
+            V::store_complex(base.add(6 * leg + j), y6.0, y6.1);
+            j += V::N;
         }
-        V::store_complex(buf.add(j), y0.0, y0.1);
-        V::store_complex(buf.add(leg + j), y1.0, y1.1);
-        V::store_complex(buf.add(2 * leg + j), y2.0, y2.1);
-        V::store_complex(buf.add(3 * leg + j), y3.0, y3.1);
-        V::store_complex(buf.add(4 * leg + j), y4.0, y4.1);
-        V::store_complex(buf.add(5 * leg + j), y5.0, y5.1);
-        V::store_complex(buf.add(6 * leg + j), y6.0, y6.1);
-        j += V::N;
+        if ZP {
+            break;
+        }
+        block += len;
     }
 }
 
 #[inline(always)]
-unsafe fn stage_on<V: Lanes, D: FftDir>(buf: *mut Complex, n: usize, radix: usize, tw: *const Complex, t: &Tuning) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn stage_on<V: Lanes, D: FftDir, const ZP: bool>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    radix: usize,
+    tw: *const Complex,
+    t: &Tuning,
+) {
     macro_rules! run_pass {
-        ($r:literal, $pass:ident $(, $arg:expr)?) => {{
-            let leg = n / $r;
+        ($pass:ident $(, $arg:expr)?) => {{
             let whole = leg - leg % V::N;
-            if whole > 0 { $pass::<V, D>(buf, leg, tw, (0, whole) $(, $arg)?); }
-            if whole < leg { $pass::<f64, D>(buf, leg, tw, (whole, leg) $(, $arg)?); }
+            if whole > 0 { $pass::<V, D, ZP>(buf, total, len, leg, tw, (0, whole) $(, $arg)?); }
+            if whole < leg { $pass::<f64, D, ZP>(buf, total, len, leg, tw, (whole, leg) $(, $arg)?); }
         }};
     }
     match radix {
-        3 => run_pass!(3, pass_3),
-        5 => run_pass!(5, pass_5, t),
-        7 => run_pass!(7, pass_7, t),
+        3 => run_pass!(pass_3),
+        5 => run_pass!(pass_5, t),
+        7 => run_pass!(pass_7, t),
         _ => unreachable!(),
     }
 }
@@ -1099,8 +1268,25 @@ unsafe fn cores_on<V: Lanes, D: FftDir>(
         }
         let mut at = whole;
         while at < n {
-            core_block::<f64, D>(x.add(at), core, top_rad2, core_even, t);
+            core_block::<f64, D>(x.add(at), core, top_rad2, core_even, t, false);
             at += core;
+        }
+        return;
+    }
+    // `core == 16` implies `n <= ODD_MAX * 16 = 720` (11.25 KiB < L1d), so run flat passes over `n`.
+    if V::N > 1 && core == 16 {
+        if V::N <= 4 {
+            if !V::leaf_16_fast(x, n, D::INV) {
+                if !D::INV {
+                    double_layer::<V, D>(x, n, 4, core_even);
+                    narrow_tail::<V, D>(x, n, 2);
+                } else {
+                    narrow_tail::<V, D>(x, n, 2);
+                    double_layer::<V, D>(x, n, 4, core_even);
+                }
+            }
+        } else {
+            narrow_tail::<V, D>(x, n, 8);
         }
         return;
     }
@@ -1109,41 +1295,40 @@ unsafe fn cores_on<V: Lanes, D: FftDir>(
     let mut at = 0;
     if core >= 4 && core.trailing_zeros().is_multiple_of(2) {
         while at < n {
-            core_even_block::<V, D>(x.add(at), core, core_even, t);
+            core_even_block::<V, D>(x.add(at), core, core_even, t, false);
             at += core;
         }
         return;
     }
     while at < n {
-        core_block::<V, D>(x.add(at), core, top_rad2, core_even, t);
+        core_block::<V, D>(x.add(at), core, top_rad2, core_even, t, false);
         at += core;
     }
 }
 
 #[inline(always)]
-unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning) {
+unsafe fn stage_0_zp_on<V: Lanes>(buf: &mut [Complex], radix: usize, leg: usize, tw: &[Complex], t: &Tuning) {
+    let n = buf.len();
+    stage_on::<V, super::twiddles::FftForward, true>(buf.as_mut_ptr(), n, n, leg, radix, tw.as_ptr(), t);
+}
+
+by_arch!(fn stage_0_zp<>(buf: &mut [Complex], radix: usize, leg: usize, tw: &[Complex], t: &Tuning) => stage_0_zp_on);
+
+#[inline(always)]
+unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, start: usize) {
     let (x, n) = (buf.as_mut_ptr(), buf.len());
-    let mut lens = [n; MAX_STAGES + 1];
-    for i in 0..MAX_STAGES {
-        let radix = tables.outer[i].0;
-        lens[i + 1] = lens[i].checked_div(radix).unwrap_or(lens[i]);
-    }
-    let core = lens[MAX_STAGES];
+    let core = tables.core;
     let (top_rad2, core_even) = (tables.top_rad2.as_ptr(), tables.core_even.as_ptr());
     debug_assert!(core.is_power_of_two());
 
     if D::INV {
         cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
     }
-    for step in 0..MAX_STAGES {
+    for step in start..MAX_STAGES {
         let at = if D::INV { MAX_STAGES - 1 - step } else { step };
-        let (radix, tw) = tables.outer[at];
+        let (radix, len, leg, tw) = tables.outer[at];
         if radix != 0 {
-            let mut block = 0;
-            while block < n {
-                stage_on::<V, D>(x.add(block), lens[at], radix, tw.as_ptr(), t);
-                block += lens[at];
-            }
+            stage_on::<V, D, false>(x, n, len, leg, radix, tw.as_ptr(), t);
         }
     }
     if !D::INV {
@@ -1151,4 +1336,4 @@ unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<
     }
 }
 
-by_arch!(fn fft_serial<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning) => fft_on);
+by_arch!(fn fft_serial<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, start: usize) => fft_on);

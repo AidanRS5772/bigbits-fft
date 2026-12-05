@@ -1,12 +1,12 @@
 //! Level 1: big-integer multiplication and squaring (`Product`) via balanced 16-bit digits and
 //! half-length stages'-order real-FFT packing.
 
-use super::simd::{as_complex_mut, by_arch, cadd, cmul, csqr, unit_root, Complex, Lanes};
+use super::simd::{as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, unit_root, Complex, Lanes};
 use super::size::{
     find_product_digits, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
-use super::transform::{transform, RESIDUE_BLOCKS};
+use super::transform::{transform_with_tables, transform_with_tables_fwd_zp, StageTables, RESIDUE_BLOCKS};
 use super::twiddles::{exact_roots, FftBackward, FftForward, FftTwiddles, ProductLent};
 use super::Tuning;
 
@@ -14,17 +14,16 @@ use super::Tuning;
 const FFT_DIGIT_BIAS: u64 = 0x8000_8000_8000_8000;
 
 #[inline(always)]
-fn balance_limb(x: u64, carry: &mut u64) -> u64 {
-    let (y, c1) = x.overflowing_add(FFT_DIGIT_BIAS);
-    let (y, c2) = y.overflowing_add(*carry);
-    *carry = (c1 | c2) as u64;
+fn balance_limb(x: u64, carry: &mut bool) -> u64 {
+    let (y, c) = x.carrying_add(FFT_DIGIT_BIAS, *carry);
+    *carry = c;
     y ^ FFT_DIGIT_BIAS
 }
 
 #[inline(always)]
-fn decompose_packed_scalar(buf: &[u64], coefs: &mut [f64]) -> u64 {
+fn decompose_packed_scalar(buf: &[u64], coefs: &mut [f64]) -> bool {
     let mut idx = 0;
-    let mut carry = 0;
+    let mut carry = false;
     for &limb in buf {
         let b = balance_limb(limb, &mut carry);
         for k in 0..4 {
@@ -37,11 +36,11 @@ fn decompose_packed_scalar(buf: &[u64], coefs: &mut [f64]) -> u64 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn decompose_packed_neon(buf: &[u64], coefs: &mut [f64]) -> u64 {
+unsafe fn decompose_packed_neon(buf: &[u64], coefs: &mut [f64]) -> bool {
     use core::arch::aarch64::*;
     let out = coefs.as_mut_ptr();
     let mut idx = 0usize;
-    let mut carry = 0u64;
+    let mut carry = false;
     for &limb in buf {
         let b = balance_limb(limb, &mut carry);
         let i32x4 = vmovl_s16(vreinterpret_s16_u64(vdup_n_u64(b)));
@@ -54,11 +53,11 @@ unsafe fn decompose_packed_neon(buf: &[u64], coefs: &mut [f64]) -> u64 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-unsafe fn decompose_packed_wasm(buf: &[u64], coefs: &mut [f64]) -> u64 {
+unsafe fn decompose_packed_wasm(buf: &[u64], coefs: &mut [f64]) -> bool {
     use core::arch::wasm32::*;
     let out = coefs.as_mut_ptr() as *mut v128;
     let mut idx = 0usize;
-    let mut carry = 0u64;
+    let mut carry = false;
     for &limb in buf {
         let b = balance_limb(limb, &mut carry);
         let i32x4 = i32x4_extend_low_i16x8(u64x2_splat(b));
@@ -71,44 +70,65 @@ unsafe fn decompose_packed_wasm(buf: &[u64], coefs: &mut [f64]) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn decompose_packed_avx2(buf: &[u64], coefs: &mut [f64]) -> u64 {
+unsafe fn decompose_packed_avx2(buf: &[u64], coefs: &mut [f64]) -> bool {
     use core::arch::x86_64::*;
     let out = coefs.as_mut_ptr();
     let mut idx = 0usize;
-    let mut carry = 0u64;
-    for &limb in buf {
-        let b = balance_limb(limb, &mut carry);
-        _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_set1_epi64x(b as i64))));
+    let mut carry = 0u8;
+    let (chunks, rem) = buf.as_chunks::<4>();
+    // Group four `_addcarry_u64`s before XORing bias so x86-64 keeps CF live across `adc`.
+    for &[x0, x1, x2, x3] in chunks {
+        let (mut y0, mut y1, mut y2, mut y3) = (0u64, 0u64, 0u64, 0u64);
+        carry = _addcarry_u64(carry, x0, FFT_DIGIT_BIAS, &mut y0);
+        carry = _addcarry_u64(carry, x1, FFT_DIGIT_BIAS, &mut y1);
+        carry = _addcarry_u64(carry, x2, FFT_DIGIT_BIAS, &mut y2);
+        carry = _addcarry_u64(carry, x3, FFT_DIGIT_BIAS, &mut y3);
+        let b0 = (y0 ^ FFT_DIGIT_BIAS) as i64;
+        let b1 = (y1 ^ FFT_DIGIT_BIAS) as i64;
+        let b2 = (y2 ^ FFT_DIGIT_BIAS) as i64;
+        let b3 = (y3 ^ FFT_DIGIT_BIAS) as i64;
+        _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b0))));
+        _mm256_storeu_pd(out.add(idx + 4), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b1))));
+        _mm256_storeu_pd(out.add(idx + 8), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b2))));
+        _mm256_storeu_pd(out.add(idx + 12), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b3))));
+        idx += 16;
+    }
+    let mut carry_b = carry != 0;
+    for &limb in rem {
+        let b = balance_limb(limb, &mut carry_b);
+        _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b as i64))));
         idx += 4;
     }
-    carry
+    carry_b
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn decompose_packed_avx512(buf: &[u64], coefs: &mut [f64]) -> u64 {
+unsafe fn decompose_packed_avx512(buf: &[u64], coefs: &mut [f64]) -> bool {
     use core::arch::x86_64::*;
     let out = coefs.as_mut_ptr();
     let mut idx = 0usize;
-    let mut carry = 0u64;
-    let mut i = 0;
-    while i + 2 <= buf.len() {
-        let b0 = balance_limb(buf[i], &mut carry);
-        let b1 = balance_limb(buf[i + 1], &mut carry);
-        let v = _mm_set_epi64x(b1 as i64, b0 as i64);
+    let mut carry = 0u8;
+    let (chunks, rem) = buf.as_chunks::<2>();
+    for &[x0, x1] in chunks {
+        let (mut y0, mut y1) = (0u64, 0u64);
+        carry = _addcarry_u64(carry, x0, FFT_DIGIT_BIAS, &mut y0);
+        carry = _addcarry_u64(carry, x1, FFT_DIGIT_BIAS, &mut y1);
+        let v = _mm_set_epi64x((y1 ^ FFT_DIGIT_BIAS) as i64, (y0 ^ FFT_DIGIT_BIAS) as i64);
         _mm512_storeu_pd(out.add(idx), _mm512_cvtepi32_pd(_mm256_cvtepi16_epi32(v)));
         idx += 8;
-        i += 2;
     }
-    if i < buf.len() {
-        let b = balance_limb(buf[i], &mut carry);
-        _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_set1_epi64x(b as i64))));
+    let mut carry_b = carry != 0;
+    if let Some(&limb) = rem.first() {
+        let b = balance_limb(limb, &mut carry_b);
+        _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b as i64))));
     }
-    carry
+    carry_b
 }
 
-fn decompose_packed(buf: &[u64], dst: &mut [Complex]) {
+fn decompose_packed_to(buf: &[u64], dst: &mut [Complex], zero_to: usize) {
     debug_assert!(!buf.is_empty() && buf[buf.len() - 1] != 0 && dst.len() * 2 >= buf.len() * 4);
+    debug_assert!(zero_to >= buf.len() * 2 && zero_to <= dst.len());
     // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s.
     let coefs = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut f64, dst.len() * 2) };
     let carry = match super::simd::dispatch_mode() {
@@ -122,10 +142,10 @@ fn decompose_packed(buf: &[u64], dst: &mut [Complex]) {
         2 => unsafe { decompose_packed_wasm(buf, coefs) },
         _ => decompose_packed_scalar(buf, coefs),
     };
-    coefs[buf.len() * 4..].fill(0.0);
+    coefs[buf.len() * 4..zero_to * 2].fill(0.0);
     // Keep highest nonzero digit unsigned so balancing never grows digit length.
     let len16 = (buf.len() - 1) * 4 + (buf[buf.len() - 1].ilog2() as usize) / 16 + 1;
-    let carried = if len16 == 4 * buf.len() { carry != 0 } else { core::mem::take(&mut coefs[len16]) != 0.0 };
+    let carried = if len16 == 4 * buf.len() { carry } else { core::mem::take(&mut coefs[len16]) != 0.0 };
     if carried {
         coefs[len16 - 1] += 65536.0;
     }
@@ -161,13 +181,13 @@ unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool>(
         let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
         let (ec, oc) = if SQR {
             let eo = cmul(ea, oa);
-            (cadd(csqr(ea), cmul(csqr(oa), w)), cadd(eo, eo))
+            (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
         } else {
             let zbk = V::load_complex(zb_f.add(r));
             let zbm = V::load_complex_rev(zb_r.sub(r));
             let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
             let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
-            (cadd(cmul(ea, eb), cmul(cmul(oa, ob), w)), cadd(cmul(ea, ob), cmul(oa, eb)))
+            (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
         };
         V::store_complex(za_f.add(r), ec.0.vsub(oc.1), ec.1.vadd(oc.0));
         V::store_complex_rev(za_r.sub(r), ec.0.vadd(oc.1), oc.0.vsub(ec.1));
@@ -242,7 +262,7 @@ fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64]) -> (
     };
     let pairs = x.as_chunks::<2>().0;
     assert!(pairs.len() >= out.len());
-    let (mut carry, mut top) = (0i128, None);
+    let (mut carry, mut top) = (0i64, None);
     for (idx, &[c0, c1]) in pairs.iter().enumerate() {
         let value = limb_value([round(c0.re), round(c0.im), round(c1.re), round(c1.im)]);
         if idx < out.len() {
@@ -254,33 +274,38 @@ fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64]) -> (
     (top.unwrap_or_else(|| last_carry(carry)), max_err)
 }
 
-// A limb's value `d0 + d1 2^16 + d2 2^32 + d3 2^48` from its four rounded digits (each below 2^51
-// in magnitude), built apart from the carry so the loop-carried chain is one 128-bit add a limb.
+// Split a limb's value `d0 + d1 2^16 + d2 2^32 + d3 2^48` (each `|d_k| < 2^50`) into an exact
+// `(lo: u64, hi: i64)` using pure `i64` arithmetic so the carry chain is one `add/adc` per limb.
 #[inline(always)]
-fn limb_value(d: [i64; 4]) -> i128 {
-    let lo = d[0] as i128 + ((d[1] as i128) << 16);
-    let hi = d[2] as i128 + ((d[3] as i128) << 16);
-    lo + (hi << 32)
+fn limb_value(d: [i64; 4]) -> (u64, i64) {
+    let a = d[0] + ((d[1] & 0xFFFF) << 16);
+    let b = d[2] + (d[1] >> 16) + ((d[3] & 0xFFFF) << 16);
+    let b2 = b + (a >> 32);
+    let lo = (a as u64 & 0xFFFF_FFFF) | ((b2 as u64) << 32);
+    let hi = (d[3] >> 16) + (b2 >> 32);
+    (lo, hi)
 }
 
 #[inline(always)]
-fn carry_limb(value: i128, carry: &mut i128) -> u64 {
-    let total = *carry + value;
-    *carry = total >> 64;
-    total as u64
+fn carry_limb((lo, hi): (u64, i64), carry: &mut i64) -> u64 {
+    let prev = *carry;
+    let (out, cf) = lo.carrying_add(prev as u64, false);
+    *carry = (hi as u64).carrying_add((prev >> 63) as u64, cf).0 as i64;
+    out
 }
 
 // The limb above `out` when the transform holds one: what is carried into it plus its own value.
 #[inline(always)]
-fn top_limb(carry: i128, value: i128) -> u64 {
-    let total = carry + value;
-    debug_assert_eq!(total >> 64, 0, "product top carry overflow: {}", total >> 64);
-    total as u64
+fn top_limb(carry: i64, (lo, hi): (u64, i64)) -> u64 {
+    let (out, cf) = lo.carrying_add(carry as u64, false);
+    let rem = (hi as u64).carrying_add((carry >> 63) as u64, cf).0 as i64;
+    debug_assert_eq!(rem, 0, "product top carry overflow: {rem}");
+    out
 }
 
 // The limb above `out` when the transform holds none: the final carry.
 #[inline(always)]
-fn last_carry(carry: i128) -> u64 {
+fn last_carry(carry: i64) -> u64 {
     debug_assert!(carry >= 0, "negative product top carry: {carry}");
     carry as u64
 }
@@ -295,34 +320,40 @@ unsafe fn scaled_digits(p: *const f64, inv: f64) -> [i64; 4] {
     ]
 }
 
-// Single-pass SIMD scale by `1 / scale`, IEEE-754 magic-bias round, and exact `i128` carry into `out`.
+// Single-pass SIMD scale by `1 / scale`, IEEE-754 magic-bias round, and exact carry into `out`.
 #[inline(always)]
 unsafe fn scale_and_accumulate_on<V: Lanes>(x: &[Complex], scale: usize, out: &mut [u64]) -> u64 {
     let inv_s = 1.0 / scale as f64;
-    let (inv, magic) = (V::splat(inv_s), V::splat(ROUND_MAGIC));
     let coefs = x.as_ptr() as *const f64;
     let total_limbs = x.len() / 2;
     let n_out = out.len();
     debug_assert!(total_limbs >= n_out);
-    let mut carry = 0i128;
+    let mut carry = 0i64;
 
-    // `step` limbs a step: their `4 * step` coefficients are whole vectors.
-    let step = (V::N / 4).max(1);
-    let whole = n_out - n_out % step;
-    let mut tmp = [0.0f64; super::simd::MAX_LANES];
-    for (s, chunk) in out[..whole].chunks_exact_mut(step).enumerate() {
-        let from = coefs.add(4 * step * s);
-        let mut i = 0;
-        while i < 4 * step {
-            V::load(from.add(i)).fmadd(inv, magic).store(tmp.as_mut_ptr().add(i));
-            i += V::N;
+    let whole4 = n_out & !3;
+    let done = if whole4 > 0 && V::scale_and_accumulate_4(coefs, out.as_mut_ptr(), whole4, inv_s, &mut carry) {
+        whole4
+    } else {
+        let (inv, magic) = (V::splat(inv_s), V::splat(ROUND_MAGIC));
+        // `step` limbs a step: their `4 * step` coefficients are whole vectors.
+        let step = (V::N / 4).max(1);
+        let whole = n_out - n_out % step;
+        let mut tmp = [0.0f64; super::simd::MAX_LANES];
+        for (s, chunk) in out[..whole].chunks_exact_mut(step).enumerate() {
+            let from = coefs.add(4 * step * s);
+            let mut i = 0;
+            while i < 4 * step {
+                V::load(from.add(i)).fmadd(inv, magic).store(tmp.as_mut_ptr().add(i));
+                i += V::N;
+            }
+            for (k, limb) in chunk.iter_mut().enumerate() {
+                let digit = |j: usize| (tmp[4 * k + j].to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS);
+                *limb = carry_limb(limb_value([digit(0), digit(1), digit(2), digit(3)]), &mut carry);
+            }
         }
-        for (k, limb) in chunk.iter_mut().enumerate() {
-            let digit = |j: usize| (tmp[4 * k + j].to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS);
-            *limb = carry_limb(limb_value([digit(0), digit(1), digit(2), digit(3)]), &mut carry);
-        }
-    }
-    for (idx, limb) in out.iter_mut().enumerate().skip(whole) {
+        whole
+    };
+    for (idx, limb) in out.iter_mut().enumerate().skip(done) {
         *limb = carry_limb(limb_value(scaled_digits(coefs.add(4 * idx), inv_s)), &mut carry);
     }
     if n_out < total_limbs {
@@ -360,18 +391,40 @@ fn product_core<const ERR: bool>(
     }
     let m = digits / 2;
     let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
-    decompose_packed(a, za);
-    transform::<FftForward>(za, tw, tuning);
-    let roots = exact_roots(tw, m);
-    match b {
-        Some(b) => {
-            decompose_packed(b, zb_buf);
-            transform::<FftForward>(zb_buf, tw, tuning);
-            recombine::<false>(za, zb_buf, rec_tw, roots);
+    if m.is_power_of_two() {
+        let (top, core) = (tw.top_rad2(), tw.core_even());
+        let can_zp = m >= 64 || (m >= 16 && !m.trailing_zeros().is_multiple_of(2));
+        let zp_a = can_zp && 2 * a.len() <= m / 2;
+        decompose_packed_to(a, za, if zp_a { m / 2 } else { m });
+        super::transform::core_2::<FftForward>(za, top, core, tuning, zp_a);
+        match b {
+            Some(b) => {
+                let zp_b = can_zp && 2 * b.len() <= m / 2;
+                decompose_packed_to(b, zb_buf, if zp_b { m / 2 } else { m });
+                super::transform::core_2::<FftForward>(zb_buf, top, core, tuning, zp_b);
+                recombine::<false>(za, zb_buf, rec_tw, &[]);
+            }
+            None => recombine::<true>(za, &[], rec_tw, &[]),
         }
-        None => recombine::<true>(za, &[], rec_tw, roots),
+        super::transform::core_2::<FftBackward>(za, top, core, tuning, false);
+    } else {
+        let tables = StageTables::of(m, tw);
+        let cutoff = tables.zp_cutoff();
+        let zp_a = 2 * a.len() <= cutoff;
+        decompose_packed_to(a, za, if zp_a { cutoff } else { m });
+        transform_with_tables_fwd_zp(za, &tables, tuning, zp_a);
+        let roots = exact_roots(tw, m);
+        match b {
+            Some(b) => {
+                let zp_b = 2 * b.len() <= cutoff;
+                decompose_packed_to(b, zb_buf, if zp_b { cutoff } else { m });
+                transform_with_tables_fwd_zp(zb_buf, &tables, tuning, zp_b);
+                recombine::<false>(za, zb_buf, rec_tw, roots);
+            }
+            None => recombine::<true>(za, &[], rec_tw, roots),
+        }
+        transform_with_tables::<FftBackward>(za, &tables, tuning);
     }
-    transform::<FftBackward>(za, tw, tuning);
     if ERR {
         scale_and_round_accumulate(za, 4 * m, limbs)
     } else {

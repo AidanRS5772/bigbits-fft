@@ -61,18 +61,62 @@ pub(crate) const MAX_STAGES: usize = {
     most
 };
 
-// Extract outer odd stages (outermost first) and power-of-two core length.
-pub(crate) fn stages(mut n: usize) -> ([(usize, usize); MAX_STAGES], usize) {
-    let mut outer = [(0, 0); MAX_STAGES];
-    let mut cnt = 0;
-    while n > 1 && fft_radix(n) != 2 {
-        let radix = fft_radix(n);
-        outer[cnt] = (radix, n);
-        cnt += 1;
-        n /= radix;
+// Per odd part in `FFT_ODD_PARTS`: `(radix, len_mult, leg_mult)` for up to `MAX_STAGES` outer stages.
+const ODD_STAGES: [[(usize, usize, usize); MAX_STAGES]; FFT_ODD_PARTS.len()] = {
+    let mut out = [[(0, 0, 0); MAX_STAGES]; FFT_ODD_PARTS.len()];
+    let mut part = 0;
+    while part < FFT_ODD_PARTS.len() {
+        let (mut cur, mut cnt) = (FFT_ODD_PARTS[part], 0);
+        while cur > 1 {
+            let r = fft_radix(cur);
+            let next = cur / r;
+            out[part][cnt] = (r, cur, next);
+            cur = next;
+            cnt += 1;
+        }
+        part += 1;
     }
-    debug_assert!(n.is_power_of_two(), "a transform size is an odd part in `FFT_ODD_PARTS` times a power of two");
-    (outer, n)
+    out
+};
+
+// Extract outer odd stages `(radix, len, leg)` (outermost first) and power-of-two core length.
+#[inline(always)]
+pub(crate) fn stages_with_legs(n: usize) -> ([(usize, usize, usize); MAX_STAGES], usize) {
+    if n <= 1 {
+        return ([(0, 0, 0); MAX_STAGES], n);
+    }
+    let twos = n.trailing_zeros();
+    let core = 1usize << twos;
+    let odd = n >> twos;
+    let mut part = 0;
+    while part < FFT_ODD_PARTS.len() {
+        if FFT_ODD_PARTS[part] == odd {
+            let row = ODD_STAGES[part];
+            let mut outer = [(0, 0, 0); MAX_STAGES];
+            let mut i = 0;
+            while i < MAX_STAGES {
+                let (r, lm, gm) = row[i];
+                outer[i] = (r, lm << twos, gm << twos);
+                i += 1;
+            }
+            return (outer, core);
+        }
+        part += 1;
+    }
+    unreachable!("a transform size is an odd part in `FFT_ODD_PARTS` times a power of two")
+}
+
+// Extract outer odd stages `(radix, len)` (outermost first) and power-of-two core length.
+#[inline(always)]
+pub(crate) fn stages(n: usize) -> ([(usize, usize); MAX_STAGES], usize) {
+    let (raw, core) = stages_with_legs(n);
+    let mut outer = [(0, 0); MAX_STAGES];
+    let mut i = 0;
+    while i < MAX_STAGES {
+        outer[i] = (raw[i].0, raw[i].1);
+        i += 1;
+    }
+    (outer, core)
 }
 
 #[inline(always)]
@@ -80,8 +124,9 @@ fn stage_tw_len(radix: usize, len: usize) -> usize {
     (radix - 1) * (len / radix)
 }
 
-// Block-anchored SIMD root generation (<= 1.5 ULP, zero drift).
+// Block-anchored SIMD root generation (<= 2.5 ULP, zero drift).
 const ANCHOR_BLOCK: usize = 64;
+const SEED_BLOCK: usize = 8;
 
 #[inline(always)]
 pub(crate) unsafe fn scale_complex_on<V: Lanes>(src: &[Complex], dst: &mut [Complex], anchor: Complex) {
@@ -102,8 +147,6 @@ pub(crate) unsafe fn scale_complex_on<V: Lanes>(src: &[Complex], dst: &mut [Comp
     }
 }
 
-by_arch!(fn scale_complex<>(src: &[Complex], dst: &mut [Complex], anchor: Complex) => scale_complex_on);
-
 #[inline(always)]
 unsafe fn sqr_complex_on<V: Lanes>(src: &[Complex], dst: &mut [Complex]) {
     debug_assert!(src.len() == dst.len());
@@ -123,8 +166,6 @@ unsafe fn sqr_complex_on<V: Lanes>(src: &[Complex], dst: &mut [Complex]) {
     }
 }
 
-by_arch!(fn sqr_complex<>(src: &[Complex], dst: &mut [Complex]) => sqr_complex_on);
-
 #[inline(always)]
 unsafe fn mul_complex_on<V: Lanes>(a: &[Complex], b: &[Complex], dst: &mut [Complex]) {
     debug_assert!(a.len() == b.len() && a.len() == dst.len());
@@ -143,35 +184,39 @@ unsafe fn mul_complex_on<V: Lanes>(a: &[Complex], b: &[Complex], dst: &mut [Comp
     }
 }
 
-by_arch!(fn mul_complex<>(a: &[Complex], b: &[Complex], dst: &mut [Complex]) => mul_complex_on);
-
-fn fill_anchored(base: &[Complex], dst: &mut [Complex], anchor_at: impl Fn(usize) -> Complex) {
-    let mut off = 0;
-    for chunk in dst.chunks_mut(ANCHOR_BLOCK) {
-        scale_complex(&base[..chunk.len()], chunk, anchor_at(off));
-        off += chunk.len();
+// Fill `dst[j] = unit_root(j, n)`: seed `SEED_BLOCK` directly, double to `ANCHOR_BLOCK`, anchor rest.
+#[inline(always)]
+unsafe fn fill_powers_on<V: Lanes>(n: usize, dst: &mut [Complex]) {
+    let len = dst.len();
+    if len == 0 {
+        return;
     }
-}
-
-// Fill `dst[j] = root(j)`: the first `ANCHOR_BLOCK` directly, the rest anchored on them.
-fn fill_roots(dst: &mut [Complex], root: impl Fn(usize) -> Complex) {
-    let head = dst.len().min(ANCHOR_BLOCK);
-    for (j, slot) in dst[..head].iter_mut().enumerate() {
-        *slot = root(j);
+    dst[0] = Complex::ONE;
+    let seed = len.min(SEED_BLOCK);
+    for (j, slot) in dst[1..seed].iter_mut().enumerate() {
+        *slot = unit_root(j + 1, n);
     }
-    if dst.len() > ANCHOR_BLOCK {
+    let anchor_cap = len.min(ANCHOR_BLOCK);
+    let mut step = seed;
+    while step < anchor_cap {
+        let take = (anchor_cap - step).min(step);
+        let (base, tail) = dst.split_at_mut(step);
+        scale_complex_on::<V>(&base[..take], &mut tail[..take], unit_root(step, n));
+        step += take;
+    }
+    if len > ANCHOR_BLOCK {
         let (base, rest) = dst.split_at_mut(ANCHOR_BLOCK);
-        fill_anchored(base, rest, |off| root(ANCHOR_BLOCK + off));
+        let mut off = ANCHOR_BLOCK;
+        for chunk in rest.chunks_mut(ANCHOR_BLOCK) {
+            scale_complex_on::<V>(&base[..chunk.len()], chunk, unit_root(off, n));
+            off += chunk.len();
+        }
     }
 }
 
-// Fill `dst[j] = unit_root(j, n)`.
-fn fill_powers(n: usize, dst: &mut [Complex]) {
-    fill_roots(dst, |j| unit_root(j, n));
-}
+by_arch!(fn fill_powers<>(n: usize, dst: &mut [Complex]) => fill_powers_on);
 
-// The head of `n`'s first outer stage table that holds `unit_root(j, n)` exactly (`fill_powers`'s
-// direct part; past it the roots are anchored). Empty for a power of two.
+// The head of `n`'s first outer stage table (`unit_root(j, n)` for `j < ANCHOR_BLOCK`). Empty for pow2.
 pub(crate) fn exact_roots(tw: &impl Tables, n: usize) -> &[Complex] {
     match fft_radix(n) {
         2 => &[],
@@ -187,62 +232,116 @@ const fn core_split(core: usize) -> (bool, usize) {
 }
 
 // Fill outer stage `(radix, len)`: legs `1..radix` of length `len / radix`.
-fn fill_stage(radix: usize, len: usize, dst: &mut [Complex]) {
+#[inline(always)]
+unsafe fn fill_stage_on<V: Lanes>(radix: usize, len: usize, dst: &mut [Complex]) {
     let m = len / radix;
     debug_assert!(dst.len() == (radix - 1) * m);
     let (leg1, rest) = dst.split_at_mut(m);
-    fill_powers(len, leg1);
+    fill_powers_on::<V>(len, leg1);
     let (leg2, mut rem) = rest.split_at_mut(m);
-    sqr_complex(leg1, leg2);
+    sqr_complex_on::<V>(leg1, leg2);
     let mut prev: &[Complex] = leg2;
     while !rem.is_empty() {
         let (cur, tail) = rem.split_at_mut(m);
-        mul_complex(prev, leg1, cur);
+        mul_complex_on::<V>(prev, leg1, cur);
         prev = cur;
         rem = tail;
     }
 }
 
+by_arch!(fn fill_stage<>(radix: usize, len: usize, dst: &mut [Complex]) => fill_stage_on);
+
 // Fill radix-4 core layers from `have_size` up to `target_size` (both powers of 4 >= 4).
-fn fill_core_even(have_size: usize, target_size: usize, dst: &mut [Complex]) {
+#[inline(always)]
+unsafe fn fill_core_even_on<V: Lanes>(have_size: usize, target_size: usize, dst: &mut [Complex]) {
     debug_assert!(have_size >= 4 && target_size >= 4 && dst.len() == target_size - 4);
     let mut q = have_size;
     while 4 * q <= target_size {
         let (w1, rest) = dst[q - 4..4 * q - 4].split_at_mut(q);
         let (w2, w3) = rest.split_at_mut(q);
-        fill_powers(4 * q, w1);
-        sqr_complex(w1, w2);
-        mul_complex(w1, w2, w3);
+        fill_powers_on::<V>(4 * q, w1);
+        sqr_complex_on::<V>(w1, w2);
+        mul_complex_on::<V>(w1, w2, w3);
         q *= 4;
     }
 }
 
+by_arch!(fn fill_core_even<>(have_size: usize, target_size: usize, dst: &mut [Complex]) => fill_core_even_on);
+
+// Fill bit-reversed roots `base[r] = unit_root(turned_bits(r, bits), core)` for `r < k` (`k` pow2).
+#[inline(always)]
+unsafe fn fill_bitrev_base<V: Lanes>(base: &mut [Complex]) {
+    let k = base.len();
+    debug_assert!(k >= 2 && k.is_power_of_two());
+    base[0] = Complex::ONE;
+    base[1] = Complex::new(-1.0, 0.0);
+    if k < 4 {
+        return;
+    }
+    base[2] = Complex::new(0.0, -1.0);
+    base[3] = Complex::new(0.0, 1.0);
+    let mut step = 4;
+    while step < k {
+        let (lo, hi) = base.split_at_mut(step);
+        scale_complex_on::<V>(lo, &mut hi[..step], unit_root(1, 2 * step));
+        step *= 2;
+    }
+}
+
 // Fill bit-reversed core roots for `Product` recombination (`m = o * 2^t`, `t >= 1`).
-fn fill_recombine_tw(m: usize, dst: &mut [Complex]) {
+#[inline(always)]
+unsafe fn fill_recombine_tw_on<V: Lanes>(m: usize, dst: &mut [Complex]) {
     debug_assert!(m >= 2 && m.is_multiple_of(2) && dst.len() == recombine_tw_len(m));
     let bits = m.trailing_zeros();
     let core = 1usize << bits;
     if m != core {
-        return fill_roots(dst, |q| unit_root(turned_bits(q, bits), core));
+        let head = core.min(ANCHOR_BLOCK);
+        fill_bitrev_base::<V>(&mut dst[..head]);
+        if core > ANCHOR_BLOCK {
+            let (base, rest) = dst.split_at_mut(ANCHOR_BLOCK);
+            let mut off = ANCHOR_BLOCK;
+            for chunk in rest.chunks_mut(ANCHOR_BLOCK) {
+                scale_complex_on::<V>(base, chunk, unit_root(turned_bits(off, bits), core));
+                off += ANCHOR_BLOCK;
+            }
+        }
+        return;
     }
     dst[0] = Complex::ONE;
-    let mut base_r = [Complex::ZERO; ANCHOR_BLOCK];
-    for (r, slot) in base_r[..core.min(ANCHOR_BLOCK)].iter_mut().enumerate() {
-        *slot = unit_root(turned_bits(r, bits), core);
+    if core <= 2 {
+        return;
     }
-    let mut h = 1;
+    dst[1] = Complex::new(0.0, -1.0);
+    if core <= 4 {
+        return;
+    }
+    const R: f64 = core::f64::consts::FRAC_1_SQRT_2;
+    dst[2] = Complex::new(R, -R);
+    dst[3] = Complex::new(-R, R);
+    if core <= 8 {
+        return;
+    }
+    let base_len = (core / 4).min(ANCHOR_BLOCK);
+    let mut base_raw = core::mem::MaybeUninit::<[Complex; ANCHOR_BLOCK]>::uninit();
+    let base_r = core::slice::from_raw_parts_mut(base_raw.as_mut_ptr() as *mut Complex, base_len);
+    fill_bitrev_base::<V>(base_r);
+    let mut h = 4;
     while h < core / 2 {
         let sub = &mut dst[h..2 * h];
         if h <= ANCHOR_BLOCK {
-            for (r, slot) in sub.iter_mut().enumerate() {
-                *slot = unit_root(turned_bits(2 * h + r, bits), core);
-            }
+            scale_complex_on::<V>(&base_r[..h], sub, unit_root(1, 4 * h));
         } else {
-            fill_anchored(&base_r, sub, |off| unit_root(turned_bits(2 * h + off, bits), core));
+            let mut off = 0;
+            for chunk in sub.chunks_mut(ANCHOR_BLOCK) {
+                scale_complex_on::<V>(base_r, chunk, unit_root(turned_bits(2 * h + off, bits), core));
+                off += ANCHOR_BLOCK;
+            }
         }
         h *= 2;
     }
 }
+
+by_arch!(fn fill_recombine_tw<>(m: usize, dst: &mut [Complex]) => fill_recombine_tw_on);
 
 // -----------------------------------------------------------------------------
 // Lent twiddle tables (zero allocation, `no_std` and `std` `*_in` constructors)
