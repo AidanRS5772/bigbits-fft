@@ -98,8 +98,8 @@ fn a_build_without_std_matches_ground_truth_and_std_digest() {
         let prod = Product::new_in(la, lb, &mut tables, &t).unwrap();
         let mut scratch = vec![DIRTY; prod.scratch_len()];
         let (mut whole, mut least) = (vec![DIRTY; la + lb], vec![DIRTY; la + lb - 1]);
-        assert_eq!(prod.mul(&a, &b, &mut whole, &mut scratch), 0);
-        let top = prod.mul(&a, &b, &mut least, &mut scratch);
+        assert_eq!(prod.mul(&a, &b, &mut whole, &mut scratch).unwrap(), 0);
+        let top = prod.mul(&a, &b, &mut least, &mut scratch).unwrap();
         assert_eq!(&whole[..la + lb - 1], &least[..]);
         assert_eq!(whole[la + lb - 1], top);
         assert_eq!(whole, schoolbook(&a, &b));
@@ -107,13 +107,13 @@ fn a_build_without_std_matches_ground_truth_and_std_digest() {
 
         // All ones
         let (l, m) = (la.max(lb), la.min(lb));
-        prod.mul(&vec![u64::MAX; la], &vec![u64::MAX; lb], &mut whole, &mut scratch);
+        prod.mul(&vec![u64::MAX; la], &vec![u64::MAX; lb], &mut whole, &mut scratch).unwrap();
         assert_eq!(whole, ones_product(l, m));
 
         // Shorter operands and square on the same plan
         let s = (la / 2).min(lb / 2).max(1);
         let mut sq = vec![DIRTY; 2 * s];
-        prod.sqr(&a[..s], &mut sq, &mut scratch);
+        prod.sqr(&a[..s], &mut sq, &mut scratch).unwrap();
         assert_eq!(sq, schoolbook(&a[..s], &a[..s]));
         digest(&mut acc, &sq);
     }

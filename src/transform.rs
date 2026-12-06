@@ -15,33 +15,33 @@ use super::Tuning;
 // -----------------------------------------------------------------------------
 
 // Radix-3: cos(2pi/3) = -1/2 (exact), sin(2pi/3) = sqrt(3)/2.
-const R3_S1: f64 = 0.866_025_403_784_438_6; // sqrt(3) / 2
+pub(crate) const R3_S1: f64 = 0.866_025_403_784_438_6; // sqrt(3) / 2
 
 // Radix-5 (Winograd): c1 = -1/4 (exact), c2 = sqrt(5)/4, s1 = sin(2pi/5), s2 = sin(4pi/5).
-const R5_C2: f64 = 0.559_016_994_374_947_5; // sqrt(5) / 4
-const R5_S1: f64 = 0.951_056_516_295_153_5; // sin(2pi / 5)
-const R5_S2: f64 = 0.587_785_252_292_473_1; // sin(4pi / 5)
+pub(crate) const R5_C2: f64 = 0.559_016_994_374_947_5; // sqrt(5) / 4
+pub(crate) const R5_S1: f64 = 0.951_056_516_295_153_5; // sin(2pi / 5)
+pub(crate) const R5_S2: f64 = 0.587_785_252_292_473_1; // sin(4pi / 5)
 
 // Radix-7: cos(2pi k/7) and sin(2pi k/7) for k = 1, 2, 3.
-const R7_C1: f64 = 0.623_489_801_858_733_5; // cos(2pi / 7)
-const R7_C2: f64 = -0.222_520_933_956_314_4; // cos(4pi / 7)
-const R7_C3: f64 = -0.900_968_867_902_419_1; // cos(6pi / 7)
-const R7_S1: f64 = 0.781_831_482_468_029_8; // sin(2pi / 7)
-const R7_S2: f64 = 0.974_927_912_181_823_6; // sin(4pi / 7)
-const R7_S3: f64 = 0.433_883_739_117_558_1; // sin(6pi / 7)
+pub(crate) const R7_C1: f64 = 0.623_489_801_858_733_5; // cos(2pi / 7)
+pub(crate) const R7_C2: f64 = -0.222_520_933_956_314_4; // cos(4pi / 7)
+pub(crate) const R7_C3: f64 = -0.900_968_867_902_419_1; // cos(6pi / 7)
+pub(crate) const R7_S1: f64 = 0.781_831_482_468_029_8; // sin(2pi / 7)
+pub(crate) const R7_S2: f64 = 0.974_927_912_181_823_6; // sin(4pi / 7)
+pub(crate) const R7_S3: f64 = 0.433_883_739_117_558_1; // sin(6pi / 7)
 
 // Narrow-layer compile-time roots: w_{2H}^j = e^(-2 pi i j / (2H)) for H = 2, 4, 8.
-const SQRT1_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
-const ROOT4: [Complex; 2] = [Complex::new(1.0, 0.0), Complex::new(0.0, -1.0)];
-const ROOT8: [Complex; 4] = [
+pub(crate) const SQRT1_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
+pub(crate) const ROOT4: [Complex; 2] = [Complex::new(1.0, 0.0), Complex::new(0.0, -1.0)];
+pub(crate) const ROOT8: [Complex; 4] = [
     Complex::new(1.0, 0.0),
     Complex::new(SQRT1_2, -SQRT1_2),
     Complex::new(0.0, -1.0),
     Complex::new(-SQRT1_2, -SQRT1_2),
 ];
-const COS_PI_8: f64 = 0.923_879_532_511_286_7;
-const SIN_PI_8: f64 = 0.382_683_432_365_089_8;
-const ROOT16: [Complex; 8] = [
+pub(crate) const COS_PI_8: f64 = 0.923_879_532_511_286_7;
+pub(crate) const SIN_PI_8: f64 = 0.382_683_432_365_089_8;
+pub(crate) const ROOT16: [Complex; 8] = [
     Complex::new(1.0, 0.0),
     Complex::new(COS_PI_8, -SIN_PI_8),
     Complex::new(SQRT1_2, -SQRT1_2),
@@ -492,29 +492,40 @@ unsafe fn single_layer_zp<V: Lanes>(x: *mut Complex, h: usize, tw: *const Comple
     }
 }
 
-// The radix-4 butterfly of `pass_4` on four points and the quarter twiddles `w1, w2, w3`.
+// Four complex lanes.
+pub(crate) type Quad<V> = ((V, V), (V, V), (V, V), (V, V));
+
+// The twiddle-free 4-point core of `bfly4` (two add/sub levels and an exact `-+i` rotation):
+// forward it takes `x0..x3` to `(t0 + t1, t0 - t1, t2 + t3, t2 - t3)`, backward it takes the
+// twiddled `(x0, a1, a2, a3)` to `(t0 + t2, t1 + t3, t0 - t2, t1 - t3)`.
 #[inline(always)]
-#[allow(clippy::type_complexity)]
-fn bfly4<V: Lanes, D: FftDir>(
-    (x0, x1, x2, x3): ((V, V), (V, V), (V, V), (V, V)),
-    (w1, w2, w3): ((V, V), (V, V), (V, V)),
-) -> ((V, V), (V, V), (V, V), (V, V)) {
+pub(crate) fn bfly4_core<V: Lanes, D: FftDir>((x0, x1, x2, x3): Quad<V>) -> Quad<V> {
     if !D::INV {
         let t0 = cadd(x0, x2);
         let t2 = csub(x0, x2);
         let t1 = cadd(x1, x3);
         let d = csub(x1, x3);
         let t3 = (d.1, d.0.vneg());
-        (cadd(t0, t1), cmul(csub(t0, t1), w2), cmul(cadd(t2, t3), w1), cmul(csub(t2, t3), w3))
+        (cadd(t0, t1), csub(t0, t1), cadd(t2, t3), csub(t2, t3))
     } else {
-        let a1 = cmul_conj(x1, w2);
-        let a2 = cmul_conj(x2, w1);
-        let a3 = cmul_conj(x3, w3);
-        let t0 = cadd(x0, a1);
-        let t1 = csub(x0, a1);
-        let t2 = cadd(a2, a3);
-        let t3 = cmul_pos_i(csub(a2, a3));
+        let t0 = cadd(x0, x1);
+        let t1 = csub(x0, x1);
+        let t2 = cadd(x2, x3);
+        let t3 = cmul_pos_i(csub(x2, x3));
         (cadd(t0, t2), cadd(t1, t3), csub(t0, t2), csub(t1, t3))
+    }
+}
+
+// The radix-4 butterfly of `pass_4` on four points and the quarter twiddles `w1, w2, w3`.
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+fn bfly4<V: Lanes, D: FftDir>(xs: Quad<V>, (w1, w2, w3): ((V, V), (V, V), (V, V))) -> Quad<V> {
+    if !D::INV {
+        let (y0, y1, y2, y3) = bfly4_core::<V, D>(xs);
+        (y0, cmul(y1, w2), cmul(y2, w1), cmul(y3, w3))
+    } else {
+        let (x0, x1, x2, x3) = xs;
+        bfly4_core::<V, D>((x0, cmul_conj(x1, w2), cmul_conj(x2, w1), cmul_conj(x3, w3)))
     }
 }
 
@@ -957,6 +968,18 @@ unsafe fn core_2_on<V: Lanes, D: FftDir>(
 by_arch!(pub(crate) fn core_2<D: FftDir>(buf: &mut [Complex], top_rad2: &[Complex], core_even: &[Complex], t: &Tuning, zp: bool) => core_2_on);
 
 // Outer odd-radix stages: radix-3, radix-5, radix-7.
+
+// The twiddle-free radix-3 butterfly after its input sums `t1 = x1 + x2`, `t2 = x1 - x2`.
+#[inline(always)]
+pub(crate) fn bfly3_core<V: Lanes, D: FftDir>(x0: (V, V), (t1, t2): ((V, V), (V, V))) -> ((V, V), (V, V), (V, V)) {
+    let half = V::splat(0.5);
+    let s1 = V::splat(if D::INV { R3_S1 } else { -R3_S1 });
+    let y0 = cadd(x0, t1);
+    let m1 = (half.fnmadd(t1.0, x0.0), half.fnmadd(t1.1, x0.1));
+    let m2 = (s1.vmul(t2.1).vneg(), s1.vmul(t2.0));
+    (y0, cadd(m1, m2), csub(m1, m2))
+}
+
 #[inline(always)]
 unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
     buf: *mut Complex,
@@ -971,8 +994,6 @@ unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
     if from == 0 && V::pass_3_fast::<ZP>(buf, total, len, leg, tw, to, D::INV) {
         return;
     }
-    let half = V::splat(0.5);
-    let s1 = V::splat(if D::INV { R3_S1 } else { -R3_S1 });
     let (w1_ptr, w2_ptr) = (tw, tw.add(leg));
     let mut block = 0;
     while block < total {
@@ -984,7 +1005,7 @@ unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
             let mut x1 = V::load_complex(p1.add(j));
             let w1 = V::load_complex(w1_ptr.add(j));
             let w2 = V::load_complex(w2_ptr.add(j));
-            let (t1, t2) = if ZP {
+            let ts = if ZP {
                 (x1, x1)
             } else {
                 let mut x2 = V::load_complex(p2.add(j));
@@ -994,11 +1015,7 @@ unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
                 }
                 (cadd(x1, x2), csub(x1, x2))
             };
-            let y0 = cadd(x0, t1);
-            let m1 = (half.fnmadd(t1.0, x0.0), half.fnmadd(t1.1, x0.1));
-            let m2 = (s1.vmul(t2.1).vneg(), s1.vmul(t2.0));
-            let mut y1 = cadd(m1, m2);
-            let mut y2 = csub(m1, m2);
+            let (y0, mut y1, mut y2) = bfly3_core::<V, D>(x0, ts);
             if !D::INV {
                 y1 = cmul(y1, w1);
                 y2 = cmul(y2, w2);
@@ -1026,6 +1043,34 @@ fn ask_legs(buf: *mut Complex, tw: *const Complex, r: usize, leg: usize, at: usi
     }
 }
 
+// Five complex lanes.
+pub(crate) type Quint<V> = ((V, V), (V, V), (V, V), (V, V), (V, V));
+
+// The twiddle-free radix-5 (Winograd) butterfly after its input sums `t1 = x1 + x4`,
+// `t2 = x2 + x3`, `t3 = x1 - x4`, `t4 = x2 - x3`.
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn bfly5_core<V: Lanes, D: FftDir>(
+    x0: (V, V),
+    (t1, t2, t3, t4): ((V, V), (V, V), (V, V), (V, V)),
+) -> Quint<V> {
+    let quarter = V::splat(0.25);
+    let c2 = V::splat(R5_C2);
+    let s1 = V::splat(if D::INV { R5_S1 } else { -R5_S1 });
+    let s2 = V::splat(if D::INV { R5_S2 } else { -R5_S2 });
+    let t5 = cadd(t1, t2);
+    let y0 = cadd(x0, t5);
+    let m1 = (quarter.fnmadd(t5.0, x0.0), quarter.fnmadd(t5.1, x0.1));
+    let td = csub(t1, t2);
+    let m2 = (c2.vmul(td.0), c2.vmul(td.1));
+    let a1 = cadd(m1, m2);
+    let a2 = csub(m1, m2);
+    let b1 = (s2.fmadd(t4.0, s1.vmul(t3.0)), s2.fmadd(t4.1, s1.vmul(t3.1)));
+    let b2 = (s1.fnmadd(t4.0, s2.vmul(t3.0)), s1.fnmadd(t4.1, s2.vmul(t3.1)));
+    let (ib1, ib2) = (cmul_pos_i(b1), cmul_pos_i(b2));
+    (y0, cadd(a1, ib1), cadd(a2, ib2), csub(a2, ib2), csub(a1, ib1))
+}
+
 #[inline(always)]
 unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
     buf: *mut Complex,
@@ -1042,10 +1087,6 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
     if from == 0 && V::pass_5_fast::<ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
         return;
     }
-    let quarter = V::splat(0.25);
-    let c2 = V::splat(R5_C2);
-    let s1 = V::splat(if D::INV { R5_S1 } else { -R5_S1 });
-    let s2 = V::splat(if D::INV { R5_S2 } else { -R5_S2 });
     let mut block = 0;
     while block < total {
         let base = buf.add(block);
@@ -1061,7 +1102,7 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
             let w2 = V::load_complex(tw.add(leg + j));
             let w3 = V::load_complex(tw.add(2 * leg + j));
             let w4 = V::load_complex(tw.add(3 * leg + j));
-            let (t1, t2, t3, t4) = if ZP {
+            let ts = if ZP {
                 (x1, x2, x1, x2)
             } else {
                 let mut x3 = V::load_complex(base.add(3 * leg + j));
@@ -1074,20 +1115,7 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
                 }
                 (cadd(x1, x4), cadd(x2, x3), csub(x1, x4), csub(x2, x3))
             };
-            let t5 = cadd(t1, t2);
-            let y0 = cadd(x0, t5);
-            let m1 = (quarter.fnmadd(t5.0, x0.0), quarter.fnmadd(t5.1, x0.1));
-            let td = csub(t1, t2);
-            let m2 = (c2.vmul(td.0), c2.vmul(td.1));
-            let a1 = cadd(m1, m2);
-            let a2 = csub(m1, m2);
-            let b1 = (s2.fmadd(t4.0, s1.vmul(t3.0)), s2.fmadd(t4.1, s1.vmul(t3.1)));
-            let b2 = (s1.fnmadd(t4.0, s2.vmul(t3.0)), s1.fnmadd(t4.1, s2.vmul(t3.1)));
-            let (ib1, ib2) = (cmul_pos_i(b1), cmul_pos_i(b2));
-            let mut y1 = cadd(a1, ib1);
-            let mut y4 = csub(a1, ib1);
-            let mut y2 = cadd(a2, ib2);
-            let mut y3 = csub(a2, ib2);
+            let (y0, mut y1, mut y2, mut y3, mut y4) = bfly5_core::<V, D>(x0, ts);
             if !D::INV {
                 y1 = cmul(y1, w1);
                 y2 = cmul(y2, w2);
@@ -1108,6 +1136,55 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
     }
 }
 
+// Seven complex lanes.
+pub(crate) type Sept<V> = ((V, V), (V, V), (V, V), (V, V), (V, V), (V, V), (V, V));
+
+// The twiddle-free radix-7 butterfly after its input sums `u_k = x_k + x_(7-k)`,
+// `v_k = x_k - x_(7-k)` (`k = 1, 2, 3`).
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn bfly7_core<V: Lanes, D: FftDir>(
+    x0: (V, V),
+    ((u1, u2, u3), (v1, v2, v3)): (((V, V), (V, V), (V, V)), ((V, V), (V, V), (V, V))),
+) -> Sept<V> {
+    let (c1, c2, c3) = (V::splat(R7_C1), V::splat(R7_C2), V::splat(R7_C3));
+    let (s1, s2, s3) = if D::INV {
+        (V::splat(R7_S1), V::splat(R7_S2), V::splat(R7_S3))
+    } else {
+        (V::splat(-R7_S1), V::splat(-R7_S2), V::splat(-R7_S3))
+    };
+    let y0 = cadd(cadd(x0, u1), cadd(u2, u3));
+
+    let r1 = (
+        c3.fmadd(u3.0, c2.fmadd(u2.0, c1.fmadd(u1.0, x0.0))),
+        c3.fmadd(u3.1, c2.fmadd(u2.1, c1.fmadd(u1.1, x0.1))),
+    );
+    let r2 = (
+        c1.fmadd(u3.0, c3.fmadd(u2.0, c2.fmadd(u1.0, x0.0))),
+        c1.fmadd(u3.1, c3.fmadd(u2.1, c2.fmadd(u1.1, x0.1))),
+    );
+    let r3 = (
+        c2.fmadd(u3.0, c1.fmadd(u2.0, c3.fmadd(u1.0, x0.0))),
+        c2.fmadd(u3.1, c1.fmadd(u2.1, c3.fmadd(u1.1, x0.1))),
+    );
+
+    let q1 = (
+        s3.fmadd(v3.0, s2.fmadd(v2.0, s1.vmul(v1.0))),
+        s3.fmadd(v3.1, s2.fmadd(v2.1, s1.vmul(v1.1))),
+    );
+    let q2 = (
+        s1.fnmadd(v3.0, s3.fnmadd(v2.0, s2.vmul(v1.0))),
+        s1.fnmadd(v3.1, s3.fnmadd(v2.1, s2.vmul(v1.1))),
+    );
+    let q3 = (
+        s2.fmadd(v3.0, s1.fnmadd(v2.0, s3.vmul(v1.0))),
+        s2.fmadd(v3.1, s1.fnmadd(v2.1, s3.vmul(v1.1))),
+    );
+
+    let (iq1, iq2, iq3) = (cmul_pos_i(q1), cmul_pos_i(q2), cmul_pos_i(q3));
+    (y0, cadd(r1, iq1), cadd(r2, iq2), cadd(r3, iq3), csub(r3, iq3), csub(r2, iq2), csub(r1, iq1))
+}
+
 #[inline(always)]
 unsafe fn pass_7<V: Lanes, D: FftDir, const ZP: bool>(
     buf: *mut Complex,
@@ -1124,12 +1201,6 @@ unsafe fn pass_7<V: Lanes, D: FftDir, const ZP: bool>(
     if from == 0 && V::pass_7_fast::<ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
         return;
     }
-    let (c1, c2, c3) = (V::splat(R7_C1), V::splat(R7_C2), V::splat(R7_C3));
-    let (s1, s2, s3) = if D::INV {
-        (V::splat(R7_S1), V::splat(R7_S2), V::splat(R7_S3))
-    } else {
-        (V::splat(-R7_S1), V::splat(-R7_S2), V::splat(-R7_S3))
-    };
     let mut block = 0;
     while block < total {
         let base = buf.add(block);
@@ -1148,7 +1219,7 @@ unsafe fn pass_7<V: Lanes, D: FftDir, const ZP: bool>(
             let w4 = V::load_complex(tw.add(3 * leg + j));
             let w5 = V::load_complex(tw.add(4 * leg + j));
             let w6 = V::load_complex(tw.add(5 * leg + j));
-            let ((u1, u2, u3), (v1, v2, v3)) = if ZP {
+            let uv = if ZP {
                 ((x1, x2, x3), (x1, x2, x3))
             } else {
                 let mut x4 = V::load_complex(base.add(4 * leg + j));
@@ -1164,41 +1235,7 @@ unsafe fn pass_7<V: Lanes, D: FftDir, const ZP: bool>(
                 }
                 ((cadd(x1, x6), cadd(x2, x5), cadd(x3, x4)), (csub(x1, x6), csub(x2, x5), csub(x3, x4)))
             };
-            let y0 = cadd(cadd(x0, u1), cadd(u2, u3));
-
-            let r1 = (
-                c3.fmadd(u3.0, c2.fmadd(u2.0, c1.fmadd(u1.0, x0.0))),
-                c3.fmadd(u3.1, c2.fmadd(u2.1, c1.fmadd(u1.1, x0.1))),
-            );
-            let r2 = (
-                c1.fmadd(u3.0, c3.fmadd(u2.0, c2.fmadd(u1.0, x0.0))),
-                c1.fmadd(u3.1, c3.fmadd(u2.1, c2.fmadd(u1.1, x0.1))),
-            );
-            let r3 = (
-                c2.fmadd(u3.0, c1.fmadd(u2.0, c3.fmadd(u1.0, x0.0))),
-                c2.fmadd(u3.1, c1.fmadd(u2.1, c3.fmadd(u1.1, x0.1))),
-            );
-
-            let q1 = (
-                s3.fmadd(v3.0, s2.fmadd(v2.0, s1.vmul(v1.0))),
-                s3.fmadd(v3.1, s2.fmadd(v2.1, s1.vmul(v1.1))),
-            );
-            let q2 = (
-                s1.fnmadd(v3.0, s3.fnmadd(v2.0, s2.vmul(v1.0))),
-                s1.fnmadd(v3.1, s3.fnmadd(v2.1, s2.vmul(v1.1))),
-            );
-            let q3 = (
-                s2.fmadd(v3.0, s1.fnmadd(v2.0, s3.vmul(v1.0))),
-                s2.fmadd(v3.1, s1.fnmadd(v2.1, s3.vmul(v1.1))),
-            );
-
-            let (iq1, iq2, iq3) = (cmul_pos_i(q1), cmul_pos_i(q2), cmul_pos_i(q3));
-            let mut y1 = cadd(r1, iq1);
-            let mut y6 = csub(r1, iq1);
-            let mut y2 = cadd(r2, iq2);
-            let mut y5 = csub(r2, iq2);
-            let mut y3 = cadd(r3, iq3);
-            let mut y4 = csub(r3, iq3);
+            let (y0, mut y1, mut y2, mut y3, mut y4, mut y5, mut y6) = bfly7_core::<V, D>(x0, uv);
             if !D::INV {
                 y1 = cmul(y1, w1);
                 y2 = cmul(y2, w2);

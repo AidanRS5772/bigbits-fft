@@ -32,7 +32,7 @@ fn main() -> Result<(), bigbits_fft::FftError> {
     let product = Product::new(a.len(), b.len(), &Tuning::default())?;
     let mut out = vec![0u64; product.out_len()]; // a.len() + b.len() - 1
     let mut scratch = vec![0u64; product.scratch_len()];
-    let top = product.mul(&a, &b, &mut out, &mut scratch);
+    let top = product.mul(&a, &b, &mut out, &mut scratch)?;
     assert_eq!((out, top), (vec![0xffff_ffff_ffff_fffd, 9, 4, 0x10, 0x2c, 0xffff_ffff_ffff_fff7], 7));
     Ok(())
 }
@@ -40,8 +40,53 @@ fn main() -> Result<(), bigbits_fft::FftError> {
 
 `out` is at least `a.len() + b.len() - 1` limbs (`out_len`, for the lengths the plan was made for):
 given just those, `mul` and `sqr` return the top limb; given more, they write it after them, zero
-the rest, and return `0`. `Product::new_in(a, b, &mut tables, &tuning)` builds its twiddle tables
-in caller-lent memory instead of the process cache.
+the rest, and return `0`. `mul` and `sqr` return a `Result`: past the guaranteed range below, a
+call can return `FftError::Unproven`. `Product::new_in(a, b, &mut tables, &tuning)` builds its
+twiddle tables in caller-lent memory instead of the process cache.
+
+#### Exact by proof
+
+Every product `mul` and `sqr` return is exact, on every backend and under every `Tuning`.
+`bound.rs` bounds each coefficient's distance from its integer before rounding by
+`K(m) u ||a||_2 ||b||_2`, where `u = 2^-53`, `a` and `b` are the balanced digit vectors, and `m` is
+the transform length. The bound is built from:
+
+- **Per-stage constants.** Each butterfly's rounding constant is derived mechanically: a symbolic
+  `Lanes` runs the real kernel code and tracks every rounding.
+- **Twiddles.** Every table entry is a once-rounded double-double product, within
+  `(sqrt(2)/2) u + 2^-83` of its root.
+- **Composition.** A 2-norm recurrence covers the forward transforms, a bilinear bound the
+  recombination, and a one-path-per-output argument the backward transform, so that `K` grows only
+  with `log m`.
+
+With the worst-case digit norm `2^30 (4 len + 3)`, the bound sets three ranges by lengths alone.
+It scales with `sqrt(len_a len_b)`:
+
+- **Guaranteed** (worst-case bound below `1/2`): every operand's product is exact, so every call
+  returns `Ok`. Squares go up to 4096 limbs per operand, and lopsided products much further
+  (`64 x 160,000`, `1000 x 15,000`). When the least transform size cannot guarantee a pair, the
+  plan moves to a larger one within the same table and scratch slopes, if one can.
+- **Checked** (worst-case bound below `2`): squares up to 15,809 limbs, and lopsided products to
+  `1000 x 162,000` or `64 x 2,000,000`. Each call computes the bound from its operands' actual
+  digit norms, exactly. At 1 or more it returns `FftError::Unproven` before any transform runs.
+  Below `1/2` the product is exact. In between, the scale step measures every coefficient's
+  distance `d` from the integer it rounds to, and `bound + d < 1` proves every coefficient
+  exact. This costs a few percent. In testing, random operands have always passed, with at least
+  a third of the margin to spare, because their digit norms sit about 3x below the worst case. Operands with long runs of near-`±2^15` balanced digits (`0x7FFF..`,
+  `0x8000..`) can fail; send those to `bigbits-ntt`.
+- **Refused**: `Product::new` and its siblings return `FftError::Imprecise`; multiply with
+  `bigbits-ntt`.
+
+`takes` applies the same test to every other pair of lengths.
+
+The precision suite (`src/precision_tests.rs`) checks every step against independent
+high-precision references:
+
+- a 124-bit fixed-point trigonometry with π from Machin's formula;
+- a double-double DFT;
+- adversarial digit families (constant, alternating, square waves at stage frequencies, lifted
+  top digits, operand times its reverse, and hill-climbed signs), at each odd part's largest
+  accepted square.
 
 ### A convolution
 
@@ -96,16 +141,18 @@ fn main() -> Result<(), bigbits_fft::FftError> {
 With `default-features = false`, the crate is `#![no_std]` with **zero dependencies** and zero heap
 allocations. Every plan has a `new_in` constructor on caller-lent twiddle tables, and every buffer
 is bounded at compile time by linear `SLOPE` / `EXTRA` constants (even slopes counting elements or
-words per element/limb of each of two `N`-length operands: `SLOPE * N + EXTRA`):
+words per element/limb of each of two `N`-length operands: `SLOPE * N + EXTRA`). A buffer may
+start anywhere: each plan starts its data on the buffer's first 64-byte boundary, so vector loads
+never straddle a cache line, and the `EXTRA` words cover the skip.
 
 | Plan | Buffer | Element | Constants | Bound (`N` by `N`) |
 |---|---|---|---|---|
-| `Product` | tables | `u64` | `TABLE_SLOPE`, `TABLE_EXTRA` | `14 N + 0` |
-| `Product` | scratch | `u64` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `20 N + 0` |
-| `Convolution` | tables | `Complex` | `TABLE_SLOPE`, `TABLE_EXTRA` | `4 N + 0` |
-| `Convolution` | scratch | `Complex` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `6 N + 0` |
-| `SpectrumPlan` | tables | `Complex` | `TABLE_SLOPE`, `TABLE_EXTRA` | `4 N + 0` |
-| `SpectrumPlan` | spectrum | `Complex` | `SPECTRUM_SLOPE`, `SPECTRUM_EXTRA` | `4 N + 1` |
+| `Product` | tables | `u64` | `TABLE_SLOPE`, `TABLE_EXTRA` | `14 N + 49` |
+| `Product` | scratch | `u64` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `20 N + 7` |
+| `Convolution` | tables | `Complex` | `TABLE_SLOPE`, `TABLE_EXTRA` | `4 N + 18` |
+| `Convolution` | scratch | `Complex` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `6 N + 3` |
+| `SpectrumPlan` | tables | `Complex` | `TABLE_SLOPE`, `TABLE_EXTRA` | `4 N + 18` |
+| `SpectrumPlan` | spectrum | `Complex` | `SPECTRUM_SLOPE`, `SPECTRUM_EXTRA` | `4 N + 4` |
 
 ```rust
 use bigbits_fft::{FftError, Product, Tuning};
@@ -130,7 +177,7 @@ fn mul<const N: usize>(a: &[u64; N], b: &[u64; N]) -> Result<[[u64; N]; 2], FftE
     let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];
     let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
-    product.mul(a, b, out.as_flattened_mut(), scratch.words());
+    product.mul(a, b, out.as_flattened_mut(), scratch.words())?;
     Ok(out)
 }
 
@@ -152,6 +199,7 @@ fn main() -> Result<(), FftError> {
 ```bash
 cargo test
 cargo test --release
+cargo test --release precision -- --nocapture  # prints how close each step comes to its bound
 cargo test --test no_heap
 cargo test --no-default-features --test no_std
 cargo test --doc

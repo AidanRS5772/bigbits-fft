@@ -81,7 +81,7 @@ fn the_count_sees_an_allocation() {
     let p = Product::new(a.len(), a.len(), &t).unwrap();
     let mut scr = vec![0u64; p.scratch_len()];
     let made = allocations(|| {
-        p.sqr(&a, &mut out, &mut scr);
+        p.sqr(&a, &mut out, &mut scr).unwrap();
     });
     assert!(made > 0);
 }
@@ -95,17 +95,17 @@ fn products_on_lent_tables_take_no_heap() {
         let cached_sq = Product::new(la, la, &t).unwrap();
         let mut scratch = vec![DIRTY; cached.scratch_len().max(cached_sq.scratch_len())];
         let (mut want, mut want_sq) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * la]);
-        cached.mul(&a, &b, &mut want, &mut scratch);
-        cached_sq.sqr(&a, &mut want_sq, &mut scratch);
+        cached.mul(&a, &b, &mut want, &mut scratch).unwrap();
+        cached_sq.sqr(&a, &mut want_sq, &mut scratch).unwrap();
         let want_top = want_sq.pop().unwrap();
 
         let mut tables = vec![DIRTY; Product::table_len(la, lb, &t).unwrap().max(Product::table_len(la, la, &t).unwrap())];
         let (mut got, mut got_sq, mut got_top) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * la - 1], DIRTY);
         let made = allocations(|| {
             let prod = Product::new_in(la, lb, &mut tables, &t).unwrap();
-            prod.mul(&a, &b, &mut got, &mut scratch);
+            prod.mul(&a, &b, &mut got, &mut scratch).unwrap();
             let sq = Product::new_in(la, la, &mut tables, &t).unwrap();
-            got_top = sq.sqr(&a, &mut got_sq, &mut scratch);
+            got_top = sq.sqr(&a, &mut got_sq, &mut scratch).unwrap();
         });
         assert_eq!(made, 0, "Product {la}x{lb} on lent tables allocated");
         assert_eq!(got, want);
@@ -202,14 +202,14 @@ fn on_the_stack<const N: usize>() {
     let (a, b): ([u64; N], [u64; N]) = (limbs(N, 19).try_into().unwrap(), limbs(N, 23).try_into().unwrap());
     let cached = Product::new(N, N, &t).unwrap();
     let mut want = vec![0u64; 2 * N];
-    cached.mul(&a, &b, &mut want, &mut vec![0u64; cached.scratch_len()]);
+    cached.mul(&a, &b, &mut want, &mut vec![0u64; cached.scratch_len()]).unwrap();
 
     let mut p_tw = Words::<u64, N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new(DIRTY);
     let mut p_scr = Words::<u64, N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new(DIRTY);
     let mut p_out = [[DIRTY; N]; 2];
     let made = allocations(|| {
         let prod = Product::new_in(N, N, p_tw.slice(), &t).unwrap();
-        prod.mul(&a, &b, p_out.as_flattened_mut(), p_scr.slice());
+        prod.mul(&a, &b, p_out.as_flattened_mut(), p_scr.slice()).unwrap();
     });
     assert_eq!(made, 0, "stack Product<{N}> allocated");
     assert_eq!(p_out.as_flattened(), want);

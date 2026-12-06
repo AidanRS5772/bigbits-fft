@@ -2,9 +2,10 @@
 //! combinations of shifted and scaled products accumulated in the spectrum, and inverted once.
 
 use super::convolution::{load_complex_padded, pointwise_run};
-use super::simd::{by_arch, cmul, unit_root, Complex, Lanes};
+use super::simd::{align_points, by_arch, cmul, unit_root, Complex, Lanes};
 use super::size::{
-    find_fft_size, size_parts, FftError, COMPLEX_SPECTRUM_LINE, COMPLEX_TABLE_LINE, FFT_ODD_PARTS,
+    fft_table_points, find_fft_size, size_parts, spectrum_points, FftError, COMPLEX_SPECTRUM_LINE, COMPLEX_TABLE_LINE,
+    FFT_ODD_PARTS,
 };
 use super::transform::{transform, turned_bits, BLOCK_RESIDUES};
 use super::twiddles::{scale_complex_on, with_tables, FftBackward, FftForward, SliceFftTwiddles};
@@ -69,8 +70,7 @@ impl SpectrumPlan<'static> {
 
     /// The `Complex` entries of twiddle tables [`new_in`](SpectrumPlan::new_in) requires for `min_len`.
     pub fn table_len(min_len: usize) -> Result<usize, FftError> {
-        let size = plan_size(min_len)?;
-        Ok(size.saturating_sub(1))
+        Ok(fft_table_points(plan_size(min_len)?))
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the linear upper bound on [`table_len`](Self::table_len):
@@ -108,9 +108,10 @@ impl<'t> SpectrumPlan<'t> {
         self.min_len == 0
     }
 
-    /// The `Complex` entries one spectrum occupies in storage (equal to the internal transform size).
+    /// The `Complex` entries one spectrum occupies in storage: the internal transform size, and up
+    /// to 3 to start it on a 64-byte boundary wherever the storage starts.
     pub fn spectrum_len(&self) -> usize {
-        self.size
+        spectrum_points(self.size)
     }
 
     /// Transform `x` (at most `self.len().max(1)` elements) into `storage`.
@@ -165,9 +166,9 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     fn slice_storage<'a>(&self, storage: &'a mut [Complex]) -> &'a mut [Complex] {
-        let need = self.size;
+        let need = self.spectrum_len();
         assert!(storage.len() >= need, "a spectrum takes {need} Complex points and was lent {}", storage.len());
-        &mut storage[..need]
+        &mut align_points(storage)[..self.size]
     }
 }
 

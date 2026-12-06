@@ -1,6 +1,9 @@
 //! Transform sizes (`o * 2^k` for `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`), `FftError`, and compile-time proved
 //! linear bounds for every caller-lent buffer.
 
+use super::simd::{ALIGN_POINTS, ALIGN_WORDS};
+use super::twiddles::MAX_STAGES;
+
 /// Supported odd parts of transform lengths: a complex transform length is one of these times a
 /// power of two (radix-2 core under up to three outer radix-3, radix-5 and radix-7 stages).
 pub const FFT_ODD_PARTS: [usize; 10] = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45];
@@ -16,6 +19,14 @@ pub enum FftError {
     /// `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`; [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) gives the
     /// least that is).
     NotASize { n: usize },
+    /// A product of `len_a` and `len_b` limbs: past what `f64` transforms can keep exact even
+    /// with a per-call check (`Product`'s worst-case error bound reaches 2). Multiply these with an
+    /// NTT instead.
+    Imprecise { len_a: usize, len_b: usize },
+    /// A product of `len_a` and `len_b` limbs past `Product`'s a-priori guarantee whose operands
+    /// the per-call check could not prove exact: their digits are too large. The output holds no
+    /// product. Multiply these operands with an NTT instead.
+    Unproven { len_a: usize, len_b: usize },
 }
 
 impl core::fmt::Display for FftError {
@@ -25,6 +36,14 @@ impl core::fmt::Display for FftError {
             FftError::NotASize { n } => write!(
                 f,
                 "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len` gives the least that is)"
+            ),
+            FftError::Imprecise { len_a, len_b } => write!(
+                f,
+                "a product of {len_a} and {len_b} limbs is past what f64 transforms provably keep exact; use an NTT"
+            ),
+            FftError::Unproven { len_a, len_b } => write!(
+                f,
+                "a product of {len_a} and {len_b} limbs could not be proven exact for these operands; use an NTT"
             ),
         }
     }
@@ -88,30 +107,63 @@ pub(crate) const fn recombine_tw_len(m: usize) -> usize {
     if m == core { core / 2 } else { core }
 }
 
-// `u64` words of lent twiddle tables for `Product` (`digits = 2 * m`).
+// Lent tables start every sub-table (each outer stage, the radix-2 top and the even core) on an
+// `ALIGN`-byte boundary, past a start of their own that may take `ALIGN_POINTS` points to reach.
+pub(crate) const FFT_TABLE_PAD: usize = ALIGN_POINTS * (MAX_STAGES + 3);
+
+// `Complex` points of lent twiddle tables for an `n`-point transform: its `n - 1` roots, aligned.
+pub(crate) const fn fft_table_points(n: usize) -> usize {
+    if n <= 1 { 0 } else { (n - 1).saturating_add(FFT_TABLE_PAD) }
+}
+
+// `u64` words of lent twiddle tables for `Product` (`digits = 2 * m`): complex tables for `m`
+// points, then the recombine roots on a boundary of their own, all from an aligned start.
 pub(crate) const fn product_table_words(digits: usize) -> Option<usize> {
     let m = digits / 2;
-    let Some(entries) = m.saturating_sub(1).checked_add(recombine_tw_len(m)) else {
+    let Some(points) = fft_table_points(m).checked_add(ALIGN_POINTS + recombine_tw_len(m)) else {
         return None;
     };
-    entries.checked_mul(2)
+    let Some(words) = points.checked_mul(2) else {
+        return None;
+    };
+    words.checked_add(ALIGN_WORDS)
+}
+
+// `u64` words of lent scratch for `Product`: both operands' `digits` real digits, aligned.
+pub(crate) const fn product_scratch_words(digits: usize) -> Option<usize> {
+    if digits == 0 {
+        return Some(0);
+    }
+    let Some(words) = digits.checked_mul(2) else {
+        return None;
+    };
+    words.checked_add(ALIGN_WORDS)
+}
+
+// `Complex` points of `Convolution` scratch (two operands) and of one spectrum, aligned.
+pub(crate) const fn complex_scratch_points(n: usize) -> usize {
+    if n == 0 { 0 } else { n.saturating_mul(2).saturating_add(ALIGN_POINTS) }
+}
+pub(crate) const fn spectrum_points(n: usize) -> usize {
+    n.saturating_add(ALIGN_POINTS)
 }
 
 // Compile-time proved linear buffer bounds `(slope_in_L, extra)`.
-pub(crate) const COMPLEX_TABLE_LINE: (usize, usize) = (2, 0);
-pub(crate) const COMPLEX_SCRATCH_LINE: (usize, usize) = (3, 0);
-pub(crate) const COMPLEX_SPECTRUM_LINE: (usize, usize) = (2, 1);
+pub(crate) const COMPLEX_TABLE_LINE: (usize, usize) = (2, FFT_TABLE_PAD);
+pub(crate) const COMPLEX_SCRATCH_LINE: (usize, usize) = (3, ALIGN_POINTS);
+pub(crate) const COMPLEX_SPECTRUM_LINE: (usize, usize) = (2, 1 + ALIGN_POINTS);
 
-pub(crate) const PRODUCT_TABLE_LINE: (usize, usize) = (7, 0);
-pub(crate) const PRODUCT_SCRATCH_LINE: (usize, usize) = (10, 0);
+pub(crate) const PRODUCT_TABLE_LINE: (usize, usize) = (7, ALIGN_WORDS + 2 * (FFT_TABLE_PAD + ALIGN_POINTS));
+pub(crate) const PRODUCT_SCRATCH_LINE: (usize, usize) = (10, ALIGN_WORDS);
 
 const fn check_bounds_at(l: usize) -> bool {
     let l128 = l as u128;
     if let Some(n) = find_fft_size(l) {
-        let n = n as u128;
-        let ok = (n - 1) <= COMPLEX_TABLE_LINE.0 as u128 * l128 + COMPLEX_TABLE_LINE.1 as u128
-            && n <= COMPLEX_SPECTRUM_LINE.0 as u128 * l128 + COMPLEX_SPECTRUM_LINE.1 as u128
-            && (l == 0 || 2 * n <= COMPLEX_SCRATCH_LINE.0 as u128 * l128 + COMPLEX_SCRATCH_LINE.1 as u128);
+        let (tables, spectrum) = (fft_table_points(n) as u128, spectrum_points(n) as u128);
+        let scratch = complex_scratch_points(n) as u128;
+        let ok = tables <= COMPLEX_TABLE_LINE.0 as u128 * l128 + COMPLEX_TABLE_LINE.1 as u128
+            && spectrum <= COMPLEX_SPECTRUM_LINE.0 as u128 * l128 + COMPLEX_SPECTRUM_LINE.1 as u128
+            && (l == 0 || scratch <= COMPLEX_SCRATCH_LINE.0 as u128 * l128 + COMPLEX_SCRATCH_LINE.1 as u128);
         if !ok {
             return false;
         }
@@ -119,7 +171,7 @@ const fn check_bounds_at(l: usize) -> bool {
     if l >= 2 {
         if let Some(min_digits) = l.checked_mul(4) {
             if let Some(digits) = find_product_digits(min_digits) {
-                if let (Some(tw), Some(sw)) = (product_table_words(digits), digits.checked_mul(2)) {
+                if let (Some(tw), Some(sw)) = (product_table_words(digits), product_scratch_words(digits)) {
                     if (tw as u128) > PRODUCT_TABLE_LINE.0 as u128 * l128 + PRODUCT_TABLE_LINE.1 as u128
                         || (sw as u128) > PRODUCT_SCRATCH_LINE.0 as u128 * l128 + PRODUCT_SCRATCH_LINE.1 as u128
                     {

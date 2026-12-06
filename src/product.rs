@@ -1,13 +1,14 @@
 //! Level 1: big-integer multiplication and squaring (`Product`) via balanced 16-bit digits and
 //! half-length stages'-order real-FFT packing.
 
-use super::simd::{as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, unit_root, Complex, Lanes};
+use super::simd::{align_words, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, root_dd, Complex, Lanes};
 use super::size::{
-    find_product_digits, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
+    find_product_digits, product_scratch_words, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
 use super::transform::{transform_with_tables, transform_with_tables_fwd_zp, StageTables, RESIDUE_BLOCKS};
 use super::twiddles::{exact_roots, FftBackward, FftForward, FftTwiddles, ProductLent};
+use super::bound::{find_product_digits_within, max_checked_norm_product, max_norm_product, norm_product, operand_bound};
 use super::Tuning;
 
 // Balanced 16-bit digit decomposition: each u64 limb -> four signed digits in [-2^15, 2^15) + carry.
@@ -151,6 +152,33 @@ fn decompose_packed_to(buf: &[u64], dst: &mut [Complex], zero_to: usize) {
     }
 }
 
+// One mirror pair's recombination: `Za[k], Za[m-k]` (and `Zb`'s when `!SQR`) and the root
+// `w = w_m^k` to `4 Zc[k], 4 Zc[m-k]`. With `ea = Za[k] + conj Za[m-k] = 2 Ae`,
+// `oa = -i (Za[k] - conj Za[m-k]) = 2 Ao`: `ec = ea eb + oa ob w`, `oc = ea ob + oa eb`, and the
+// pair is `ec + i oc`, `conj(ec) + i conj(oc)`.
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn recombine_pair<V: Lanes, const SQR: bool>(
+    (zak, zam): ((V, V), (V, V)),
+    zb: Option<((V, V), (V, V))>,
+    w: (V, V),
+) -> ((V, V), (V, V)) {
+    let ea = (zak.0.vadd(zam.0), zak.1.vsub(zam.1));
+    let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
+    let (ec, oc) = match zb {
+        Some((zbk, zbm)) if !SQR => {
+            let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
+            let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
+            (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
+        }
+        _ => {
+            let eo = cmul(ea, oa);
+            (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
+        }
+    };
+    ((ec.0.vsub(oc.1), ec.1.vadd(oc.0)), (ec.0.vadd(oc.1), oc.0.vsub(ec.1)))
+}
+
 // Stages'-order real-FFT recombination: `za[k], za[m-k]` (+ `zb` if `!SQR`) -> `4 * Zc`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -177,20 +205,10 @@ unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool>(
         if TW {
             w = cmul(w, bt);
         }
-        let ea = (zak.0.vadd(zam.0), zak.1.vsub(zam.1));
-        let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
-        let (ec, oc) = if SQR {
-            let eo = cmul(ea, oa);
-            (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
-        } else {
-            let zbk = V::load_complex(zb_f.add(r));
-            let zbm = V::load_complex_rev(zb_r.sub(r));
-            let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
-            let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
-            (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
-        };
-        V::store_complex(za_f.add(r), ec.0.vsub(oc.1), ec.1.vadd(oc.0));
-        V::store_complex_rev(za_r.sub(r), ec.0.vadd(oc.1), oc.0.vsub(ec.1));
+        let zb = if SQR { None } else { Some((V::load_complex(zb_f.add(r)), V::load_complex_rev(zb_r.sub(r)))) };
+        let (fwd, rev) = recombine_pair::<V, SQR>((zak, zam), zb, w);
+        V::store_complex(za_f.add(r), fwd.0, fwd.1);
+        V::store_complex_rev(za_r.sub(r), rev.0, rev.1);
         r += V::N;
     }
 }
@@ -225,7 +243,7 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
     for r in 1..=(odd - 1) / 2 {
         let fwd_off = RESIDUE_BLOCKS[part][r] as usize * core;
         let rev_off = RESIDUE_BLOCKS[part][odd - r] as usize * core + core - 1;
-        let bt = roots.get(r).copied().unwrap_or_else(|| unit_root(r, m));
+        let bt = roots.get(r).copied().unwrap_or_else(|| root_dd(r, m).round());
         if core >= V::N {
             recombine_range::<V, SQR, true>(ap, bp, tp, fwd_off, rev_off, 0, core, bt);
         } else {
@@ -234,8 +252,8 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
     }
 }
 
-// `roots`: `unit_root(j, m)` for its `j` (`exact_roots`), so block twiddles are read, not computed.
-by_arch!(fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
+// `roots`: `w_m^j` for its `j` (`exact_roots`), so block twiddles are read, not computed.
+by_arch!(pub(crate) fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
 
 // IEEE-754 round-to-nearest-even to `i64` for `|x| < 2^51` via adding `3 * 2^51`.
 const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
@@ -321,8 +339,10 @@ unsafe fn scaled_digits(p: *const f64, inv: f64) -> [i64; 4] {
 }
 
 // Single-pass SIMD scale by `1 / scale`, IEEE-754 magic-bias round, and exact carry into `out`.
+// With `CHECK`, also raises `dist` to `max |fl(x / scale) - n|` over every coefficient read, with
+// `n` the integer it rounded to (each difference is exact; `bound.rs`).
 #[inline(always)]
-unsafe fn scale_and_accumulate_on<V: Lanes>(x: &[Complex], scale: usize, out: &mut [u64]) -> u64 {
+unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> u64 {
     let inv_s = 1.0 / scale as f64;
     let coefs = x.as_ptr() as *const f64;
     let total_limbs = x.len() / 2;
@@ -331,7 +351,7 @@ unsafe fn scale_and_accumulate_on<V: Lanes>(x: &[Complex], scale: usize, out: &m
     let mut carry = 0i64;
 
     let whole4 = n_out & !3;
-    let done = if whole4 > 0 && V::scale_and_accumulate_4(coefs, out.as_mut_ptr(), whole4, inv_s, &mut carry) {
+    let done = if whole4 > 0 && V::scale_and_accumulate_4::<CHECK>(coefs, out.as_mut_ptr(), whole4, inv_s, &mut carry, dist) {
         whole4
     } else {
         let (inv, magic) = (V::splat(inv_s), V::splat(ROUND_MAGIC));
@@ -346,6 +366,12 @@ unsafe fn scale_and_accumulate_on<V: Lanes>(x: &[Complex], scale: usize, out: &m
                 V::load(from.add(i)).fmadd(inv, magic).store(tmp.as_mut_ptr().add(i));
                 i += V::N;
             }
+            if CHECK {
+                for (j, t) in tmp[..4 * step].iter().enumerate() {
+                    let n = (t.to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS);
+                    raise_dist(dist, *from.add(j) * inv_s, n);
+                }
+            }
             for (k, limb) in chunk.iter_mut().enumerate() {
                 let digit = |j: usize| (tmp[4 * k + j].to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS);
                 *limb = carry_limb(limb_value([digit(0), digit(1), digit(2), digit(3)]), &mut carry);
@@ -353,17 +379,65 @@ unsafe fn scale_and_accumulate_on<V: Lanes>(x: &[Complex], scale: usize, out: &m
         }
         whole
     };
+    let digits = |idx: usize, dist: &mut f64| {
+        let d = scaled_digits(coefs.add(4 * idx), inv_s);
+        if CHECK {
+            for (j, &n) in d.iter().enumerate() {
+                raise_dist(dist, *coefs.add(4 * idx + j) * inv_s, n);
+            }
+        }
+        limb_value(d)
+    };
     for (idx, limb) in out.iter_mut().enumerate().skip(done) {
-        *limb = carry_limb(limb_value(scaled_digits(coefs.add(4 * idx), inv_s)), &mut carry);
+        *limb = carry_limb(digits(idx, dist), &mut carry);
     }
     if n_out < total_limbs {
-        top_limb(carry, limb_value(scaled_digits(coefs.add(4 * n_out), inv_s)))
+        top_limb(carry, digits(n_out, dist))
     } else {
         last_carry(carry)
     }
 }
 
-by_arch!(fn scale_and_accumulate<>(x: &[Complex], scale: usize, out: &mut [u64]) -> u64 => scale_and_accumulate_on);
+by_arch!(fn scale_and_accumulate<const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> u64 => scale_and_accumulate_on);
+
+// `dist = max(dist, |scaled - n|)` for a coefficient scaled to `scaled` and rounded to `n`.
+#[inline(always)]
+fn raise_dist(dist: &mut f64, scaled: f64, n: i64) {
+    *dist = dist.max(super::simd::abs_f64(scaled - n as f64));
+}
+
+// The exact sum of squares of `x`'s balanced digits (integers of magnitude at most `2^16`): f64
+// sums over blocks of `2^20` digits, where every partial sum is an integer below `2^53` and so
+// exact, added in `u128`.
+#[inline(always)]
+unsafe fn digit_norm_sq_on<V: Lanes>(x: &[f64]) -> u128 {
+    let mut total = 0u128;
+    for block in x.chunks(1 << 20) {
+        let whole = block.len() - block.len() % (2 * V::N);
+        let p = block.as_ptr();
+        let (mut s0, mut s1) = (V::splat(0.0), V::splat(0.0));
+        let mut i = 0;
+        while i < whole {
+            let (a, b) = (V::load(p.add(i)), V::load(p.add(i + V::N)));
+            s0 = a.fmadd(a, s0);
+            s1 = b.fmadd(b, s1);
+            i += 2 * V::N;
+        }
+        let mut lanes = [0.0f64; super::simd::MAX_LANES];
+        s0.vadd(s1).store(lanes.as_mut_ptr());
+        let sum = lanes[..V::N].iter().sum::<f64>() + block[whole..].iter().map(|v| v * v).sum::<f64>();
+        total += sum as u128;
+    }
+    total
+}
+
+by_arch!(fn digit_norm_sq_lanes<>(x: &[f64]) -> u128 => digit_norm_sq_on);
+
+// `||a||_2^2` of an operand of `limbs` limbs decomposed into `z` (its `4 limbs` balanced digits).
+pub(crate) fn digit_norm_sq(z: &[Complex], limbs: usize) -> u128 {
+    // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s, and `z` holds at least `2 limbs` points.
+    digit_norm_sq_lanes(unsafe { core::slice::from_raw_parts(z.as_ptr() as *const f64, 4 * limbs) })
+}
 
 #[inline(always)]
 fn trim(mut x: &[u64]) -> &[u64] {
@@ -373,62 +447,89 @@ fn trim(mut x: &[u64]) -> &[u64] {
     x
 }
 
+// The top limb and, with `ERR`, the largest rounding distance; `None` when the operands are past
+// the plan's a-priori guarantee (`(4 len_a + 3)(4 len_b + 3) > exact_p` after trimming) and the
+// per-call check cannot prove their product exact (`bound.rs`). Without `ERR`, `out` then holds
+// no product; the check gives up before any transform when its bound alone reaches 1.
 #[allow(clippy::too_many_arguments)]
 fn product_core<const ERR: bool>(
     a: &[u64],
     b: Option<&[u64]>,
     limbs: &mut [u64],
     digits: usize,
+    exact_p: u128,
     tw: &impl FftTwiddles,
     rec_tw: &[Complex],
     scratch: &mut [u64],
     tuning: &Tuning,
-) -> (u64, f64) {
+) -> Option<(u64, f64)> {
     let (a, b) = (trim(a), b.map(trim));
     if a.is_empty() || b.is_some_and(|b| b.is_empty()) {
         limbs.fill(0);
-        return (0, 0.0);
+        return Some((0, 0.0));
     }
     let m = digits / 2;
     let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
-    if m.is_power_of_two() {
-        let (top, core) = (tw.top_rad2(), tw.core_even());
-        let can_zp = m >= 64 || (m >= 16 && !m.trailing_zeros().is_multiple_of(2));
-        let zp_a = can_zp && 2 * a.len() <= m / 2;
-        decompose_packed_to(a, za, if zp_a { m / 2 } else { m });
-        super::transform::core_2::<FftForward>(za, top, core, tuning, zp_a);
-        match b {
-            Some(b) => {
-                let zp_b = can_zp && 2 * b.len() <= m / 2;
-                decompose_packed_to(b, zb_buf, if zp_b { m / 2 } else { m });
-                super::transform::core_2::<FftForward>(zb_buf, top, core, tuning, zp_b);
-                recombine::<false>(za, zb_buf, rec_tw, &[]);
-            }
-            None => recombine::<true>(za, &[], rec_tw, &[]),
+    let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
+    // Operands of at most `cutoff / 2` limbs run the zero-padded first pass.
+    let cutoff = match &tables {
+        None if m >= 64 || (m >= 16 && !m.trailing_zeros().is_multiple_of(2)) => m / 2,
+        None => 0,
+        Some(tables) => tables.zp_cutoff(),
+    };
+    let fill = |zp: bool| if zp { cutoff } else { m };
+    let forward = |z: &mut [Complex], zp: bool| match &tables {
+        None => super::transform::core_2::<FftForward>(z, tw.top_rad2(), tw.core_even(), tuning, zp),
+        Some(tables) => transform_with_tables_fwd_zp(z, tables, tuning, zp),
+    };
+    let zp_a = 2 * a.len() <= cutoff;
+    decompose_packed_to(a, za, fill(zp_a));
+    // Past the guarantee, the bound from these operands' own digit norms: at least 1 proves
+    // nothing, below 1/2 proves the product exact outright, between them the rounding decides.
+    // Only then is `b` decomposed before `a`'s transform; otherwise each operand is transformed
+    // while its digits are still in cache.
+    let check = !ERR && norm_product(a.len(), b.unwrap_or(a).len()) > exact_p;
+    let bound = if check {
+        if let Some(b) = b {
+            decompose_packed_to(b, zb_buf, fill(2 * b.len() <= cutoff));
         }
-        super::transform::core_2::<FftBackward>(za, top, core, tuning, false);
+        let norm_a = digit_norm_sq(za, a.len());
+        let norm_b = b.map_or(norm_a, |b| digit_norm_sq(zb_buf, b.len()));
+        let bound = operand_bound(m, norm_a, norm_b);
+        if bound >= 1.0 {
+            return None;
+        }
+        bound
     } else {
-        let tables = StageTables::of(m, tw);
-        let cutoff = tables.zp_cutoff();
-        let zp_a = 2 * a.len() <= cutoff;
-        decompose_packed_to(a, za, if zp_a { cutoff } else { m });
-        transform_with_tables_fwd_zp(za, &tables, tuning, zp_a);
-        let roots = exact_roots(tw, m);
-        match b {
-            Some(b) => {
-                let zp_b = 2 * b.len() <= cutoff;
-                decompose_packed_to(b, zb_buf, if zp_b { cutoff } else { m });
-                transform_with_tables_fwd_zp(zb_buf, &tables, tuning, zp_b);
-                recombine::<false>(za, zb_buf, rec_tw, roots);
+        0.0
+    };
+    forward(za, zp_a);
+    let roots = if tables.is_some() { exact_roots(tw, m) } else { &[] };
+    match b {
+        Some(b) => {
+            let zp_b = 2 * b.len() <= cutoff;
+            if !check {
+                decompose_packed_to(b, zb_buf, fill(zp_b));
             }
-            None => recombine::<true>(za, &[], rec_tw, roots),
+            forward(zb_buf, zp_b);
+            recombine::<false>(za, zb_buf, rec_tw, roots);
         }
-        transform_with_tables::<FftBackward>(za, &tables, tuning);
+        None => recombine::<true>(za, &[], rec_tw, roots),
     }
+    match &tables {
+        None => super::transform::core_2::<FftBackward>(za, tw.top_rad2(), tw.core_even(), tuning, false),
+        Some(tables) => transform_with_tables::<FftBackward>(za, tables, tuning),
+    }
+    let mut dist = 0.0;
     if ERR {
-        scale_and_round_accumulate(za, 4 * m, limbs)
+        Some(scale_and_round_accumulate(za, 4 * m, limbs))
+    } else if bound < 0.5 {
+        Some((scale_and_accumulate::<false>(za, 4 * m, limbs, &mut dist), 0.0))
     } else {
-        (scale_and_accumulate(za, 4 * m, limbs), 0.0)
+        // Every coefficient within `dist` of the integer it rounded to and within `bound` of its
+        // exact integer: both integers agree when `bound + dist < 1`.
+        let top = scale_and_accumulate::<true>(za, 4 * m, limbs, &mut dist);
+        (bound + dist < 1.0).then_some((top, 0.0))
     }
 }
 
@@ -439,11 +540,23 @@ fn product_core<const ERR: bool>(
 /// A product of two big integers, `a * b`, via balanced 16-bit floating-point FFTs: limbs in,
 /// carried product limbs out.
 ///
-/// Mirrors [`bigbits_ntt::Product`]: `out` is at least `a.len() + b.len() - 1` limbs (`out_len`,
-/// for the lengths the plan was made for). Given just those, a call returns the top limb; given
-/// more, it writes the top limb after them, zeros after it, and returns `0`.
+/// Mirrors [`bigbits_ntt::Product`], except that [`mul`](Product::mul) and [`sqr`](Product::sqr)
+/// return a `Result`: `out` is at least `a.len() + b.len() - 1` limbs (`out_len`, for the lengths
+/// the plan was made for). Given just those, a call returns the top limb; given more, it writes
+/// the top limb after them, zeros after it, and returns `0`.
 ///
 /// A plan multiplies operands of every length its transforms hold ([`takes`](Product::takes)).
+///
+/// Every product returned is exact, by a bound on the floating-point error that holds on every
+/// backend and under every [`Tuning`] (the bound scales with `sqrt(len_a len_b)`):
+/// - **Guaranteed.** Up to 4096-limb squares, and lopsided products much further, the bound
+///   covers every operand, and a call always returns `Ok`.
+/// - **Checked.** Further, up to 15,809-limb squares (where the worst-case bound reaches 2), each
+///   call proves its own product exact from its operands' actual digit sizes and the result's
+///   rounding. Random operands always pass. Operands with unusually large balanced digits (long
+///   runs of `0x7FFF..` or `0x8000..` 16-bit digits) can fail, mostly before any transform
+///   runs: the call returns [`FftError::Unproven`], and the operands should go to an NTT.
+/// - **Refused.** Past that, the plan itself is refused with [`FftError::Imprecise`].
 ///
 /// ```
 /// use bigbits_fft::{Product, Tuning};
@@ -452,12 +565,12 @@ fn product_core<const ERR: bool>(
 /// let product = Product::new(a.len(), b.len(), &Tuning::default())?;
 /// let mut scratch = vec![0u64; product.scratch_len()];
 /// let mut out = vec![0u64; product.out_len()];
-/// let top = product.mul(&a, &b, &mut out, &mut scratch);
+/// let top = product.mul(&a, &b, &mut out, &mut scratch)?;
 /// assert_eq!((out, top), (vec![0xffff_ffff_ffff_fffd, 9, 4, 0x10, 0x2c, 0xffff_ffff_ffff_fff7], 7));
 ///
 /// // In a longer output buffer, the top limb is written and 0 is returned.
 /// let mut whole = vec![0u64; a.len() + b.len() + 1];
-/// assert_eq!(product.mul(&a, &b, &mut whole, &mut scratch), 0);
+/// assert_eq!(product.mul(&a, &b, &mut whole, &mut scratch)?, 0);
 /// assert_eq!(whole, [0xffff_ffff_ffff_fffd, 9, 4, 0x10, 0x2c, 0xffff_ffff_ffff_fff7, 7, 0]);
 /// # Ok::<(), bigbits_fft::FftError>(())
 /// ```
@@ -468,6 +581,10 @@ pub struct Product<'t> {
     lens: (usize, usize),
     lent: Option<ProductLent<'t>>,
     tuning: Tuning,
+    // The largest `(4 len_a + 3)(4 len_b + 3)` this plan guarantees exact (`max_norm_product`),
+    // and the largest it takes into its checked range (`max_checked_norm_product`).
+    exact_p: u128,
+    max_p: u128,
 }
 
 fn plan_product(len_a: usize, len_b: usize) -> Result<usize, FftError> {
@@ -476,10 +593,24 @@ fn plan_product(len_a: usize, len_b: usize) -> Result<usize, FftError> {
     }
     let sum = len_a.checked_add(len_b).ok_or(FftError::TooLarge { len: usize::MAX })?;
     let min_digits = sum.checked_mul(4).ok_or(FftError::TooLarge { len: sum })?;
-    let digits = find_product_digits(min_digits).ok_or(FftError::TooLarge { len: min_digits })?;
-    product_table_words(digits).ok_or(FftError::TooLarge { len: digits })?;
-    digits.checked_mul(2).ok_or(FftError::TooLarge { len: digits })?;
-    Ok(digits)
+    let least = find_product_digits(min_digits).ok_or(FftError::TooLarge { len: min_digits })?;
+    product_table_words(least).ok_or(FftError::TooLarge { len: least })?;
+    product_scratch_words(least).ok_or(FftError::TooLarge { len: least })?;
+    // The least size whose a-priori bound keeps every such product exact (`bound.rs`), which is
+    // the least size itself whenever it does; failing that, the least size taking the pair into
+    // its checked range.
+    find_product_digits_within(len_a, len_b, false)
+        .or_else(|| find_product_digits_within(len_a, len_b, true))
+        .ok_or(FftError::Imprecise { len_a, len_b })
+}
+
+impl<'t> Product<'t> {
+    // A plan on `digits` digits with its norm caps (0 for an empty plan, which takes only products
+    // with an empty operand).
+    fn planned(digits: usize, lens: (usize, usize), lent: Option<ProductLent<'t>>, tuning: &Tuning) -> Self {
+        let (exact_p, max_p) = if digits == 0 { (0, 0) } else { (max_norm_product(digits), max_checked_norm_product(digits)) };
+        Product { digits, lens, lent, tuning: *tuning, exact_p, max_p }
+    }
 }
 
 impl Product<'static> {
@@ -487,7 +618,7 @@ impl Product<'static> {
     /// cached twiddle tables (`std` feature; without `std`, use [`Product::new_in`]).
     #[cfg(feature = "std")]
     pub fn new(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Self, FftError> {
-        Ok(Product { digits: plan_product(len_a, len_b)?, lens: (len_a, len_b), lent: None, tuning: *tuning })
+        Ok(Product::planned(plan_product(len_a, len_b)?, (len_a, len_b), None, tuning))
     }
 
     /// The `u64` words of tables [`new_in`](Product::new_in) requires for `len_a` and `len_b` limbs.
@@ -518,13 +649,19 @@ impl<'t> Product<'t> {
     pub fn new_in(len_a: usize, len_b: usize, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, FftError> {
         let digits = plan_product(len_a, len_b)?;
         let lent = (digits > 0).then(|| ProductLent::build(digits, tables));
-        Ok(Product { digits, lens: (len_a, len_b), lent, tuning: *tuning })
+        Ok(Product::planned(digits, (len_a, len_b), lent, tuning))
     }
 
-    /// Whether the plan multiplies operands of `len_a` and `len_b` limbs: empty operands are always
-    /// taken, and otherwise any pair whose `len_a + len_b` limbs fit in this plan's transform.
+    /// Whether the plan multiplies operands of `len_a` and `len_b` limbs. Empty operands are always
+    /// taken. Otherwise a pair is taken when its `len_a + len_b` limbs fit in this plan's transform
+    /// and the transform's error bound either keeps every product of those lengths exact or lets
+    /// each call check its own (where [`mul`](Self::mul) may return [`FftError::Unproven`]). The
+    /// bound is on `(4 len_a + 3)(4 len_b + 3)`, so it covers the plan's own lengths and every
+    /// shorter pair, including squares of the shorter length.
     pub fn takes(&self, len_a: usize, len_b: usize) -> bool {
-        len_a == 0 || len_b == 0 || len_a.saturating_add(len_b) <= self.digits / 4
+        len_a == 0
+            || len_b == 0
+            || (len_a.saturating_add(len_b) <= self.digits / 4 && norm_product(len_a, len_b) <= self.max_p)
     }
 
     /// Least limbs `out` may have for the lengths this plan was made for: `len_a + len_b - 1` (0
@@ -536,26 +673,37 @@ impl<'t> Product<'t> {
         }
     }
 
-    /// The `u64` words of scratch a call requires.
+    // The 16-bit digit count (twice the packed complex length).
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn digits(&self) -> usize {
+        self.digits
+    }
+
+    /// The `u64` words of scratch a call requires: both operands' digits, and up to 7 words to
+    /// start them on a 64-byte boundary wherever `scratch` starts.
     pub fn scratch_len(&self) -> usize {
-        2 * self.digits
+        product_scratch_words(self.digits).expect("checked at plan time")
     }
 
     /// `out = a * b` for operands the plan [`takes`](Self::takes). `out` is at least
     /// `a.len() + b.len() - 1` limbs and `scratch` at least [`scratch_len`](Self::scratch_len).
     /// Returns the top limb when `out.len() == a.len() + b.len() - 1`; writes it (with trailing
     /// zeros) and returns `0` when `out` is longer.
-    pub fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
-        self.run::<false>(a, Some(b), out, scratch).0
+    ///
+    /// Within the plan's guaranteed range this is always `Ok`. Past it, the call proves its own
+    /// product exact; if it cannot, it returns [`FftError::Unproven`] with the operands' lengths,
+    /// and `out` holds no product (multiply these operands with an NTT).
+    pub fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> Result<u64, FftError> {
+        self.run::<false>(a, Some(b), out, scratch).map(|(top, _)| top)
     }
 
     /// `out = a^2` on a plan that [`takes`](Self::takes) `a.len()` twice, using one forward
-    /// transform. `out` and return value follow [`mul`](Self::mul).
-    pub fn sqr(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
-        self.run::<false>(a, None, out, scratch).0
+    /// transform. `out`, the return value and [`FftError::Unproven`] follow [`mul`](Self::mul).
+    pub fn sqr(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) -> Result<u64, FftError> {
+        self.run::<false>(a, None, out, scratch).map(|(top, _)| top)
     }
 
-    fn run<const ERR: bool>(&self, a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) -> (u64, f64) {
+    fn run<const ERR: bool>(&self, a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) -> Result<(u64, f64), FftError> {
         match b {
             Some(b) => assert!(
                 self.takes(a.len(), b.len()),
@@ -574,18 +722,21 @@ impl<'t> Product<'t> {
         };
         assert!(out.len() >= least, "a product of at least {least} limbs was given {} to write", out.len());
         assert!(scratch.len() >= self.scratch_len(), "a product takes {} limbs of scratch and was given {}", self.scratch_len(), scratch.len());
+        let scratch = align_words(scratch);
         let (limbs, past) = out.split_at_mut(least);
         let (top, err) = if self.digits > 0 && least > 0 {
-            match self.lent {
-                Some(lent) => product_core::<ERR>(a, b, limbs, self.digits, &lent.complex, lent.recombine, scratch, &self.tuning),
+            let (digits, exact_p, tuning) = (self.digits, self.exact_p, &self.tuning);
+            let done = match self.lent {
+                Some(lent) => product_core::<ERR>(a, b, limbs, digits, exact_p, &lent.complex, lent.recombine, scratch, tuning),
                 #[cfg(feature = "std")]
                 None => {
-                    let (tw, rec) = super::twiddles::dyn_product_tables(self.digits / 2);
-                    product_core::<ERR>(a, b, limbs, self.digits, &tw, &rec, scratch, &self.tuning)
+                    let (tw, rec) = super::twiddles::dyn_product_tables(digits / 2);
+                    product_core::<ERR>(a, b, limbs, digits, exact_p, &tw, &rec, scratch, tuning)
                 }
                 #[cfg(not(feature = "std"))]
                 None => unreachable!("a plan without lent tables in a build without `std`"),
-            }
+            };
+            done.ok_or(FftError::Unproven { len_a: a.len(), len_b: b.unwrap_or(a).len() })?
         } else {
             (0, 0.0)
         };
@@ -597,12 +748,21 @@ impl<'t> Product<'t> {
             }
             None => top,
         };
-        (returned, err)
+        Ok((returned, err))
     }
+}
+
+/// The a-priori bound on `max |x - c|` before rounding for operands of `len_a` and `len_b` limbs
+/// on `product`'s transform (worst case over every operand of those lengths), rounded up.
+pub fn product_error_bound(product: &Product<'_>, len_a: usize, len_b: usize) -> f64 {
+    if product.digits == 0 {
+        return 0.0;
+    }
+    super::bound::error_bound(product.digits / 2, super::bound::worst_norms(len_a, len_b))
 }
 
 /// Run a `Product` multiply or square and also return the maximum rounding distance `max |x - round(x)|`
 /// observed during `scale_and_round` (for `dev` precision probes and tests).
 pub fn product_raw(product: &Product<'_>, a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) -> (u64, f64) {
-    product.run::<true>(a, b, out, scratch)
+    product.run::<true>(a, b, out, scratch).expect("`ERR` runs never check")
 }

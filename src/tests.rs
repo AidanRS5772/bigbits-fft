@@ -11,7 +11,7 @@ use crate::{Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-fn limbs(len: usize, seed: u64) -> Vec<u64> {
+pub(crate) fn limbs(len: usize, seed: u64) -> Vec<u64> {
     let mut rng = StdRng::seed_from_u64(seed);
     (0..len).map(|_| rng.gen()).collect()
 }
@@ -35,7 +35,7 @@ fn max_norm(a: &[Complex]) -> f64 {
     a.iter().map(|x| x.norm_sqr().sqrt()).fold(0.0f64, f64::max).max(1.0)
 }
 
-fn schoolbook(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(crate) fn schoolbook(a: &[u64], b: &[u64]) -> Vec<u64> {
     let mut out = vec![0u64; a.len() + b.len()];
     for (i, &x) in a.iter().enumerate() {
         let mut carry = 0u128;
@@ -337,13 +337,13 @@ fn test_vector_lanes_agree_with_scalar() {
 
         cap_lanes(1);
         let (mut s_out, mut s_sq) = (vec![0u64; la + lb], vec![0u64; 2 * la]);
-        prod.mul(&a, &b, &mut s_out, &mut scratch);
-        sq.sqr(&a, &mut s_sq, &mut scratch);
+        prod.mul(&a, &b, &mut s_out, &mut scratch).unwrap();
+        sq.sqr(&a, &mut s_sq, &mut scratch).unwrap();
 
         cap_lanes(usize::MAX);
         let (mut v_out, mut v_sq) = (vec![0u64; la + lb], vec![0u64; 2 * la]);
-        prod.mul(&a, &b, &mut v_out, &mut scratch);
-        sq.sqr(&a, &mut v_sq, &mut scratch);
+        prod.mul(&a, &b, &mut v_out, &mut scratch).unwrap();
+        sq.sqr(&a, &mut v_sq, &mut scratch).unwrap();
 
         assert_eq!(v_out, s_out, "Product mul SIMD vs scalar mismatch at {la}x{lb}");
         assert_eq!(v_sq, s_sq, "Product sqr SIMD vs scalar mismatch at {la}");
@@ -380,38 +380,38 @@ fn test_products_match_schoolbook() {
 
         // Exact out_len: returns top limb.
         let mut least = vec![0xCAFE_BABE; prod.out_len()];
-        let top = prod.mul(&a, &b, &mut least, &mut scratch);
+        let top = prod.mul(&a, &b, &mut least, &mut scratch).unwrap();
         assert_eq!(least, want[..la + lb - 1], "least limbs {la}x{lb}");
         assert_eq!(top, want[la + lb - 1], "top limb {la}x{lb}");
 
         // Longer out: writes top limb + zeros, returns 0.
         let mut whole = vec![u64::MAX; la + lb + 3];
-        assert_eq!(prod.mul(&a, &b, &mut whole, &mut scratch), 0);
+        assert_eq!(prod.mul(&a, &b, &mut whole, &mut scratch).unwrap(), 0);
         assert_eq!(&whole[..la + lb], &want[..], "whole limbs {la}x{lb}");
         assert_eq!(&whole[la + lb..], &[0, 0, 0]);
 
         // All-ones worst case (unsigned max).
         let (ones_a, ones_b) = (vec![u64::MAX; la], vec![u64::MAX; lb]);
-        prod.mul(&ones_a, &ones_b, &mut whole[..la + lb], &mut scratch);
+        prod.mul(&ones_a, &ones_b, &mut whole[..la + lb], &mut scratch).unwrap();
         assert_eq!(&whole[..la + lb], &ones_product(la.max(lb), la.min(lb))[..], "all-ones {la}x{lb}");
 
         // Balanced worst case: 0x7FFF_7FFF... and 0x8000_8000...
         let worst_a = vec![0x7FFF_7FFF_7FFF_7FFF; la];
         let worst_b = vec![0x8000_8000_8000_8000; lb];
-        prod.mul(&worst_a, &worst_b, &mut whole[..la + lb], &mut scratch);
+        prod.mul(&worst_a, &worst_b, &mut whole[..la + lb], &mut scratch).unwrap();
         assert_eq!(&whole[..la + lb], &schoolbook(&worst_a, &worst_b)[..], "balanced worst {la}x{lb}");
 
         // Shorter operands and square on the same plan (`takes`).
         let (sa, sb) = (la.max(1) - la / 3, lb.max(1) - lb / 4);
         assert!(prod.takes(sa, sb));
         let mut short_out = vec![0u64; sa + sb];
-        prod.mul(&a[..sa], &b[..sb], &mut short_out, &mut scratch);
+        prod.mul(&a[..sa], &b[..sb], &mut short_out, &mut scratch).unwrap();
         assert_eq!(short_out, schoolbook(&a[..sa], &b[..sb]));
 
         let s = sa.min(sb);
         assert!(prod.takes(s, s));
         let mut sq_out = vec![0u64; 2 * s];
-        prod.sqr(&a[..s], &mut sq_out, &mut scratch);
+        prod.sqr(&a[..s], &mut sq_out, &mut scratch).unwrap();
         assert_eq!(sq_out, schoolbook(&a[..s], &a[..s]));
     }
 
@@ -423,13 +423,13 @@ fn test_products_match_schoolbook() {
     let prod = Product::new(a_tz.len(), b_tz.len(), &t).unwrap();
     let mut scratch = vec![0u64; prod.scratch_len()];
     let mut out = vec![u64::MAX; a_tz.len() + b_tz.len()];
-    prod.mul(&a_tz, &b_tz, &mut out, &mut scratch);
+    prod.mul(&a_tz, &b_tz, &mut out, &mut scratch).unwrap();
     assert_eq!(out, schoolbook(&a_tz, &b_tz));
 
     // All-zero operand.
     let zeros = vec![0u64; 40];
     let mut zout = vec![u64::MAX; zeros.len() + b_tz.len()];
-    assert_eq!(prod.mul(&zeros, &b_tz, &mut zout, &mut scratch), 0);
+    assert_eq!(prod.mul(&zeros, &b_tz, &mut zout, &mut scratch).unwrap(), 0);
     assert!(zout.iter().all(|&x| x == 0));
 
     // Empty plan.
@@ -437,7 +437,7 @@ fn test_products_match_schoolbook() {
     assert_eq!((empty.out_len(), empty.scratch_len()), (0, 0));
     assert!(empty.takes(0, 10) && empty.takes(10, 0) && !empty.takes(1, 1));
     let mut eout = [u64::MAX; 4];
-    assert_eq!(empty.mul(&[], &[1, 2, 3], &mut eout, &mut []), 0);
+    assert_eq!(empty.mul(&[], &[1, 2, 3], &mut eout, &mut []).unwrap(), 0);
     assert_eq!(eout, [0; 4]);
 }
 
@@ -447,8 +447,9 @@ fn test_large_products_in_release() {
         return;
     }
     let t = Tuning::default();
-    // Covers every odd part at BigBits's target scale, up to the 16-bit FFT limit (65,533 limbs).
-    for n in [4096usize, 10_700, 12_000, 12_700, 13_500, 15_000, 16_384, 23_000, 32_768, 49_152, 65_533] {
+    // The largest square each odd part's transforms provably keep exact (`bound.rs`), 3823 limbs
+    // the one where the norm bound, not the length, is the limit.
+    for n in [4096usize, 3072, 2560, 3584, 2304, 3823, 2688, 3200, 3456, 2880] {
         let prod = Product::new(n, n, &t).unwrap();
         let mut scratch = vec![0u64; prod.scratch_len()];
         let mut out = vec![0u64; 2 * n];
@@ -648,7 +649,7 @@ fn test_lent_tables_leave_cache_alone() {
     let p_cached = Product::new(a.len(), b.len(), &t).unwrap();
     let mut p_out_c = vec![0u64; a.len() + b.len()];
     let mut p_scr = vec![0u64; p_cached.scratch_len()];
-    p_cached.mul(&a, &b, &mut p_out_c, &mut p_scr);
+    p_cached.mul(&a, &b, &mut p_out_c, &mut p_scr).unwrap();
     let c_cached = Convolution::new(Shape::Linear { a: cx.len(), b: cy.len() }, &t).unwrap();
     let mut c_out_c = vec![Complex::ZERO; c_cached.len()];
     let mut c_scr = vec![Complex::ZERO; c_cached.scratch_len()];
@@ -667,7 +668,7 @@ fn test_lent_tables_leave_cache_alone() {
     let mut p_tw = vec![0xAAAA_AAAA_AAAA_AAAA; Product::table_len(a.len(), b.len(), &t).unwrap()];
     let p_lent = Product::new_in(a.len(), b.len(), &mut p_tw, &t).unwrap();
     let mut p_out_l = vec![0u64; a.len() + b.len()];
-    p_lent.mul(&a, &b, &mut p_out_l, &mut p_scr);
+    p_lent.mul(&a, &b, &mut p_out_l, &mut p_scr).unwrap();
 
     let shape = Shape::Linear { a: cx.len(), b: cy.len() };
     let mut c_tw = vec![Complex::new(f64::NAN, f64::NAN); Convolution::table_len(shape).unwrap()];
@@ -690,7 +691,7 @@ fn test_lent_tables_leave_cache_alone() {
 
     // Also verify SliceFftTwiddles matches DynFftTwiddles across all sizes.
     for n in all_test_sizes(256) {
-        let mut buf = vec![Complex::ZERO; n.saturating_sub(1)];
+        let mut buf = vec![Complex::ZERO; crate::size::fft_table_points(n)];
         let lent = SliceFftTwiddles::build(n, &mut buf);
         let cached = dyn_fft_table(n);
         let x = complex_vec(n, 1234 + n as u64);
@@ -698,6 +699,107 @@ fn test_lent_tables_leave_cache_alone() {
         fft::<FftForward>(&mut a, &lent, &t);
         fft::<FftForward>(&mut b, &cached, &t);
         assert_eq!(a, b, "lent vs cached forward mismatch at n={n}");
+    }
+}
+
+// Every sub-table of `tw` (for `n` points) starts on a 64-byte boundary.
+fn assert_tables_aligned(tw: &impl crate::twiddles::Tables, n: usize, what: &str) {
+    let (outer, _) = crate::twiddles::stages(n);
+    let stages = outer.into_iter().filter(|&(radix, _)| radix != 0).map(|(radix, len)| tw.stage(radix, len));
+    for table in [tw.top_rad2(), tw.core_even()].into_iter().chain(stages) {
+        assert!(table.is_empty() || (table.as_ptr() as usize).is_multiple_of(64), "{what} tables of {n} points off a 64-byte boundary");
+    }
+}
+
+// The index of a 64-byte boundary in `v`, from which offsets reach every start a caller can lend.
+fn boundary<T>(v: &[T]) -> usize {
+    (v.as_ptr() as usize).wrapping_neg() % 64 / core::mem::size_of::<T>()
+}
+
+#[test]
+fn test_buffers_align_wherever_they_start() {
+    use crate::simd::as_complex_mut;
+    use crate::twiddles::{dyn_product_tables, ProductLent};
+    let t = Tuning::default();
+
+    // Tables, lent from every start (and at 8 bytes off 16, through `u64` words) and cached.
+    for n in all_test_sizes(1 << 12).into_iter().chain([3 << 13, 45 << 10, 1 << 16]) {
+        let need = crate::size::fft_table_points(n);
+        let mut words = vec![0u64; 2 * need + 16];
+        let at = boundary(&words);
+        for off in 0..8 {
+            let buf = &mut as_complex_mut(&mut words[at + off..])[..need];
+            let lent = SliceFftTwiddles::build(n, buf);
+            if off % 2 == 0 {
+                assert_tables_aligned(&lent, n, "lent");
+            }
+        }
+        assert_tables_aligned(&dyn_fft_table(n), n, "cached");
+    }
+    for (la, lb) in [(1, 1), (5, 7), (120, 90), (300, 301), (1000, 7), (2048, 2048)] {
+        let digits = Product::new(la, lb, &t).unwrap().digits();
+        let need = Product::table_len(la, lb, &t).unwrap();
+        let mut words = vec![0u64; need + 16];
+        let at = boundary(&words);
+        for off in 0..8 {
+            let lent = ProductLent::build(digits, &mut words[at + off..at + off + need]);
+            assert_tables_aligned(&lent.complex, digits / 2, "lent product");
+            assert_eq!(lent.recombine.as_ptr() as usize % 64, 0, "lent recombine roots off a 64-byte boundary");
+        }
+        let (tw, rec) = dyn_product_tables(digits / 2);
+        assert_tables_aligned(&tw, digits / 2, "cached product");
+        assert_eq!(rec.as_ptr() as usize % 64, 0, "cached recombine roots off a 64-byte boundary");
+    }
+
+    // Every start of exactly `*_len` buffers computes the same bits.
+    let (a, b) = (limbs(300, 1), limbs(301, 2));
+    let want = schoolbook(&a, &b);
+    let need = (Product::table_len(a.len(), b.len(), &t).unwrap(), Product::new(a.len(), b.len(), &t).unwrap().scratch_len());
+    let (mut tables, mut scratch) = (vec![0u64; need.0 + 16], vec![0u64; need.1 + 16]);
+    let (ta, sa) = (boundary(&tables), boundary(&scratch));
+    for t_off in 0..8 {
+        let p = Product::new_in(a.len(), b.len(), &mut tables[ta + t_off..ta + t_off + need.0], &t).unwrap();
+        for s_off in 0..8 {
+            let mut out = vec![0u64; a.len() + b.len()];
+            p.mul(&a, &b, &mut out, &mut scratch[sa + s_off..sa + s_off + need.1]).unwrap();
+            assert_eq!(out, want, "a product with tables at +{t_off} and scratch at +{s_off} words");
+        }
+    }
+
+    let (cx, cy) = (complex_vec(90, 3), complex_vec(70, 4));
+    for shape in [Shape::Linear { a: cx.len(), b: cy.len() }, Shape::Cyclic { n: 96 }] {
+        let cached = Convolution::new(shape, &t).unwrap();
+        let mut want = vec![Complex::ZERO; cached.len()];
+        cached.mul(&cx, &cy, &mut want, &mut vec![Complex::ZERO; cached.scratch_len()]);
+        let need = (Convolution::table_len(shape).unwrap(), cached.scratch_len());
+        let (mut tables, mut scratch) = (vec![Complex::ZERO; need.0 + 8], vec![Complex::ZERO; need.1 + 8]);
+        let (ta, sa) = (boundary(&tables), boundary(&scratch));
+        for t_off in 0..4 {
+            let c = Convolution::new_in(shape, &mut tables[ta + t_off..ta + t_off + need.0], &t).unwrap();
+            for s_off in 0..4 {
+                let mut out = vec![Complex::ZERO; c.len()];
+                c.mul(&cx, &cy, &mut out, &mut scratch[sa + s_off..sa + s_off + need.1]);
+                assert_eq!(out, want, "a convolution of {shape:?} with tables at +{t_off} and scratch at +{s_off} points");
+            }
+        }
+    }
+
+    let plan = SpectrumPlan::new(cx.len() + cy.len(), &t).unwrap();
+    let w = plan.spectrum_len();
+    let mut want = vec![Complex::ZERO; plan.len()];
+    let (mut s0, mut s1) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+    let mut sp = plan.forward(&cx, &mut s0);
+    sp.mul_assign(&plan.forward(&cy, &mut s1));
+    plan.invert(sp, &mut want);
+    let mut store = vec![Complex::ZERO; 2 * w + 8];
+    let at = boundary(&store);
+    for off in 0..4 {
+        let (s0, s1) = store[at + off..at + off + 2 * w].split_at_mut(w);
+        let mut sp = plan.forward(&cx, s0);
+        sp.mul_assign(&plan.forward(&cy, s1));
+        let mut out = vec![Complex::ZERO; plan.len()];
+        plan.invert(sp, &mut out);
+        assert_eq!(out, want, "spectra at +{off} points");
     }
 }
 
@@ -721,10 +823,17 @@ fn test_plans_are_within_their_linear_bounds() {
         // Product with a + b == l (split roughly in half when l >= 2).
         if l >= 2 {
             let (a, b) = (l / 2, l - l / 2);
-            let p = Product::new(a, b, &t).unwrap();
-            let tw = Product::table_len(a, b, &t).unwrap();
-            assert!(tw <= Product::TABLE_SLOPE * l / 2 + Product::TABLE_EXTRA, "Product table bound at l={l}");
-            assert!(p.scratch_len() <= Product::SCRATCH_SLOPE * l / 2 + Product::SCRATCH_EXTRA, "Product scratch bound at l={l}");
+            match Product::new(a, b, &t) {
+                Ok(p) => {
+                    let tw = Product::table_len(a, b, &t).unwrap();
+                    assert!(tw <= Product::TABLE_SLOPE * l / 2 + Product::TABLE_EXTRA, "Product table bound at l={l}");
+                    assert!(p.scratch_len() <= Product::SCRATCH_SLOPE * l / 2 + Product::SCRATCH_EXTRA, "Product scratch bound at l={l}");
+                }
+                Err(e) => {
+                    assert_eq!(e, FftError::Imprecise { len_a: a, len_b: b });
+                    assert_eq!(Product::table_len(a, b, &t), Err(e));
+                }
+            }
             assert!(find_product_digits(4 * l).unwrap() >= 4 * l);
         }
         // Linear Convolution with a + b == l.
@@ -783,7 +892,7 @@ fn test_any_tuning_gives_the_same_results() {
         let prod = Product::new(a.len(), b.len(), &t).unwrap();
         let mut out = vec![0u64; a.len() + b.len()];
         let mut scr = vec![0u64; prod.scratch_len()];
-        prod.mul(&a, &b, &mut out, &mut scr);
+        prod.mul(&a, &b, &mut out, &mut scr).unwrap();
         assert_eq!(out, want_prod, "Product mismatch under {t:?}");
 
         let conv = Convolution::new(Shape::Linear { a: cx.len(), b: cy.len() }, &t).unwrap();
@@ -814,7 +923,7 @@ fn test_product_panics_on_too_long_operands() {
     let p = Product::new(4, 4, &t).unwrap();
     let mut out = vec![0u64; 100];
     let mut scr = vec![0u64; p.scratch_len()];
-    p.mul(&[1; 50], &[1; 50], &mut out, &mut scr);
+    p.mul(&[1; 50], &[1; 50], &mut out, &mut scr).unwrap();
 }
 
 #[cfg(not(target_arch = "wasm32"))]

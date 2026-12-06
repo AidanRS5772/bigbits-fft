@@ -48,22 +48,22 @@ fn product(a: &[u64], b: &[u64]) -> Result<(), FftError> {
     let mut scratch = vec![0u64; prod.scratch_len()];
     // Exact out_len: returns top limb.
     let mut out = vec![0u64; prod.out_len()];
-    let top = prod.mul(a, b, &mut out, &mut scratch);
+    let top = prod.mul(a, b, &mut out, &mut scratch)?;
     assert!(out == whole[..prod.out_len()] && top == whole[prod.out_len()]);
     // Longer out: writes top limb + zeros, returns 0.
     let mut full = vec![u64::MAX; a.len() + b.len() + 2];
-    assert_eq!(prod.mul(a, b, &mut full, &mut scratch), 0);
+    assert_eq!(prod.mul(a, b, &mut full, &mut scratch)?, 0);
     assert!(full[..whole.len()] == whole && full[whole.len()..] == [0, 0]);
     // Square on one forward transform.
     let sq = Product::new(a.len(), a.len(), &Tuning::default())?;
     let mut sq_out = vec![0u64; 2 * a.len()];
-    sq.sqr(a, &mut sq_out, &mut vec![0u64; sq.scratch_len()]);
+    sq.sqr(a, &mut sq_out, &mut vec![0u64; sq.scratch_len()])?;
     assert_eq!(sq_out, schoolbook(a, a));
     // Shorter operands on the same plan (`takes`).
     let (sa, sb) = (&a[..a.len() / 2], &b[..b.len() - 1]);
     assert!(prod.takes(sa.len(), sb.len()) && !prod.takes(3 * a.len(), 3 * b.len()));
     let mut short_out = vec![0u64; sa.len() + sb.len()];
-    prod.mul(sa, sb, &mut short_out, &mut scratch);
+    prod.mul(sa, sb, &mut short_out, &mut scratch)?;
     assert_eq!(short_out, schoolbook(sa, sb));
     println!("Product: {} by {} limbs, square, and shorter operands", a.len(), b.len());
     Ok(())
@@ -156,7 +156,7 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), FftError> {
     let mut tables = vec![0u64; Product::table_len(a.len(), b.len(), &t)?];
     let prod = Product::new_in(a.len(), b.len(), &mut tables, &t)?;
     let mut out = vec![0u64; a.len() + b.len()];
-    prod.mul(a, b, &mut out, &mut vec![0u64; prod.scratch_len()]);
+    prod.mul(a, b, &mut out, &mut vec![0u64; prod.scratch_len()])?;
     assert_eq!(out, schoolbook(a, b));
 
     let (cx, cy) = (cvec(64, 10), cvec(48, 11));
@@ -202,7 +202,7 @@ fn on_the_stack<const N: usize>() -> Result<(), FftError> {
     let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];
     let prod = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
-    prod.mul(&a, &b, out.as_flattened_mut(), scratch.words());
+    prod.mul(&a, &b, out.as_flattened_mut(), scratch.words())?;
     assert_eq!(out.as_flattened(), schoolbook(&a, &b));
     println!("Product on the stack: {N} by {N} limbs");
     Ok(())
@@ -230,6 +230,25 @@ fn refusals() {
     assert_eq!(Convolution::new(Shape::Cyclic { n: 11 }, &t).unwrap_err(), FftError::NotASize { n: 11 });
     let past = Product::new(usize::MAX / 2, usize::MAX / 2, &t).unwrap_err();
     println!("Refusal example: {past}");
+    // Past the checked range (squares above 15,809 limbs): multiply these with an NTT.
+    let inexact = Product::new(16_384, 16_384, &t).unwrap_err();
+    assert_eq!(inexact, FftError::Imprecise { len_a: 16_384, len_b: 16_384 });
+    assert!(Product::new(4096, 4096, &t).is_ok() && Product::new(15_809, 15_809, &t).is_ok());
+    assert!(Product::new(64, 2_000_000, &t).is_ok());
+    println!("Refusal example: {inexact}");
+    // Past the guarantee (squares above 4096 limbs) each call proves its own product. Random
+    // operands pass; every 16-bit digit at 0x7FFF is past what the check can prove.
+    let n = 10_000;
+    let plan = Product::new(n, n, &t).unwrap();
+    let (mut out, mut scratch) = (vec![0u64; 2 * n], vec![0u64; plan.scratch_len()]);
+    let x = limbs(n, 5);
+    plan.sqr(&x, &mut out, &mut scratch).unwrap();
+    let mut by_mul = vec![0u64; 2 * n];
+    plan.mul(&x, &x, &mut by_mul, &mut scratch).unwrap();
+    assert_eq!(out, by_mul);
+    let unproven = plan.sqr(&[0x7FFF_7FFF_7FFF_7FFF; 10_000], &mut out, &mut scratch).unwrap_err();
+    assert_eq!(unproven, FftError::Unproven { len_a: n, len_b: n });
+    println!("Refusal example: {unproven}");
 }
 
 fn limbs(len: usize, seed: u64) -> Vec<u64> {

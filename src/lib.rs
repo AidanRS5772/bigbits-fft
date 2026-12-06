@@ -15,6 +15,7 @@
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![cfg_attr(all(test, not(feature = "std")), allow(dead_code, unused_imports))]
 
+mod bound;
 mod convolution;
 mod preset;
 mod product;
@@ -26,6 +27,9 @@ mod twiddles;
 
 #[cfg(all(test, feature = "std"))]
 mod tests;
+
+#[cfg(all(test, feature = "std"))]
+mod precision_tests;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -42,7 +46,7 @@ pub use spectrum::{Sign, Spectrum, SpectrumPlan, SpectrumStorage};
 #[doc(hidden)]
 pub mod dev {
     pub use crate::convolution::{fft_convolution, fft_sqr_convolution};
-    pub use crate::product::product_raw;
+    pub use crate::product::{product_error_bound, product_raw};
     pub use crate::simd::fft_lanes;
     pub use crate::size::{find_fft_size, find_product_digits, FFT_ODD_PARTS};
     pub use crate::transform::{fft, fft_natural_order, fft_transform_order, transform, FftSpectrum};

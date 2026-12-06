@@ -1,8 +1,8 @@
 //! Complex linear and cyclic convolutions over `Complex` sequences.
 
-use super::simd::{by_arch, cmul, csqr, Complex, Lanes};
+use super::simd::{align_points, by_arch, cmul, csqr, Complex, Lanes};
 use super::size::{
-    find_fft_size, size_parts, FftError, COMPLEX_SCRATCH_LINE, COMPLEX_TABLE_LINE,
+    complex_scratch_points, fft_table_points, find_fft_size, size_parts, FftError, COMPLEX_SCRATCH_LINE, COMPLEX_TABLE_LINE,
 };
 use super::transform::transform;
 use super::twiddles::{with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
@@ -162,9 +162,11 @@ impl Convolution<'static> {
         Ok(Convolution { shape, size, len, lent: None, tuning: *tuning })
     }
 
-    /// The `Complex` entries of twiddle tables [`new_in`](Convolution::new_in) requires for `shape`.
+    /// The `Complex` entries of twiddle tables [`new_in`](Convolution::new_in) requires for `shape`:
+    /// `n - 1` roots for a transform of `n` points, and a few to start each table on a 64-byte
+    /// boundary.
     pub fn table_len(shape: Shape) -> Result<usize, FftError> {
-        Ok(plan_shape(shape)?.0.saturating_sub(1))
+        Ok(fft_table_points(plan_shape(shape)?.0))
     }
 
     /// The least supported cyclic length `n >= min` (`o * 2^k` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`).
@@ -213,9 +215,10 @@ impl<'t> Convolution<'t> {
         self.len == 0
     }
 
-    /// The `Complex` entries of scratch a call requires (`2 * n` where `n` is the transform size).
+    /// The `Complex` entries of scratch a call requires: `2 * n` where `n` is the transform size,
+    /// and up to 3 to start them on a 64-byte boundary wherever `scratch` starts.
     pub fn scratch_len(&self) -> usize {
-        2 * self.size
+        complex_scratch_points(self.size)
     }
 
     /// Whether this plan convolves sequences of `x` and `y` points: for cyclic shapes, `x <= n && y <= n`;
@@ -235,7 +238,7 @@ impl<'t> Convolution<'t> {
     }
 
     /// Convolve `x` with itself into `out` (length [`len`](Self::len)), using `scratch` (at least
-    /// [`scratch_len`](Self::scratch_len); only the first half is touched).
+    /// [`scratch_len`](Self::scratch_len); a square touches only the transform size of it).
     pub fn sqr(&self, x: &[Complex], out: &mut [Complex], scratch: &mut [Complex]) {
         assert!(self.takes(x.len(), x.len()), "a convolution of {:?} does not take a square of {}", self.shape, x.len());
         self.run(x, None, out, scratch);
@@ -252,6 +255,7 @@ impl<'t> Convolution<'t> {
             return;
         }
         let n = self.size;
+        let scratch = align_points(scratch);
         with_tables!(self.lent, n, |tw| {
             if self.len == n {
                 convolve_raw(x, y, out, tw, &mut scratch[..n], &self.tuning);

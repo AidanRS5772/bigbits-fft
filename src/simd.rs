@@ -204,6 +204,194 @@ pub(crate) fn unit_root(k: usize, n: usize) -> Complex {
     Complex { re: c, im: -s }
 }
 
+// -----------------------------------------------------------------------------
+// Double-double arithmetic for twiddle tables (pure `core`, error-free transformations)
+// -----------------------------------------------------------------------------
+//
+// Every operation here is an IEEE-754 binary64 `+`, `-`, `*` or `/` (round to nearest, no
+// contraction), so results are bit-identical on every target. `two_sum` and `two_prod` are exact
+// (Knuth; Dekker 1971) away from overflow and underflow, which unit roots and their products never
+// reach.
+
+// `(s, e)` with `s = fl(a + b)` and `a + b = s + e` exactly.
+#[inline(always)]
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+// `two_sum` for `|a| >= |b|` (or `a == 0`).
+#[inline(always)]
+fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    (s, b - (s - a))
+}
+
+// Veltkamp's split: `a = hi + lo` with `hi` and `lo` of at most 26 significant bits.
+const DEKKER_SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+
+// `(p, e)` with `p = fl(a * b)` and `a * b = p + e` exactly (Dekker's product, no FMA needed).
+#[inline(always)]
+pub(crate) fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let (ta, tb) = (DEKKER_SPLIT * a, DEKKER_SPLIT * b);
+    let (ah, bh) = (ta - (ta - a), tb - (tb - b));
+    let (al, bl) = (a - ah, b - bh);
+    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
+/// A double-double `hi + lo` (`hi = fl(hi + lo)`), about 106 significant bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Dd {
+    pub(crate) hi: f64,
+    pub(crate) lo: f64,
+}
+
+impl Dd {
+    pub(crate) const ZERO: Dd = Dd { hi: 0.0, lo: 0.0 };
+    pub(crate) const ONE: Dd = Dd { hi: 1.0, lo: 0.0 };
+
+    #[inline(always)]
+    fn norm(hi: f64, lo: f64) -> Dd {
+        let (hi, lo) = fast_two_sum(hi, lo);
+        Dd { hi, lo }
+    }
+
+    #[inline(always)]
+    pub(crate) fn neg(self) -> Dd {
+        Dd { hi: -self.hi, lo: -self.lo }
+    }
+
+    // Accurate sum (relative error <= 3 * 2^-106 when no cancellation, absolute <= 2^-105 * |a| + |b| otherwise).
+    #[inline(always)]
+    pub(crate) fn add(self, o: Dd) -> Dd {
+        let (s, e) = two_sum(self.hi, o.hi);
+        let (t, f) = two_sum(self.lo, o.lo);
+        let (s, e) = fast_two_sum(s, e + t);
+        Dd::norm(s, e + f)
+    }
+
+    #[inline(always)]
+    pub(crate) fn sub(self, o: Dd) -> Dd {
+        self.add(o.neg())
+    }
+
+    // Product (relative error <= 7 * 2^-106, dropping only `lo * lo`).
+    #[inline(always)]
+    pub(crate) fn mul(self, o: Dd) -> Dd {
+        let (p, e) = two_prod(self.hi, o.hi);
+        Dd::norm(p, e + (self.hi * o.lo + self.lo * o.hi))
+    }
+
+    // Quotient by a nonzero `f64` exact integer (relative error <= 4 * 2^-106).
+    #[inline(always)]
+    fn div_f64(self, d: f64) -> Dd {
+        let q1 = self.hi / d;
+        let (p, e) = two_prod(q1, d);
+        let r = ((self.hi - p) - e) + self.lo;
+        Dd::norm(q1, r / d)
+    }
+}
+
+/// A double-double complex number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DdC {
+    pub(crate) re: Dd,
+    pub(crate) im: Dd,
+}
+
+impl DdC {
+    pub(crate) const ONE: DdC = DdC { re: Dd::ONE, im: Dd::ZERO };
+
+    // Complex product: for unit-modulus factors the absolute error is below `2^-101`.
+    #[inline(always)]
+    pub(crate) fn mul(self, o: DdC) -> DdC {
+        DdC {
+            re: self.re.mul(o.re).sub(self.im.mul(o.im)),
+            im: self.re.mul(o.im).add(self.im.mul(o.re)),
+        }
+    }
+
+    // The nearest `Complex` (each part is `hi`, the rounded value of `hi + lo`).
+    #[inline(always)]
+    pub(crate) fn round(self) -> Complex {
+        Complex { re: self.re.hi, im: self.im.hi }
+    }
+}
+
+// pi/4 as an unevaluated sum of three `f64`s (~160 bits).
+const PI4_DD: Dd = Dd { hi: core::f64::consts::FRAC_PI_4, lo: 3.061_616_997_868_383e-17 };
+const PI4_LO3: f64 = -7.486_924_524_295_849e-34;
+
+// `(sin(2 pi k / n), cos(2 pi k / n))` as double-doubles: absolute error below `2^-100`.
+//
+// The octant reduction is the exact integer one of `sin_cos_turn`; `q = r / n` is formed as a
+// double-double through Dekker's exact remainder; `x = q * pi/4 in [0, pi/4]` carries a three-term
+// pi/4; and the nested Taylor series stop at `x^27 / 27!` (sine) and `x^28 / 28!` (cosine), whose
+// remainders are below `2^-112`. Each of the 14 nested steps adds at most `~2^-103` relative error.
+pub(crate) fn sin_cos_dd(k: usize, n: usize) -> (Dd, Dd) {
+    debug_assert!(n > 0 && (n as u64) < (1u64 << 53));
+    let t = ((if k < n { k } else { k % n }) as u128) << 3;
+    let (oct, rem) = ((t / n as u128) as u32, (t % n as u128) as u64);
+    if rem == 0 && (oct & 1) == 0 {
+        let (s, c) = match oct {
+            0 => (0.0, 1.0),
+            2 => (1.0, 0.0),
+            4 => (0.0, -1.0),
+            _ => (-1.0, 0.0),
+        };
+        return (Dd { hi: s, lo: 0.0 }, Dd { hi: c, lo: 0.0 });
+    }
+    let r = if (oct & 1) == 1 { n as u64 - rem } else { rem };
+    let (rf, nf) = (r as f64, n as f64);
+    let q_hi = rf / nf;
+    let (p, e) = two_prod(q_hi, nf);
+    let q = Dd::norm(q_hi, ((rf - p) - e) / nf);
+    let x = {
+        let m = q.mul(PI4_DD);
+        Dd::norm(m.hi, m.lo + q.hi * PI4_LO3)
+    };
+    let x2 = x.mul(x);
+    let mut s = Dd::ONE;
+    let mut j = 13.0;
+    while j >= 1.0 {
+        s = Dd::ONE.sub(x2.mul(s).div_f64((2.0 * j) * (2.0 * j + 1.0)));
+        j -= 1.0;
+    }
+    let s = x.mul(s);
+    let mut c = Dd::ONE;
+    let mut j = 14.0;
+    while j >= 1.0 {
+        c = Dd::ONE.sub(x2.mul(c).div_f64((2.0 * j - 1.0) * (2.0 * j)));
+        j -= 1.0;
+    }
+    match oct {
+        0 => (s, c),
+        1 => (c, s),
+        2 => (c, s.neg()),
+        3 => (s, c.neg()),
+        4 => (s.neg(), c.neg()),
+        5 => (c.neg(), s.neg()),
+        6 => (c.neg(), s),
+        _ => (s.neg(), c),
+    }
+}
+
+/// `w_n^k` as a double-double complex (absolute error below `2^-100`).
+pub(crate) fn root_dd(k: usize, n: usize) -> DdC {
+    let (s, c) = sin_cos_dd(k, n);
+    DdC { re: c, im: s.neg() }
+}
+
+// Lane-wise `two_sum`.
+#[inline(always)]
+pub(crate) fn two_sum_v<V: Lanes>(a: V, b: V) -> (V, V) {
+    let s = a.vadd(b);
+    let v = s.vsub(a);
+    (s, a.vsub(s.vsub(v)).vadd(b.vsub(v)))
+}
+
 // Maximum SIMD f64 lanes across all supported targets (AVX-512F = 8).
 pub(crate) const MAX_LANES: usize = 8;
 
@@ -247,6 +435,18 @@ pub(crate) trait Lanes: Copy {
     fn fnmadd(self, b: Self, c: Self) -> Self;
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self);
     fn join<const H: usize>(x: Self, y: Self) -> (Self, Self);
+    // Error-free product `(p, e)`: `p = fl(a * b)` and `a * b = p + e` exactly. Dekker's split by
+    // default; a fused `fmadd` where the backend's `fmadd` is a hardware FMA. Both are exact, so
+    // every backend returns the same bits.
+    #[inline(always)]
+    fn two_prod(a: Self, b: Self) -> (Self, Self) {
+        let c = Self::splat(DEKKER_SPLIT);
+        let p = a.vmul(b);
+        let (ta, tb) = (c.vmul(a), c.vmul(b));
+        let (ah, bh) = (ta.vsub(ta.vsub(a)), tb.vsub(tb.vsub(b)));
+        let (al, bl) = (a.vsub(ah), b.vsub(bh));
+        (p, ah.vmul(bh).vsub(p).vadd(ah.vmul(bl)).vadd(al.vmul(bh)).vadd(al.vmul(bl)))
+    }
     // Whether an odd-log2 core fuses its radix-2 top layer and the radix-4 pass under it into one
     // radix-8 pass (8 points and 7 twiddles live at once): on backends with 32 vector registers.
     const TOP_RADIX8: bool = false;
@@ -312,12 +512,13 @@ pub(crate) trait Lanes: Copy {
         false
     }
     #[inline(always)]
-    unsafe fn scale_and_accumulate_4(
+    unsafe fn scale_and_accumulate_4<const CHECK: bool>(
         _coefs: *const f64,
         _out: *mut u64,
         _n_limbs: usize,
         _inv: f64,
         _carry: &mut i64,
+        _dist: &mut f64,
     ) -> bool {
         false
     }
@@ -688,6 +889,12 @@ impl Lanes for Neon {
         // vfmsq_f64(acc, a, b) = acc - a * b.
         unsafe { Neon(core::arch::aarch64::vfmsq_f64(c.0, self.0, b.0)) }
     }
+    // Hardware FMA: `e = fma(a, b, -p)` is exact.
+    #[inline(always)]
+    fn two_prod(a: Self, b: Self) -> (Self, Self) {
+        let p = a.vmul(b);
+        (p, a.fmadd(b, p.vneg()))
+    }
     #[inline(always)]
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
         use core::arch::aarch64::*;
@@ -1032,12 +1239,13 @@ macro_rules! impl_avx2_lanes {
             // 4-limb SIMD scale, magic-bias round to unsigned 52-bit digits (u_k = d_k + 2^51),
             // 4x4 transpose, unbiased (lo: u64, hi: i64) split, and 1-carry-add/limb propagation.
             #[inline(always)]
-            unsafe fn scale_and_accumulate_4(
+            unsafe fn scale_and_accumulate_4<const CHECK: bool>(
                 coefs: *const f64,
                 out: *mut u64,
                 n_limbs: usize,
                 inv_s: f64,
                 carry: &mut i64,
+                dist: &mut f64,
             ) -> bool {
                 use core::arch::x86_64::*;
                 const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
@@ -1054,12 +1262,21 @@ macro_rules! impl_avx2_lanes {
 
                 let mut c = *carry;
                 let mut k = 0;
+                let sign = _mm256_set1_pd(-0.0);
+                let mut dmax = _mm256_setzero_pd();
                 while k < n_limbs {
                     let p = coefs.add(4 * k);
-                    let r0 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p).fmadd(inv, magic).0), mask52);
-                    let r1 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p.add(4)).fmadd(inv, magic).0), mask52);
-                    let r2 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p.add(8)).fmadd(inv, magic).0), mask52);
-                    let r3 = _mm256_and_si256(_mm256_castpd_si256(Self::load(p.add(12)).fmadd(inv, magic).0), mask52);
+                    let (x0, x1, x2, x3) = (Self::load(p), Self::load(p.add(4)), Self::load(p.add(8)), Self::load(p.add(12)));
+                    let (v0, v1, v2, v3) = (x0.fmadd(inv, magic), x1.fmadd(inv, magic), x2.fmadd(inv, magic), x3.fmadd(inv, magic));
+                    if CHECK {
+                        // `|x / scale - n|`: the scaled value against the integer it rounded to.
+                        let d = |x: Self, v: Self| _mm256_andnot_pd(sign, x.vmul(inv).vsub(v.vsub(magic)).0);
+                        dmax = _mm256_max_pd(_mm256_max_pd(dmax, _mm256_max_pd(d(x0, v0), d(x1, v1))), _mm256_max_pd(d(x2, v2), d(x3, v3)));
+                    }
+                    let r0 = _mm256_and_si256(_mm256_castpd_si256(v0.0), mask52);
+                    let r1 = _mm256_and_si256(_mm256_castpd_si256(v1.0), mask52);
+                    let r2 = _mm256_and_si256(_mm256_castpd_si256(v2.0), mask52);
+                    let r3 = _mm256_and_si256(_mm256_castpd_si256(v3.0), mask52);
 
                     let t0 = _mm256_unpacklo_epi64(r0, r1);
                     let t1 = _mm256_unpackhi_epi64(r0, r1);
@@ -1105,6 +1322,11 @@ macro_rules! impl_avx2_lanes {
                     k += 4;
                 }
                 *carry = c;
+                if CHECK {
+                    let mut lanes = [0.0f64; 4];
+                    _mm256_storeu_pd(lanes.as_mut_ptr(), dmax);
+                    *dist = lanes.iter().fold(*dist, |m, &x| m.max(x));
+                }
                 true
             }
         }
@@ -1140,6 +1362,12 @@ macro_rules! impl_avx2_fma {
         #[inline(always)]
         fn fnmadd(self, b: Self, c: Self) -> Self {
             unsafe { $name(core::arch::x86_64::_mm256_fnmadd_pd(self.0, b.0, c.0)) }
+        }
+        // Hardware FMA: `e = fma(a, b, -p)` is exact.
+        #[inline(always)]
+        fn two_prod(a: Self, b: Self) -> (Self, Self) {
+            let p = a.vmul(b);
+            (p, a.fmadd(b, p.vneg()))
         }
         // Interleaved AoS radix-2 top layer using single 32-byte twiddle loads (zero split loads).
         #[inline(always)]
@@ -1926,6 +2154,12 @@ impl Lanes for Avx512 {
     fn fnmadd(self, b: Self, c: Self) -> Self {
         unsafe { Avx512(core::arch::x86_64::_mm512_fnmadd_pd(self.0, b.0, c.0)) }
     }
+    // Hardware FMA: `e = fma(a, b, -p)` is exact.
+    #[inline(always)]
+    fn two_prod(a: Self, b: Self) -> (Self, Self) {
+        let p = a.vmul(b);
+        (p, a.fmadd(b, p.vneg()))
+    }
     #[inline(always)]
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
         use core::arch::x86_64::*;
@@ -1999,6 +2233,29 @@ macro_rules! by_arch {
     };
 }
 pub(crate) use by_arch;
+
+// Every lent working buffer and twiddle table starts on an `ALIGN`-byte boundary (a cache line and
+// the widest vector): an unaligned start splits vector loads across cache lines, which costs a
+// product 10-20%. Plans take at most `ALIGN_WORDS` `u64` words, or `ALIGN_POINTS` `Complex`
+// points, more than their data so that any start the caller lends reaches one.
+pub(crate) const ALIGN: usize = 64;
+pub(crate) const ALIGN_WORDS: usize = ALIGN / 8 - 1;
+pub(crate) const ALIGN_POINTS: usize = ALIGN / 16 - 1;
+
+// `words` from its first `ALIGN`-byte boundary (skipping at most `ALIGN_WORDS`).
+#[inline(always)]
+pub(crate) fn align_words(words: &mut [u64]) -> &mut [u64] {
+    let skip = ((words.as_ptr() as usize).wrapping_neg() % ALIGN / 8).min(words.len());
+    &mut words[skip..]
+}
+
+// `points` from its first `ALIGN`-byte boundary (skipping at most `ALIGN_POINTS`), or from 8 bytes
+// before it when `points` starts 8 bytes off a 16-byte boundary.
+#[inline(always)]
+pub(crate) fn align_points(points: &mut [Complex]) -> &mut [Complex] {
+    let skip = ((points.as_ptr() as usize).wrapping_neg() % ALIGN / 16).min(points.len());
+    &mut points[skip..]
+}
 
 #[inline(always)]
 pub(crate) fn as_complex_mut(words: &mut [u64]) -> &mut [Complex] {

@@ -101,7 +101,9 @@ fn bench_convolution(c: &mut Criterion) {
 fn bench_product(c: &mut Criterion) {
     let mut group = c.benchmark_group("product_limbs");
     let t = Tuning::default();
-    for n in [256usize, 1024, 4096, 16_384, 32_768, 65_533] {
+    // Up to the largest square `Product` guarantees exact (4096 limbs), then checked squares (each
+    // call proves its own product) up to 15,809 limbs; past them, use an NTT.
+    for n in [256usize, 1024, 2048, 4096, 8192, 15_809] {
         let a = make_limbs(n, 1);
         let b_in = make_limbs(n, 2);
         let prod = Product::new(n, n, &t).unwrap();
@@ -109,17 +111,32 @@ fn bench_product(c: &mut Criterion) {
         let mut scr = vec![0u64; prod.scratch_len()];
         group.bench_with_input(BenchmarkId::new("mul", n), &n, |b, _| {
             b.iter(|| {
-                prod.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut scr);
+                prod.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut scr).unwrap();
             });
         });
         group.bench_with_input(BenchmarkId::new("sqr", n), &n, |b, _| {
             b.iter(|| {
-                prod.sqr(black_box(&a), black_box(&mut out), &mut scr);
+                prod.sqr(black_box(&a), black_box(&mut out), &mut scr).unwrap();
             });
         });
     }
     group.finish();
 }
 
-criterion_group!(benches, bench_complex_fft, bench_convolution, bench_product);
+// Lent table builds (`new_in`): the one-time cost of the near-correctly-rounded twiddles.
+fn bench_product_tables(c: &mut Criterion) {
+    let mut group = c.benchmark_group("product_tables");
+    let t = Tuning::default();
+    for n in [256usize, 1024, 4096] {
+        let mut tables = vec![0u64; Product::table_len(n, n, &t).unwrap()];
+        group.bench_with_input(BenchmarkId::new("new_in", n), &n, |b, &n| {
+            b.iter(|| {
+                black_box(Product::new_in(n, n, black_box(&mut tables), &t).unwrap());
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_complex_fft, bench_convolution, bench_product, bench_product_tables);
 criterion_main!(benches);
