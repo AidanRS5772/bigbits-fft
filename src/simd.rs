@@ -134,11 +134,119 @@ pub(crate) fn round_ties_even(x: f64) -> f64 {
     f64::from_bits(sign | out)
 }
 
+// Pure-core directed-upward arithmetic and classification helpers for `bound.rs` (`no_std`).
+
+/// Rigorous upper bound on `a + b` for non-negative `a, b` (`+Inf` on non-finite/negative).
+#[inline(always)]
+pub(crate) fn up_add(a: f64, b: f64) -> f64 {
+    if !(a >= 0.0 && b >= 0.0 && a.is_finite() && b.is_finite()) {
+        return f64::INFINITY;
+    }
+    let s = a + b;
+    if !s.is_finite() {
+        return f64::INFINITY;
+    }
+    if s == 0.0 { 0.0 } else { f64::from_bits(s.to_bits() + 1) }
+}
+
+/// Rigorous upper bound on `a * b` for non-negative `a, b` (`+Inf` on non-finite/negative).
+#[inline(always)]
+pub(crate) fn up_mul(a: f64, b: f64) -> f64 {
+    if !(a >= 0.0 && b >= 0.0 && a.is_finite() && b.is_finite()) {
+        return f64::INFINITY;
+    }
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    let p = a * b;
+    if !p.is_finite() {
+        return f64::INFINITY;
+    }
+    // Even if `p` underflowed to `+0.0`, `to_bits() + 1 == 1` (`2^-1074 >= exact a * b`).
+    f64::from_bits(p.to_bits() + 1)
+}
+
+/// Rigorous upper bound on `a / b` for `a >= 0, b > 0` (`+Inf` on non-finite/invalid).
+#[inline(always)]
+pub(crate) fn up_div(a: f64, b: f64) -> f64 {
+    if !(a >= 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
+        return f64::INFINITY;
+    }
+    if a == 0.0 {
+        return 0.0;
+    }
+    let q = a / b;
+    if !q.is_finite() {
+        return f64::INFINITY;
+    }
+    f64::from_bits(q.to_bits() + 1)
+}
+
+/// Pure-`core` rigorous upper bound on `sqrt(x)` for non-negative `x`, certified via exact
+/// Dekker `two_prod(r, r) >= x` (within 1 ULP for every positive finite `f64`).
+pub(crate) fn up_sqrt(x: f64) -> f64 {
+    if !(x >= 0.0 && x.is_finite()) {
+        return f64::INFINITY;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    // Keep `r` inside `[2^-450, 2^450]` so `two_prod(r, r)` never overflows or underflows.
+    const LO_THRESH: f64 = f64::from_bits((1023 - 900) << 52);
+    const HI_THRESH: f64 = f64::from_bits((1023 + 900) << 52);
+    const UP_256: f64 = f64::from_bits((1023 + 256) << 52);
+    const DN_256: f64 = f64::from_bits((1023 - 256) << 52);
+    const UP_128: f64 = f64::from_bits((1023 + 128) << 52);
+    const DN_128: f64 = f64::from_bits((1023 - 128) << 52);
+    let (y, unscale) = if x < LO_THRESH {
+        (x * UP_256, DN_128)
+    } else if x > HI_THRESH {
+        (x * DN_256, UP_128)
+    } else {
+        (x, 1.0)
+    };
+    let mut r = f64::from_bits((y.to_bits() >> 1) + (1023u64 << 51));
+    for _ in 0..6 {
+        r = 0.5 * (r + y / r);
+    }
+    loop {
+        let (p, e) = two_prod(r, r);
+        if p > y || (p == y && e >= 0.0) {
+            return r * unscale;
+        }
+        r = f64::from_bits(r.to_bits() + 1);
+    }
+}
+
+/// Whether `x` is a finite exact integer in `f64`.
+#[inline(always)]
+pub(crate) fn is_exact_int(x: f64) -> bool {
+    x.is_finite() && x == round_ties_even(x)
+}
+
+/// Whether multiplying by `x` is exact (zero or an exact signed power of two).
+#[inline(always)]
+pub(crate) fn is_exact_pow2(x: f64) -> bool {
+    if x == 0.0 {
+        return true;
+    }
+    if !x.is_finite() {
+        return false;
+    }
+    let abs = abs_f64(x).to_bits();
+    let exp = abs >> 52;
+    let frac = abs & ((1u64 << 52) - 1);
+    if exp == 0 { frac.is_power_of_two() } else { frac == 0 }
+}
+
 // High/low split of pi/4 (~106 bits).
+#[cfg(test)]
 const FRAC_PI_4_HI: f64 = core::f64::consts::FRAC_PI_4;
+#[cfg(test)]
 const FRAC_PI_4_LO: f64 = 3.061_616_997_868_383e-17;
 
 // Octant-reduced (sin(2 pi k / n), cos(2 pi k / n)) in `core`: exact on axes, <= 1 ULP elsewhere.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn sin_cos_turn(k: usize, n: usize) -> (f64, f64) {
     debug_assert!(n > 0);
@@ -198,6 +306,7 @@ pub(crate) fn sin_cos_turn(k: usize, n: usize) -> (f64, f64) {
 }
 
 /// Forward primitive root power `w_n^k = e^(-2 pi i k / n) = cos(2 pi k / n) - i sin(2 pi k / n)`.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn unit_root(k: usize, n: usize) -> Complex {
     let (s, c) = sin_cos_turn(k, n);
@@ -431,6 +540,9 @@ pub(crate) trait Lanes: Copy {
     fn vsub(self, rhs: Self) -> Self;
     fn vmul(self, rhs: Self) -> Self;
     fn vneg(self) -> Self;
+    fn vabs(self) -> Self;
+    fn vmax(self, rhs: Self) -> Self;
+    fn vround(self) -> Self;
     fn fmadd(self, b: Self, c: Self) -> Self;
     fn fnmadd(self, b: Self, c: Self) -> Self;
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self);
@@ -800,6 +912,18 @@ impl Lanes for f64 {
         -self
     }
     #[inline(always)]
+    fn vabs(self) -> Self {
+        abs_f64(self)
+    }
+    #[inline(always)]
+    fn vmax(self, rhs: Self) -> Self {
+        self.max(rhs)
+    }
+    #[inline(always)]
+    fn vround(self) -> Self {
+        round_ties_even(self)
+    }
+    #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
         self * b + c
     }
@@ -878,6 +1002,18 @@ impl Lanes for Neon {
     #[inline(always)]
     fn vneg(self) -> Self {
         unsafe { Neon(core::arch::aarch64::vnegq_f64(self.0)) }
+    }
+    #[inline(always)]
+    fn vabs(self) -> Self {
+        unsafe { Neon(core::arch::aarch64::vabsq_f64(self.0)) }
+    }
+    #[inline(always)]
+    fn vmax(self, rhs: Self) -> Self {
+        unsafe { Neon(core::arch::aarch64::vmaxq_f64(self.0, rhs.0)) }
+    }
+    #[inline(always)]
+    fn vround(self) -> Self {
+        unsafe { Neon(core::arch::aarch64::vrndnq_f64(self.0)) }
     }
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
@@ -1020,6 +1156,18 @@ impl Lanes for Wasm {
         Wasm(core::arch::wasm32::f64x2_neg(self.0))
     }
     #[inline(always)]
+    fn vabs(self) -> Self {
+        Wasm(core::arch::wasm32::f64x2_abs(self.0))
+    }
+    #[inline(always)]
+    fn vmax(self, rhs: Self) -> Self {
+        Wasm(core::arch::wasm32::f64x2_pmax(self.0, rhs.0))
+    }
+    #[inline(always)]
+    fn vround(self) -> Self {
+        Wasm(core::arch::wasm32::f64x2_nearest(self.0))
+    }
+    #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
         self.vmul(b).vadd(c)
     }
@@ -1159,6 +1307,20 @@ macro_rules! impl_avx2_lanes {
             fn vneg(self) -> Self {
                 use core::arch::x86_64::*;
                 unsafe { $name(_mm256_xor_pd(self.0, _mm256_set1_pd(-0.0))) }
+            }
+            #[inline(always)]
+            fn vabs(self) -> Self {
+                use core::arch::x86_64::*;
+                unsafe { $name(_mm256_andnot_pd(_mm256_set1_pd(-0.0), self.0)) }
+            }
+            #[inline(always)]
+            fn vmax(self, rhs: Self) -> Self {
+                unsafe { $name(core::arch::x86_64::_mm256_max_pd(self.0, rhs.0)) }
+            }
+            #[inline(always)]
+            fn vround(self) -> Self {
+                use core::arch::x86_64::*;
+                unsafe { $name(_mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(self.0)) }
             }
             impl_avx2_fma!($name, $fma);
             // Under lane order [0, 2, 1, 3], H=2 is in-lane unpack and H=1 is permute2f128; both
@@ -2145,6 +2307,24 @@ impl Lanes for Avx512 {
             let sign = _mm512_set1_epi64(i64::MIN);
             Avx512(_mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(self.0), sign)))
         }
+    }
+    #[inline(always)]
+    fn vabs(self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            // Integer-domain mask (AVX-512F lacks _mm512_andnot_pd without DQ).
+            let mask = _mm512_set1_epi64(i64::MAX);
+            Avx512(_mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(self.0), mask)))
+        }
+    }
+    #[inline(always)]
+    fn vmax(self, rhs: Self) -> Self {
+        unsafe { Avx512(core::arch::x86_64::_mm512_max_pd(self.0, rhs.0)) }
+    }
+    #[inline(always)]
+    fn vround(self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe { Avx512(_mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(self.0)) }
     }
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {

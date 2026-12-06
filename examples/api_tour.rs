@@ -92,7 +92,7 @@ fn convolutions() -> Result<(), FftError> {
 fn batch() -> Result<(), FftError> {
     let (x, y, z) = (cvec(120, 5), cvec(100, 6), cvec(80, 7));
     let len = 250;
-    let plan = SpectrumPlan::new(len, &Tuning::default())?;
+    let plan = SpectrumPlan::new(Shape::Span { len }, &Tuning::default())?;
     let w = plan.spectrum_len();
     let mut store = vec![Complex::ZERO; 4 * w];
     let mut parts = store.chunks_exact_mut(w);
@@ -103,8 +103,10 @@ fn batch() -> Result<(), FftError> {
     );
     let mut out_s = plan.zeroed(parts.next().unwrap());
     out_s.mul_add(&sx, &sy);
-    out_s.mul_add_shifted(&sz, &sz, 10, 2.5, Sign::Minus);
+    out_s.sqr_add_shifted(&sz, 10, 2.5, Sign::Minus);
     out_s.mul_add(&sy, &sz);
+    out_s.add_shifted(&sx, 3, 1.5, Sign::Plus);
+    let bound = out_s.error_bound();
     let mut out = vec![Complex::ZERO; len];
     plan.invert(out_s, &mut out);
 
@@ -118,8 +120,43 @@ fn batch() -> Result<(), FftError> {
     for (k, c) in naive_conv(&y, &z, None).into_iter().enumerate() {
         want[k] += c;
     }
-    assert!(rel_err(&out, &want) < 1e-11);
-    println!("SpectrumPlan: batch of three shifted/scaled signed terms");
+    for (k, &c) in x.iter().enumerate() {
+        want[k + 3] += c.scale(1.5);
+    }
+    let max_diff = out
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| ((a.re - b.re).powi(2) + (a.im - b.im).powi(2)).sqrt())
+        .fold(0.0f64, f64::max);
+    assert!(rel_err(&out, &want) < 1e-11 && max_diff <= bound);
+
+    // Exact integer spectrum inversion (`forward_i64` + `invert_i64`) on a cyclic plan.
+    let cn = SpectrumPlan::cyclic_len(16)?;
+    let cyc = SpectrumPlan::new(Shape::Cyclic { n: cn }, &Tuning::default())?;
+    let cw = cyc.spectrum_len();
+    let (mut c0, mut c1, mut c2) = (vec![Complex::ZERO; cw], vec![Complex::ZERO; cw], vec![Complex::ZERO; cw]);
+    let xi = [1i64, -2, 3, 4];
+    let yi = [5i64, 6, -7];
+    let (sxi, syi) = (cyc.forward_i64(&xi, &mut c0), cyc.forward_i64(&yi, &mut c1));
+    let mut csum = cyc.zeroed(&mut c2);
+    csum.mul_add(&sxi, &syi);
+    csum.sqr_add_shifted(&syi, 2, 2.0, Sign::Minus);
+    assert!(csum.is_exact_int() && csum.is_exact_real() && csum.error_bound() < 0.5);
+    let mut exact_out = vec![0i64; cn];
+    cyc.invert_i64(csum, &mut exact_out)?;
+    let mut exact_want = vec![0i64; cn];
+    for (i, &a) in xi.iter().enumerate() {
+        for (j, &b) in yi.iter().enumerate() {
+            exact_want[(i + j) % cn] += a * b;
+        }
+    }
+    for (i, &a) in yi.iter().enumerate() {
+        for (j, &b) in yi.iter().enumerate() {
+            exact_want[(i + j + 2) % cn] -= 2 * a * b;
+        }
+    }
+    assert_eq!(exact_out, exact_want);
+    println!("SpectrumPlan: batch of shifted/scaled terms + exact cyclic i64 spectrum");
     Ok(())
 }
 
@@ -139,7 +176,7 @@ fn products_of_spectra() -> Result<(), FftError> {
     }
     let (x, y) = (cvec(30, 8), cvec(20, 9));
     let len = 2 * (x.len() + y.len() - 1) - 1;
-    let plan = SpectrumPlan::new(len, &Tuning::default())?;
+    let plan = SpectrumPlan::new(Shape::Span { len }, &Tuning::default())?;
     let w = plan.spectrum_len();
     let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
     let mut out = vec![Complex::ZERO; len];
@@ -167,13 +204,13 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), FftError> {
     conv.mul(&cx, &cy, &mut cout, &mut vec![Complex::ZERO; conv.scratch_len()]);
     assert!(rel_err(&cout, &naive_conv(&cx, &cy, None)) < 1e-11);
 
-    let len = cx.len() + cy.len() - 1;
-    let mut stw = vec![Complex::ZERO; SpectrumPlan::table_len(len)?];
-    let plan = SpectrumPlan::new_in(len, &mut stw, &t)?;
+    let s_shape = Shape::Linear { a: cx.len(), b: cy.len() };
+    let mut stw = vec![Complex::ZERO; SpectrumPlan::table_len(s_shape)?];
+    let plan = SpectrumPlan::new_in(s_shape, &mut stw, &t)?;
     let (mut sa, mut sb) = (vec![Complex::ZERO; plan.spectrum_len()], vec![Complex::ZERO; plan.spectrum_len()]);
     let mut sp = plan.forward(&cx, &mut sa);
     sp.mul_assign(&plan.forward(&cy, &mut sb));
-    let mut sout = vec![Complex::ZERO; len];
+    let mut sout = vec![Complex::ZERO; plan.len()];
     plan.invert(sp, &mut sout);
     assert!(rel_err(&sout, &cout) < 1e-13);
     println!("Lent tables: Product, Convolution, and SpectrumPlan");
@@ -211,7 +248,7 @@ fn on_the_stack<const N: usize>() -> Result<(), FftError> {
 fn middle_product() -> Result<(), FftError> {
     let s = 100;
     let (long, short) = (cvec(2 * s - 1, 12), cvec(s, 13));
-    let plan = SpectrumPlan::new(2 * s + 1, &Tuning::default())?;
+    let plan = SpectrumPlan::new(Shape::Span { len: 2 * s + 1 }, &Tuning::default())?;
     let w = plan.spectrum_len();
     let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
     let mut p = plan.forward(&long, &mut a);

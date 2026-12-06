@@ -2,7 +2,8 @@
 
 use super::simd::{align_points, by_arch, cmul, csqr, Complex, Lanes};
 use super::size::{
-    complex_scratch_points, fft_table_points, find_fft_size, size_parts, FftError, COMPLEX_SCRATCH_LINE, COMPLEX_TABLE_LINE,
+    complex_scratch_points, fft_table_points, find_fft_size, plan_shape, FftError, Shape, COMPLEX_SCRATCH_LINE,
+    COMPLEX_TABLE_LINE,
 };
 use super::transform::transform;
 use super::twiddles::{with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
@@ -26,7 +27,12 @@ unsafe fn pointwise_on<V: Lanes, const SCALE: bool, const SQR: bool>(a: &mut [Co
     }
     while i < len {
         let x = *ap.add(i);
-        let p = if SQR { x * x } else { x * *bp.add(i) };
+        let p = if SQR {
+            let (re, im) = csqr::<f64>((x.re, x.im));
+            Complex { re, im }
+        } else {
+            x * *bp.add(i)
+        };
         *ap.add(i) = if SCALE { p.scale(scale) } else { p };
         i += 1;
     }
@@ -86,29 +92,6 @@ fn convolve_raw(
     transform::<FftBackward>(res, tw, tuning);
 }
 
-/// What a complex convolution is of, and so how many coefficients it produces.
-///
-/// ```
-/// use bigbits_fft::{Convolution, Shape, Tuning};
-///
-/// let t = Tuning::default();
-/// assert_eq!(Convolution::new(Shape::Linear { a: 5, b: 3 }, &t)?.len(), 7);
-/// assert_eq!(Convolution::new(Shape::Linear { a: 0, b: 3 }, &t)?.len(), 0);
-/// assert_eq!(Convolution::new(Shape::Cyclic { n: 12 }, &t)?.len(), 12);
-/// # Ok::<(), bigbits_fft::FftError>(())
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shape {
-    /// Linear convolution of sequences of `a` and `b` points: `a + b - 1` coefficients (none where
-    /// either is empty), coefficient `k` = sum of `x[i] * y[j]` over `i + j = k`.
-    Linear { a: usize, b: usize },
-    /// Cyclic convolution mod `z^n - 1` of sequences of at most `n` points: `n` coefficients,
-    /// coefficient `k` = sum of `x[i] * y[j]` over `i + j = k (mod n)`. `n` must be a supported
-    /// transform size (`o * 2^k` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`; [`Convolution::cyclic_len`] gives
-    /// the least at or above a length).
-    Cyclic { n: usize },
-}
-
 /// A linear or cyclic convolution of two [`Complex`] sequences (or of one with itself) via
 /// double-precision FFTs.
 ///
@@ -135,22 +118,6 @@ pub struct Convolution<'t> {
     len: usize,
     lent: Option<SliceFftTwiddles<'t>>,
     tuning: Tuning,
-}
-
-fn plan_shape(shape: Shape) -> Result<(usize, usize), FftError> {
-    match shape {
-        Shape::Linear { a, b } => {
-            if a == 0 || b == 0 {
-                return Ok((0, 0));
-            }
-            let len = a.checked_add(b).map(|s| s - 1).ok_or(FftError::TooLarge { len: usize::MAX })?;
-            let size = find_fft_size(len).ok_or(FftError::TooLarge { len })?;
-            Ok((size, len))
-        }
-        Shape::Cyclic { n } => {
-            if size_parts(n).is_some() { Ok((n, n)) } else { Err(FftError::NotASize { n }) }
-        }
-    }
 }
 
 impl Convolution<'static> {
@@ -225,7 +192,7 @@ impl<'t> Convolution<'t> {
     /// for linear shapes, empty sequences or any pair with `x + y - 1 <= self.len()`.
     pub fn takes(&self, x: usize, y: usize) -> bool {
         match self.shape {
-            Shape::Linear { .. } => x == 0 || y == 0 || x.saturating_add(y) - 1 <= self.len,
+            Shape::Linear { .. } | Shape::Span { .. } => x == 0 || y == 0 || x.saturating_add(y) - 1 <= self.len,
             Shape::Cyclic { n } => x <= n && y <= n,
         }
     }

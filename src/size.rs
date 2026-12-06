@@ -27,6 +27,11 @@ pub enum FftError {
     /// the per-call check could not prove exact: their digits are too large. The output holds no
     /// product. Multiply these operands with an NTT instead.
     Unproven { len_a: usize, len_b: usize },
+    /// An exact spectrum inversion of `len` coefficients could not be proven exact: its error
+    /// bound (with any measured rounding distance) reached 1, an integer value exceeded exact
+    /// `f64` integer precision, or a non-integer, non-real (for `invert_i64`), or non-finite
+    /// operand/scale entered the spectrum. The output holds no verified result.
+    UnprovenSpectrum { len: usize },
 }
 
 impl core::fmt::Display for FftError {
@@ -45,11 +50,67 @@ impl core::fmt::Display for FftError {
                 f,
                 "a product of {len_a} and {len_b} limbs could not be proven exact for these operands; use an NTT"
             ),
+            FftError::UnprovenSpectrum { len } => write!(
+                f,
+                "an exact spectrum inversion of {len} coefficients could not be proven exact; use an NTT"
+            ),
         }
     }
 }
 
 impl core::error::Error for FftError {}
+
+/// What a complex convolution or spectrum plan spans, and so how many coefficients it produces.
+///
+/// ```
+/// use bigbits_fft::{Convolution, Shape, SpectrumPlan, Tuning};
+///
+/// let t = Tuning::default();
+/// assert_eq!(Convolution::new(Shape::Linear { a: 5, b: 3 }, &t)?.len(), 7);
+/// assert_eq!(Convolution::new(Shape::Linear { a: 0, b: 3 }, &t)?.len(), 0);
+/// assert_eq!(SpectrumPlan::new(Shape::Span { len: 10 }, &t)?.len(), 10);
+/// assert_eq!(SpectrumPlan::new(Shape::Cyclic { n: 12 }, &t)?.len(), 12);
+/// # Ok::<(), bigbits_fft::FftError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Linear convolution/spectrum of sequences of `a` and `b` points: `a + b - 1` coefficients
+    /// (none where either is empty), coefficient `k` = sum of `x[i] * y[j]` over `i + j = k`.
+    Linear { a: usize, b: usize },
+    /// Linear spectrum/convolution spanning `len` coefficients (0 when `len == 0`), for batches of
+    /// shifted/scaled sums, chained products, or middle products.
+    Span { len: usize },
+    /// Cyclic convolution/spectrum mod `z^n - 1` of sequences of at most `n` points: `n`
+    /// coefficients, coefficient `k` = sum of `x[i] * y[j]` over `i + j = k (mod n)`. `n` must be
+    /// a supported transform size (`o * 2^k` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`;
+    /// [`Convolution::cyclic_len`] and [`SpectrumPlan::cyclic_len`](crate::SpectrumPlan::cyclic_len)
+    /// give the least at or above a length).
+    Cyclic { n: usize },
+}
+
+// Validate `shape` and return `(transform_size, output_len)` (both `0` for an empty linear shape).
+pub(crate) fn plan_shape(shape: Shape) -> Result<(usize, usize), FftError> {
+    match shape {
+        Shape::Linear { a, b } => {
+            if a == 0 || b == 0 {
+                return Ok((0, 0));
+            }
+            let len = a.checked_add(b).map(|s| s - 1).ok_or(FftError::TooLarge { len: usize::MAX })?;
+            let size = find_fft_size(len).ok_or(FftError::TooLarge { len })?;
+            Ok((size, len))
+        }
+        Shape::Span { len } => {
+            if len == 0 {
+                return Ok((0, 0));
+            }
+            let size = find_fft_size(len).ok_or(FftError::TooLarge { len })?;
+            Ok((size, len))
+        }
+        Shape::Cyclic { n } => {
+            if size_parts(n).is_some() { Ok((n, n)) } else { Err(FftError::NotASize { n }) }
+        }
+    }
+}
 
 // Valid transform size's `(odd_part_index, twos)`, or `None`.
 pub(crate) const fn size_parts(size: usize) -> Option<(usize, usize)> {
@@ -145,7 +206,7 @@ pub(crate) const fn complex_scratch_points(n: usize) -> usize {
     if n == 0 { 0 } else { n.saturating_mul(2).saturating_add(ALIGN_POINTS) }
 }
 pub(crate) const fn spectrum_points(n: usize) -> usize {
-    n.saturating_add(ALIGN_POINTS)
+    if n == 0 { 0 } else { n.saturating_add(ALIGN_POINTS) }
 }
 
 // Compile-time proved linear buffer bounds `(slope_in_L, extra)`.

@@ -422,60 +422,61 @@
                     <td><code>Product</code></td>
                     <td><code>tables</code></td>
                     <td><code>u64</code></td>
-                    <td><code>2 * ((m - 1) + recombine_tw_len(m))</code></td>
+                    <td><code>2 * (fft_table_points(m) + 3 + recombine_tw_len(m)) + 7</code></td>
                     <td><code>TABLE_SLOPE</code>, <code>TABLE_EXTRA</code></td>
-                    <td class="num-col"><code>14 N + 0</code></td>
+                    <td class="num-col"><code>14 N + 49</code></td>
                   </tr>
                   <tr>
                     <td><code>Product</code></td>
                     <td><code>scratch</code></td>
                     <td><code>u64</code></td>
-                    <td><code>2 * digits</code> (= <code>2 * m</code> Complex)</td>
+                    <td><code>2 * digits + 7</code> (64B aligned)</td>
                     <td><code>SCRATCH_SLOPE</code>, <code>SCRATCH_EXTRA</code></td>
-                    <td class="num-col"><code>20 N + 0</code></td>
+                    <td class="num-col"><code>20 N + 7</code></td>
                   </tr>
                   <tr>
                     <td><code>Convolution</code></td>
                     <td><code>tables</code></td>
                     <td><code>Complex</code></td>
-                    <td><code>size.saturating_sub(1)</code></td>
+                    <td><code>(size - 1) + 18</code> (64B per sub-table)</td>
                     <td><code>TABLE_SLOPE</code>, <code>TABLE_EXTRA</code></td>
-                    <td class="num-col"><code>4 N + 0</code></td>
+                    <td class="num-col"><code>4 N + 18</code></td>
                   </tr>
                   <tr>
                     <td><code>Convolution</code></td>
                     <td><code>scratch</code></td>
                     <td><code>Complex</code></td>
-                    <td><code>2 * size</code></td>
+                    <td><code>2 * size + 3</code> (64B aligned)</td>
                     <td><code>SCRATCH_SLOPE</code>, <code>SCRATCH_EXTRA</code></td>
-                    <td class="num-col"><code>6 N + 0</code></td>
+                    <td class="num-col"><code>6 N + 3</code></td>
                   </tr>
                   <tr>
                     <td><code>SpectrumPlan</code></td>
                     <td><code>tables</code></td>
                     <td><code>Complex</code></td>
-                    <td><code>size.saturating_sub(1)</code></td>
+                    <td><code>(size - 1) + 18</code> (64B per sub-table)</td>
                     <td><code>TABLE_SLOPE</code>, <code>TABLE_EXTRA</code></td>
-                    <td class="num-col"><code>4 N + 0</code></td>
+                    <td class="num-col"><code>4 N + 18</code></td>
                   </tr>
                   <tr>
                     <td><code>SpectrumPlan</code></td>
                     <td><code>spectrum</code></td>
                     <td><code>Complex</code></td>
-                    <td><code>size</code> (at least 1 when <code>min_len == 0</code>)</td>
+                    <td><code>size + 3</code> (0 when empty; 64B aligned)</td>
                     <td><code>SPECTRUM_SLOPE</code>, <code>SPECTRUM_EXTRA</code></td>
-                    <td class="num-col"><code>4 N + 1</code></td>
+                    <td class="num-col"><code>4 N + 4</code></td>
                   </tr>
                 </tbody>
               </table>
             </div>
             <p style="margin:12px 0 0;font-size:13px;color:var(--text-muted);">
               <strong>Why are every <code>*_SLOPE</code> constants even?</strong> The internal proof checks
-              <code>L = len_a + len_b</code> (or cyclic <code>n</code>) with half-slopes
-              <code>COMPLEX_TABLE_LINE = (2, 0)</code>, <code>COMPLEX_SCRATCH_LINE = (3, 0)</code>,
-              <code>COMPLEX_SPECTRUM_LINE = (2, 1)</code>, <code>PRODUCT_TABLE_LINE = (7, 0)</code>,
-              <code>PRODUCT_SCRATCH_LINE = (10, 0)</code>, then doubles them for equal-length <code>N &times; N</code>
-              operands so <code>SLOPE * (a + b) / 2 + EXTRA</code> works cleanly for asymmetric shapes too.
+              <code>L = len_a + len_b</code> (or <code>Shape::Span</code> / <code>Shape::Cyclic</code> length) with
+              half-slopes <code>COMPLEX_TABLE_LINE = (2, 18)</code>, <code>COMPLEX_SCRATCH_LINE = (3, 3)</code>,
+              <code>COMPLEX_SPECTRUM_LINE = (2, 4)</code>, <code>PRODUCT_TABLE_LINE = (7, 49)</code>,
+              <code>PRODUCT_SCRATCH_LINE = (10, 7)</code> (covering 64-byte alignment slack), then doubles them for
+              equal-length <code>N &times; N</code> operands so <code>SLOPE * (a + b) / 2 + EXTRA</code> works cleanly
+              for asymmetric shapes too.
             </p>
           </div>
         </section>
@@ -722,24 +723,27 @@ out[idx] = total <span class="kw">as</span> u64;  carry = total &gt;&gt; <span c
 w<sub>n</sub><sup>d&middot;k</sup> = w<sub>run</sub><sup>d&middot;rev_r(l)</sup>  &times;  w<sub>n</sub><sup>d&middot;(odd&middot;rev_{t-r}(h) + r_b)</sup>
          &lfloor;__ cached in stack t_run[run] __&rfloor;   &lfloor;__ 1 scalar base per run __&rfloor;</code></pre>
                 <p style="font-size:13px;color:var(--text-muted);margin-top:10px;">
-                  <code>add_shifted_with_buf_on</code> builds <code>t_run</code> on the stack (size <code>twist_run</code>,
-                  default 256, max 1024) using 16-entry anchored SIMD stepping, pre-deinterleaves it into
-                  <code>[re[0..V::N], im[0..V::N]]</code> blocks so inner loads take zero shuffles, and multiplies
-                  every run by a single splatted <code>base = unit_root(d * k_base, n).scale(signed_scale)</code>.
+                  <code>fill_twist_run_dd</code> builds <code>t_run</code> on the stack (size <code>twist_run</code>,
+                  default 256, max 1024) from bit-doubled compensated double-double <code>root_dd</code> products
+                  (each within <code>BETA</code>, bit-identical across backends), pre-deinterleaves it into
+                  <code>[re[0..V::N], im[0..V::N]]</code> blocks, and multiplies every run by a double-double
+                  <code>ShiftBases::base</code> (combined phase within <code>BETA_W</code>). Every mutating kernel
+                  fuses blocked SIMD <code>(sum_sq, max_sq)</code> reductions to keep <code>SpectrumError</code> tight.
                 </p>
               </div>
 
               <div>
-                <h4 style="margin-top:0;">Lazy <code>reach</code> Tracking &amp; <code>invert_band</code></h4>
+                <h4 style="margin-top:0;">Dynamic Error Bounds, <code>reach</code> &amp; Exact Inversion</h4>
                 <p style="font-size:13.4px;color:var(--text-muted);">
-                  Every <code>Spectrum&lt;'a&gt;</code> tracks <code>reach: usize</code> (one past the highest
-                  nonzero coefficient any accumulated term can reach):
+                  Every <code>Spectrum&lt;'a&gt;</code> tracks saturating <code>reach: usize</code> alongside
+                  <code>SpectrumError</code> (<code>a1/a2/ainf</code>, <code>e1/e2/einf</code>, <code>exact_int</code>,
+                  <code>exact_real</code>):
                 </p>
                 <ul class="arch-list">
-                  <li>plan.zeroed(buf) &rarr; reach = 0 (touches ZERO bytes of buf!)</li>
-                  <li>First accumulation uses const FRESH = true &rarr; overwrites stale storage without reading it</li>
-                  <li>mul_add_shifted updates reach = max(reach, (x.reach + y.reach - 1) + shift)</li>
-                  <li>invert_band(s, from, out) asserts: from + min_len &ge; s.reach</li>
+                  <li>plan.zeroed(buf) &rarr; reach = 0, SpectrumError::ZERO (touches ZERO bytes of buf)</li>
+                  <li>s.error_bound() &rarr; uniform certified bound B on max_k |out[k] - exact[k]|</li>
+                  <li>invert_exact / invert_i64 &rarr; early-exit Err(UnprovenSpectrum) if B &ge; 1, guaranteed if B &lt; 0.5, checked fl(B + d) &lt; 1 in between</li>
+                  <li>Linear/Span invert_band asserts from + len &ge; s.reach; Shape::Cyclic wraps mod n cleanly</li>
                 </ul>
                 <div class="callout emerald" style="margin-top:10px;margin-bottom:0;">
                   <strong>Why Middle Products Work:</strong> When computing coefficients <code>[from..from+len)</code>

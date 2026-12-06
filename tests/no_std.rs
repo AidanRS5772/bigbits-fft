@@ -144,16 +144,18 @@ fn a_build_without_std_matches_ground_truth_and_std_digest() {
     for &(la, lb) in &[(1usize, 1usize), (9, 40), (120, 95)] {
         let (x, y) = (cvec(la, 13), cvec(lb, 17));
         let len = (la + lb).max(2 * lb + 1);
-        let mut tables = vec![Complex::ZERO; SpectrumPlan::table_len(len).unwrap()];
-        let plan = SpectrumPlan::new_in(len, &mut tables, &t).unwrap();
+        let shape = Shape::Span { len };
+        let mut tables = vec![Complex::ZERO; SpectrumPlan::table_len(shape).unwrap()];
+        let plan = SpectrumPlan::new_in(shape, &mut tables, &t).unwrap();
         let w = plan.spectrum_len();
         let mut store = vec![Complex::ZERO; 3 * w];
         let (xs, rest) = store.split_at_mut(w);
         let (ys, acc_s) = rest.split_at_mut(w);
-        let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
+        let (mut sx, mut sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
         let mut sum = plan.zeroed(&mut *acc_s);
         sum.mul_add(&sx, &sy);
-        sum.mul_add_shifted(&sy, &sy, 1, 2.0, Sign::Minus);
+        sum.sqr_add_shifted(&sy, 1, 2.0, Sign::Minus);
+        let bnd = sum.error_bound();
         let mut out = vec![Complex::ZERO; len];
         plan.invert(sum, &mut out);
 
@@ -164,8 +166,32 @@ fn a_build_without_std_matches_ground_truth_and_std_digest() {
         for (k, c) in naive_conv(&y, &y, None).into_iter().enumerate() {
             want[k + 1] -= c.scale(2.0);
         }
-        assert!(max_diff(&out, &want) / max_norm(&want) < 1e-11, "spectrum {la}x{lb}");
+        assert!(max_diff(&out, &want) <= bnd + 1e-10 * max_norm(&want) && max_diff(&out, &want) / max_norm(&want) < 1e-11, "spectrum {la}x{lb}");
 
+        // Exact integer spectrum inversion in no_std (reloading existing spectra via `forward_i64_into`).
+        let xi: Vec<i64> = (0..la).map(|i| (i as i64 * 13) - 100).collect();
+        let yi: Vec<i64> = (0..lb).map(|i| (i as i64 * 7) - 50).collect();
+        plan.forward_i64_into(&xi, &mut sx);
+        plan.forward_i64_into(&yi, &mut sy);
+        let mut isum = plan.zeroed(&mut *acc_s);
+        isum.mul_add(&sx, &sy);
+        isum.sqr_add_shifted(&sy, 1, 2.0, Sign::Minus);
+        let mut iout = vec![0i64; len];
+        plan.invert_i64(isum, &mut iout).unwrap();
+        let mut iwant = vec![0i64; len];
+        for (i, &a) in xi.iter().enumerate() {
+            for (j, &b) in yi.iter().enumerate() {
+                iwant[i + j] += a * b;
+            }
+        }
+        for (i, &a) in yi.iter().enumerate() {
+            for (j, &b) in yi.iter().enumerate() {
+                iwant[i + j + 1] -= 2 * a * b;
+            }
+        }
+        assert_eq!(iout, iwant, "exact spectrum i64 {la}x{lb}");
+
+        plan.forward_into(&y, &mut sy);
         let mut prod = plan.forward(&x, &mut *acc_s);
         prod.mul_assign(&sy);
         let from = len / 3;
@@ -187,6 +213,9 @@ fn errors_and_tuning_work_without_std() {
     assert!(matches!(too_large, FftError::TooLarge { .. }) && !too_large.to_string().is_empty());
     let mut tables = [Complex::ZERO; 64];
     assert!(matches!(Convolution::new_in(Shape::Cyclic { n: 11 }, &mut tables, &t), Err(FftError::NotASize { n: 11 })));
+    assert!(matches!(SpectrumPlan::new_in(Shape::Cyclic { n: 11 }, &mut tables, &t), Err(FftError::NotASize { n: 11 })));
+    let sp_err = FftError::UnprovenSpectrum { len: 16 };
+    assert!(!sp_err.to_string().is_empty());
     assert_eq!(format!("{:?}", Tuning::preset(1)), "Tuning::preset(1)");
     assert_eq!(format!("{:?}", Tuning::preset(1).with_leaf_log(12)), "Tuning::preset(1).with_leaf_log(12)");
 }

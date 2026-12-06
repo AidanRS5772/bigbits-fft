@@ -248,6 +248,15 @@ impl Lanes for Tracked {
             }
         }
     }
+    fn vabs(self) -> Self {
+        unreachable!("`Tracked` runs pure cores only")
+    }
+    fn vmax(self, _: Self) -> Self {
+        unreachable!("`Tracked` runs pure cores only")
+    }
+    fn vround(self) -> Self {
+        unreachable!("`Tracked` runs pure cores only")
+    }
     fn fmadd(self, b: Self, c: Self) -> Self {
         self.vmul(b).vadd(c)
     }
@@ -721,6 +730,16 @@ fn sizes_up_to(max: usize) -> Vec<usize> {
     v
 }
 
+// All valid complex transform sizes including odd ones (`twos == 0`).
+fn all_sizes_up_to(max: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = crate::size::FFT_ODD_PARTS
+        .iter()
+        .flat_map(|&o| (0..usize::BITS).map(move |t| o << t).take_while(move |&m| m <= max))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
 #[test]
 fn test_every_twiddle_is_within_beta() {
     let max = if RELEASE { 1 << 16 } else { 1 << 10 };
@@ -965,11 +984,6 @@ fn test_cores_stay_within_their_constants() {
 // Whole transforms against the stage sums of `bound.rs`
 // -----------------------------------------------------------------------------
 
-// `e^(units u / 2^16) - 1`, rounded up.
-fn rho(units: u64) -> f64 {
-    (units as f64 / 65_536.0 * U).exp_m1() * (1.0 + 1e-12)
-}
-
 // Transform inputs: max-modulus random phases, digit-like integers, single tones (forward maps
 // each to one bin) at stage-structured frequencies, and a square wave.
 fn transform_inputs(n: usize, rng: &mut StdRng) -> Vec<Vec<Complex>> {
@@ -996,10 +1010,9 @@ fn test_transforms_stay_within_their_bounds() {
     use crate::twiddles::SliceFftTwiddles;
     use crate::Tuning;
     let mut rng = StdRng::seed_from_u64(17);
-    let (mut worst_f, mut worst_b) = (0.0f64, 0.0f64);
-    for n in sizes_up_to(if RELEASE { 1 << 13 } else { 1 << 7 }) {
-        let (lf, lb) = crate::bound::stage_sums(n);
-        let (rho_f, rho_b) = (rho(lf), rho(lb));
+    let (mut worst_f, mut worst_f_inf, mut worst_b) = (0.0f64, 0.0f64, 0.0f64);
+    for n in all_sizes_up_to(if RELEASE { 1 << 13 } else { 1 << 7 }) {
+        let (rho_f, rho_b) = crate::bound::transform_rhos(n);
         let mut buf = vec![Complex::ZERO; crate::size::fft_table_points(n)];
         let tw = SliceFftTwiddles::build(n, &mut buf);
         for x in transform_inputs(n, &mut rng) {
@@ -1015,21 +1028,27 @@ fn test_transforms_stay_within_their_bounds() {
                     transform::<FftForward>(&mut y, &tw, &t);
                     fft_natural_order(&mut y, &t);
                     let e2 = y.iter().zip(&fwd).map(|(&g, &w)| dc_dist(g, w).powi(2)).sum::<f64>().sqrt();
-                    let rf = e2 / (rho_f * (n as f64).sqrt() * n2);
+                    let ef_inf = y.iter().zip(&fwd).map(|(&g, &w)| dc_dist(g, w)).fold(0.0, f64::max);
+                    let rf = if n == 1 { assert_eq!(e2, 0.0); 0.0 } else { e2 / (rho_f * (n as f64).sqrt() * n2) };
+                    let rfi = if n == 1 { assert_eq!(ef_inf, 0.0); 0.0 } else { ef_inf / (rho_b * n1) };
                     let mut z = x.clone();
                     fft_transform_order(&mut z, &t);
                     transform::<FftBackward>(&mut z, &tw, &t);
                     let einf = z.iter().zip(&bwd).map(|(&g, &w)| dc_dist(g, w)).fold(0.0, f64::max);
-                    let rb = einf / (rho_b * n1);
-                    assert!(rf <= 1.0 && rb <= 1.0, "n={n}, {cap} lanes, leaf_log {leaf}: forward {rf}, backward {rb} of the bound");
+                    let rb = if n == 1 { assert_eq!(einf, 0.0); 0.0 } else { einf / (rho_b * n1) };
+                    assert!(
+                        rf <= 1.0 && rfi <= 1.0 && rb <= 1.0,
+                        "n={n}, {cap} lanes, leaf_log {leaf}: fwd2 {rf}, fwd_inf {rfi}, bwd {rb} of the bound"
+                    );
                     worst_f = worst_f.max(rf);
+                    worst_f_inf = worst_f_inf.max(rfi);
                     worst_b = worst_b.max(rb);
                 }
             }
         }
     }
     cap_lanes(usize::MAX);
-    println!("transforms: worst forward {worst_f:.4}, backward {worst_b:.4} of their bounds");
+    println!("transforms: worst forward2 {worst_f:.4}, forward_inf {worst_f_inf:.4}, backward {worst_b:.4} of their bounds");
 }
 
 // Zero-padded forward kernels are bit-identical to the full ones on zero upper inputs.
@@ -1040,7 +1059,10 @@ fn test_zero_padded_forward_is_bit_identical() {
     use crate::twiddles::{SliceFftTwiddles, Tables};
     use crate::Tuning;
     let mut rng = StdRng::seed_from_u64(19);
-    for n in sizes_up_to(if RELEASE { 1 << 13 } else { 1 << 8 }) {
+    for n in all_sizes_up_to(if RELEASE { 1 << 13 } else { 1 << 8 }) {
+        if n <= 1 {
+            continue;
+        }
         let mut buf = vec![Complex::ZERO; crate::size::fft_table_points(n)];
         let tw = SliceFftTwiddles::build(n, &mut buf);
         let cutoff = if n.is_power_of_two() { n / 2 } else { StageTables::of(n, &tw).zp_cutoff() };
@@ -1597,4 +1619,442 @@ fn test_digit_norms_are_exact() {
     }
     cap_lanes(usize::MAX);
     assert!(!RELEASE || want > 1 << 53);
+}
+
+// -----------------------------------------------------------------------------
+// Spectrum exactness proof conformance (Tier 1 + Tier 2)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_spectrum_constants_cover_derivations() {
+    use crate::bound::{
+        BETA, BETA_W, CMADD_ACC, CMADD_TERM, CSQR_GAMMA, GAMMA, MUL_SHIFT_ACC_TERM, MUL_SHIFT_FRESH,
+        PLAIN_MUL_GEN_ACC, PLAIN_MUL_GEN_FRESH, PLAIN_SQR_GEN_ACC, PLAIN_SQR_GEN_FRESH, SHIFT_ACC_TERM,
+        SHIFT_FRESH, SQR_SHIFT_ACC_TERM, SQR_SHIFT_FRESH,
+    };
+    let to_u = |units: u64| units as f64 / 65_536.0;
+    let beta = 2f64.sqrt() / 2.0 + 2f64.powi(-30);
+    let gamma = 1.0 + 2f64.sqrt() * (1.0 + U);
+    let beta_w = 2.0 * beta + beta * beta * U + gamma * (1.0 + beta * U).powi(2);
+    let csqr_g = 5f64.sqrt();
+    let cmadd_acc = 2.0 + U;
+    let cmadd_xw = 1.0 + 5f64.sqrt() * (1.0 + 2.0 * U);
+    let cadd_cmul = gamma + 1.0 + gamma * U;
+    let cmadd_term = cmadd_xw.max(cadd_cmul);
+    let comp2 = |a: f64, b: f64| a + b + a * b * U;
+    let comp3 = |a: f64, b: f64, c: f64| comp2(comp2(a, b), c);
+
+    let checks = [
+        ("BETA", BETA, beta),
+        ("GAMMA", GAMMA, gamma),
+        ("BETA_W", BETA_W, beta_w),
+        ("CSQR_GAMMA", CSQR_GAMMA, csqr_g),
+        ("CMADD_ACC", CMADD_ACC, cmadd_acc),
+        ("CMADD_TERM", CMADD_TERM, cmadd_term),
+        ("PLAIN_MUL_GEN_FRESH", PLAIN_MUL_GEN_FRESH, comp2(gamma, 1.0)),
+        ("PLAIN_MUL_GEN_ACC", PLAIN_MUL_GEN_ACC, comp2(gamma, 2.0 + U)),
+        ("PLAIN_SQR_GEN_FRESH", PLAIN_SQR_GEN_FRESH, comp2(csqr_g, 1.0)),
+        ("PLAIN_SQR_GEN_ACC", PLAIN_SQR_GEN_ACC, comp2(csqr_g, 2.0 + U)),
+        ("SHIFT_FRESH", SHIFT_FRESH, comp2(beta_w, gamma)),
+        ("SHIFT_ACC_TERM", SHIFT_ACC_TERM, comp2(beta_w, cmadd_term)),
+        ("MUL_SHIFT_FRESH", MUL_SHIFT_FRESH, comp3(gamma, beta_w, gamma)),
+        ("MUL_SHIFT_ACC_TERM", MUL_SHIFT_ACC_TERM, comp3(gamma, beta_w, cmadd_term)),
+        ("SQR_SHIFT_FRESH", SQR_SHIFT_FRESH, comp3(csqr_g, beta_w, gamma)),
+        ("SQR_SHIFT_ACC_TERM", SQR_SHIFT_ACC_TERM, comp3(csqr_g, beta_w, cmadd_term)),
+    ];
+    for (name, committed, derived) in checks {
+        let got = to_u(committed);
+        assert!(got >= derived, "{name}: committed {got:.9}u below derived {derived:.9}u");
+        assert!(got < derived + 1e-3, "{name}: committed {got:.9}u loose vs derived {derived:.9}u");
+    }
+}
+
+#[test]
+fn test_twist_roots_within_beta_w_and_bit_identical() {
+    use crate::bound::BETA_W;
+    use crate::simd::cap_lanes;
+    use crate::spectrum::twist_factors_for_test;
+    use crate::transform::frequency;
+
+    let hp = fx_half_pi();
+    let limit = BETA_W as f64 / 65_536.0 * U;
+    let mut worst = 0.0f64;
+    let sizes: Vec<usize> = if RELEASE {
+        all_sizes_up_to(1 << 12)
+    } else {
+        vec![1, 2, 3, 5, 7, 8, 9, 12, 15, 20, 21, 27, 45, 64, 192, 320, 512, 1024]
+    };
+    for &n in &sizes {
+        let shifts = [1usize % n, (n / 3).max(1) % n, n.saturating_sub(1)];
+        for &d in &shifts {
+            if d == 0 {
+                continue;
+            }
+            for &scale in &[1.0f64, -2.5] {
+                let s = Dd { hi: scale, lo: 0.0 };
+                for &twist_run in &[16usize, 256, 1024] {
+                    for cap in [1, usize::MAX] {
+                        cap_lanes(cap);
+                        let got = twist_factors_for_test(n, d, scale, twist_run);
+                        for (slot, &w) in got.iter().enumerate() {
+                            let k = frequency(n, slot);
+                            let e = ((d as u128 * k as u128) % n as u128) as usize;
+                            let (sin_fx, cos_fx) = fx_sin_cos(e, n, hp);
+                            let re_hi = fx_to_f64(cos_fx);
+                            let im_hi = fx_to_f64(-sin_fx);
+                            let ex_dd = DdC {
+                                re: Dd { hi: re_hi, lo: fx_to_f64(cos_fx - fx_of(re_hi)) }.mul(s),
+                                im: Dd { hi: im_hi, lo: fx_to_f64(-sin_fx - fx_of(im_hi)) }.mul(s),
+                            };
+                            let err = dc_dist(w, ex_dd) / (scale.abs() * limit);
+                            assert!(
+                                err <= 1.0,
+                                "twist root n={n}, d={d}, slot={slot}, run={twist_run}, {}: {err} of BETA_W",
+                                backend(cap)
+                            );
+                            worst = worst.max(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cap_lanes(usize::MAX);
+    println!("spectrum twist roots: worst {worst:.4} of BETA_W");
+}
+
+// Double-double linear/cyclic convolution reference.
+fn dd_conv(a: &[DdC], b: &[DdC], cyclic: Option<usize>) -> Vec<DdC> {
+    let len = cyclic.unwrap_or((a.len() + b.len()).saturating_sub(1));
+    let mut out = vec![DdC { re: Dd::ZERO, im: Dd::ZERO }; len];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            let k = cyclic.map_or(i + j, |n| (i + j) % n);
+            out[k] = dc_add(out[k], x.mul(y));
+        }
+    }
+    out
+}
+
+#[test]
+fn test_spectrum_error_bounds_hold_against_dd_reference() {
+    use crate::simd::cap_lanes;
+    use crate::{Shape, Sign, SpectrumPlan, Tuning};
+
+    let mut rng = StdRng::seed_from_u64(91);
+    let (mut worst_batch, mut worst_chain, mut worst_cancel, mut worst_cyc) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let sizes: Vec<usize> = if RELEASE {
+        vec![3, 5, 7, 12, 20, 27, 45, 64, 96, 150, 256, 320]
+    } else {
+        vec![3, 5, 12, 27, 45, 64, 150]
+    };
+
+    for &span in &sizes {
+        let la = (span / 3).max(1);
+        let lb = (span / 4).max(1);
+        let x: Vec<Complex> = (0..la).map(|_| Complex::new(rng.gen_range(-50.0..50.0), rng.gen_range(-50.0..50.0))).collect();
+        let y: Vec<Complex> = (0..lb).map(|_| Complex::new(rng.gen_range(-50.0..50.0), rng.gen_range(-50.0..50.0))).collect();
+        let xd: Vec<DdC> = x.iter().map(|&c| ddc(c)).collect();
+        let yd: Vec<DdC> = y.iter().map(|&c| ddc(c)).collect();
+        let shift = span.saturating_sub(2 * lb).min(span / 3);
+
+        // Reference for: x*y - 2.5 * shift(y^2, shift) + 3.0 * shift(x, 1 if fits)
+        let mut want = vec![DdC { re: Dd::ZERO, im: Dd::ZERO }; span];
+        for (k, c) in dd_conv(&xd, &yd, None).into_iter().enumerate() {
+            if k < span { want[k] = dc_add(want[k], c); }
+        }
+        let s25 = DdC { re: Dd { hi: -2.5, lo: 0.0 }, im: Dd::ZERO };
+        for (k, c) in dd_conv(&yd, &yd, None).into_iter().enumerate() {
+            if k + shift < span { want[k + shift] = dc_add(want[k + shift], c.mul(s25)); }
+        }
+        let sh_x = usize::from(la < span);
+        let s3 = DdC { re: Dd { hi: 3.0, lo: 0.0 }, im: Dd::ZERO };
+        for (k, &c) in xd.iter().enumerate() {
+            if k + sh_x < span { want[k + sh_x] = dc_add(want[k + sh_x], c.mul(s3)); }
+        }
+
+        for cap in [1, usize::MAX] {
+            cap_lanes(cap);
+            for &twist_run in &[16usize, 256] {
+                let t = Tuning::default().with_twist_run(twist_run);
+                let plan = SpectrumPlan::new(Shape::Span { len: span }, &t).unwrap();
+                let w = plan.spectrum_len();
+                let mut store = vec![Complex::ZERO; 3 * w];
+                let (s0, rest) = store.split_at_mut(w);
+                let (s1, s2) = rest.split_at_mut(w);
+                let (sx, sy) = (plan.forward(&x, s0), plan.forward(&y, s1));
+                let mut sum = plan.zeroed(s2);
+                sum.mul_add(&sx, &sy);
+                sum.sqr_add_shifted(&sy, shift, 2.5, Sign::Minus);
+                sum.add_shifted(&sx, sh_x, 3.0, Sign::Plus);
+                let b = sum.error_bound();
+                let mut out = vec![Complex::ZERO; span];
+                plan.invert(sum, &mut out);
+                let max_err = out.iter().zip(&want).map(|(&g, &w)| dc_dist(g, w)).fold(0.0, f64::max);
+                assert!(max_err <= b, "batch span={span}: err {max_err:e} > bound {b:e}");
+                if b > 0.0 {
+                    worst_batch = worst_batch.max(max_err / b);
+                }
+            }
+        }
+
+        // Degree-4 chain: (x * y)^2 on Span
+        let chain_len = 2 * (la + lb - 1) - 1;
+        let xy = dd_conv(&xd, &yd, None);
+        let want_chain = dd_conv(&xy, &xy, None);
+        for cap in [1, usize::MAX] {
+            cap_lanes(cap);
+            let plan = SpectrumPlan::new(Shape::Span { len: chain_len }, &Tuning::default()).unwrap();
+            let w = plan.spectrum_len();
+            let (mut a, mut b_buf) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+            let mut s = plan.forward(&x, &mut a);
+            let sy = plan.forward(&y, &mut b_buf);
+            s.mul_assign(&sy);
+            s.square();
+            let bnd = s.error_bound();
+            let mut out = vec![Complex::ZERO; chain_len];
+            plan.invert(s, &mut out);
+            let max_err = out.iter().zip(&want_chain).map(|(&g, &w)| dc_dist(g, w)).fold(0.0, f64::max);
+            assert!(max_err <= bnd, "chain len={chain_len}: err {max_err:e} > bound {bnd:e}");
+            if bnd > 0.0 {
+                worst_chain = worst_chain.max(max_err / bnd);
+            }
+        }
+
+        // Heavy cancellation: (x * y) - (x * y_perturbed) followed by multiply by y
+        let mut y_pert = y.clone();
+        y_pert[0].re += 1e-6;
+        let ypd: Vec<DdC> = y_pert.iter().map(|&c| ddc(c)).collect();
+        let diff_xy: Vec<DdC> = dd_conv(&xd, &yd, None)
+            .into_iter()
+            .zip(dd_conv(&xd, &ypd, None))
+            .map(|(a, b)| dc_sub(a, b))
+            .collect();
+        let want_cancel = dd_conv(&diff_xy, &yd, None);
+        let c_len = want_cancel.len();
+        for cap in [1, usize::MAX] {
+            cap_lanes(cap);
+            let plan = SpectrumPlan::new(Shape::Span { len: c_len }, &Tuning::default()).unwrap();
+            let w = plan.spectrum_len();
+            let (mut s0, mut s1, mut s2, mut s3) = (
+                vec![Complex::ZERO; w],
+                vec![Complex::ZERO; w],
+                vec![Complex::ZERO; w],
+                vec![Complex::ZERO; w],
+            );
+            let sx = plan.forward(&x, &mut s0);
+            let sy = plan.forward(&y, &mut s1);
+            let syp = plan.forward(&y_pert, &mut s2);
+            let mut acc = plan.zeroed(&mut s3);
+            acc.mul_add(&sx, &sy);
+            acc.mul_sub(&sx, &syp);
+            acc.mul_assign(&sy);
+            let bnd = acc.error_bound();
+            let mut out = vec![Complex::ZERO; c_len];
+            plan.invert(acc, &mut out);
+            let max_err = out.iter().zip(&want_cancel).map(|(&g, &w)| dc_dist(g, w)).fold(0.0, f64::max);
+            assert!(max_err <= bnd, "cancel len={c_len}: err {max_err:e} > bound {bnd:e}");
+            if bnd > 0.0 {
+                worst_cancel = worst_cancel.max(max_err / bnd);
+            }
+        }
+
+        // Cyclic plan with wraparound, shift, and correlation (mul_conj_add)
+        let n = SpectrumPlan::cyclic_len(span).unwrap();
+        let mut want_cyc = dd_conv(&xd, &yd, Some(n));
+        // Add x * conj(y) cyclically: c_corr[k] = sum_j x[j] * conj(y[(j - k) mod n])
+        for (i, &xi) in xd.iter().enumerate() {
+            for (j, &yj) in yd.iter().enumerate() {
+                let k = (i + n - (j % n)) % n;
+                want_cyc[k] = dc_add(want_cyc[k], xi.mul(dc_conj(yj)));
+            }
+        }
+        for cap in [1, usize::MAX] {
+            cap_lanes(cap);
+            let plan = SpectrumPlan::new(Shape::Cyclic { n }, &Tuning::default()).unwrap();
+            let w = plan.spectrum_len();
+            let (mut s0, mut s1, mut s2) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+            let sx = plan.forward(&x, &mut s0);
+            let sy = plan.forward(&y, &mut s1);
+            let mut acc = plan.zeroed(&mut s2);
+            acc.mul_add(&sx, &sy);
+            acc.mul_conj_add(&sx, &sy);
+            let bnd = acc.error_bound();
+            let mut out = vec![Complex::ZERO; n];
+            plan.invert(acc, &mut out);
+            let max_err = out.iter().zip(&want_cyc).map(|(&g, &w)| dc_dist(g, w)).fold(0.0, f64::max);
+            assert!(max_err <= bnd, "cyclic n={n}: err {max_err:e} > bound {bnd:e}");
+            if bnd > 0.0 {
+                worst_cyc = worst_cyc.max(max_err / bnd);
+            }
+        }
+    }
+    cap_lanes(usize::MAX);
+    println!(
+        "spectrum bounds: batch {worst_batch:.4}, chain {worst_chain:.4}, cancel {worst_cancel:.4}, cyclic {worst_cyc:.4}"
+    );
+}
+
+#[test]
+fn test_spectrum_exact_guaranteed_and_checked() {
+    use crate::simd::cap_lanes;
+    use crate::{FftError, Shape, Sign, SpectrumPlan, Tuning};
+
+    let t = Tuning::default();
+    let mut rng = StdRng::seed_from_u64(97);
+
+    // 1. Guaranteed exact (B < 0.5): integer real (`invert_i64`), Gaussian integer (`invert_exact`),
+    //    and middle-product band (`invert_band_i64` / `invert_band_exact`).
+    {
+        let (la, lb) = (180usize, 110usize);
+        let a: Vec<i64> = (0..la).map(|_| rng.gen_range(-32_768..=32_767)).collect();
+        let b: Vec<i64> = (0..lb).map(|_| rng.gen_range(-32_768..=32_767)).collect();
+        let shift = 13usize;
+        let span = (la + lb - 1).max(2 * lb - 1 + shift);
+        let mut want = vec![0i128; span];
+        for (i, &x) in a.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                want[i + j] += x as i128 * y as i128;
+            }
+        }
+        for (i, &x) in b.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                want[i + j + shift] -= 3 * (x as i128 * y as i128);
+            }
+        }
+        for (i, &x) in a.iter().enumerate() {
+            want[i + 5] += 7 * x as i128;
+        }
+        let want_i64: Vec<i64> = want.into_iter().map(|v| i64::try_from(v).unwrap()).collect();
+
+        for cap in [1, usize::MAX] {
+            cap_lanes(cap);
+            let plan = SpectrumPlan::new(Shape::Span { len: span }, &t).unwrap();
+            let w = plan.spectrum_len();
+            let (mut s0, mut s1, mut s2) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+            let sa = plan.forward_i64(&a, &mut s0);
+            let sb = plan.forward_i64(&b, &mut s1);
+            let mut acc = plan.zeroed(&mut s2);
+            acc.mul_add(&sa, &sb);
+            acc.sqr_add_shifted(&sb, shift, 3.0, Sign::Minus);
+            acc.add_shifted(&sa, 5, 7.0, Sign::Plus);
+            assert!(acc.is_exact_int() && acc.is_exact_real() && acc.error_bound() < 0.5);
+            let mut out = vec![0i64; span];
+            plan.invert_i64(acc, &mut out).unwrap();
+            assert_eq!(out, want_i64);
+
+            // Gaussian integers via `invert_exact` + refusal in `invert_i64`.
+            let ga: Vec<Complex> = a.iter().enumerate().map(|(i, &v)| Complex::new(v as f64, ((i as i64) - 50) as f64)).collect();
+            let gb: Vec<Complex> = b.iter().enumerate().map(|(i, &v)| Complex::new(v as f64, (20 - i as i64) as f64)).collect();
+            let mut want_g = vec![(0i128, 0i128); la + lb - 1];
+            for (i, x) in ga.iter().enumerate() {
+                for (j, y) in gb.iter().enumerate() {
+                    let (xr, xi, yr, yi) = (x.re as i128, x.im as i128, y.re as i128, y.im as i128);
+                    want_g[i + j].0 += xr * yr - xi * yi;
+                    want_g[i + j].1 += xr * yi + xi * yr;
+                }
+            }
+            let gplan = SpectrumPlan::new(Shape::Linear { a: la, b: lb }, &t).unwrap();
+            let gw = gplan.spectrum_len();
+            let (mut g0, mut g1) = (vec![Complex::ZERO; gw], vec![Complex::ZERO; gw]);
+            let mut gs = gplan.forward(&ga, &mut g0);
+            let gsy = gplan.forward(&gb, &mut g1);
+            gs.mul_assign(&gsy);
+            assert!(gs.is_exact_int() && !gs.is_exact_real() && gs.error_bound() < 0.5);
+            // Non-real spectrum rejected by `invert_i64` before touching `out`.
+            let mut bad_i64 = vec![42i64; gplan.len()];
+            let mut copy_buf = vec![Complex::ZERO; gw];
+            let mut gs_copy = gplan.zeroed(&mut copy_buf);
+            gs_copy.copy_from(&gs);
+            assert_eq!(gplan.invert_i64(gs_copy, &mut bad_i64), Err(FftError::UnprovenSpectrum { len: gplan.len() }));
+            assert!(bad_i64.iter().all(|&v| v == 42));
+
+            let mut gout = vec![Complex::ZERO; gplan.len()];
+            gplan.invert_exact(gs, &mut gout).unwrap();
+            for (got, (wr, wi)) in gout.iter().zip(want_g) {
+                assert_eq!((got.re as i128, got.im as i128), (wr, wi));
+            }
+        }
+    }
+
+    // 2. Checked range (0.5 <= B < 1.0) and early-exit rejection (B >= 1.0):
+    //    Use a cyclic plan of size n = 256 with scaled integer entries to dial `error_bound()`
+    //    cleanly through `[0.55, 0.999]` and `>= 1.0`, verifying zero false positives!
+    {
+        let n = 256usize;
+        let plan = SpectrumPlan::new(Shape::Cyclic { n }, &t).unwrap();
+        let w = plan.spectrum_len();
+        let mut s_buf = vec![Complex::ZERO; w];
+        // For `n = 256`, `K_mul ≈ 67 u`; squaring `n` entries of magnitude `M` has `||x||_2^2 = n M^2`,
+        // so `B ≈ 67 * 2^-53 * 256 * M^2 ≈ 1.9e-12 * M^2`. Thus `M ≈ 6e5` puts `B` right in `(0.5, 1.0)`.
+        let base_signs: Vec<i64> = (0..n).map(|_| if rng.gen() { 1 } else { -1 }).collect();
+        let exact_cyc_sqr = |x: &[i64]| -> Vec<i64> {
+            let mut want = vec![0i128; n];
+            for i in 0..n {
+                for j in 0..n {
+                    want[(i + j) % n] += x[i] as i128 * x[j] as i128;
+                }
+            }
+            want.into_iter().map(|v| i64::try_from(v).unwrap()).collect()
+        };
+
+        // Early exit (B >= 1.0): `out` must not be modified.
+        let big: Vec<i64> = base_signs.iter().map(|&s| s * 900_000).collect();
+        for cap in [1, usize::MAX] {
+            cap_lanes(cap);
+            let mut sp = plan.forward_i64(&big, &mut s_buf);
+            sp.square();
+            assert!(sp.error_bound() >= 1.0, "expected B >= 1.0, got {}", sp.error_bound());
+            let mut out = vec![99i64; n];
+            assert_eq!(plan.invert_i64(sp, &mut out), Err(FftError::UnprovenSpectrum { len: n }));
+            assert!(out.iter().all(|&v| v == 99), "early UnprovenSpectrum wrote to out");
+        }
+
+        // Checked range `0.5 <= B < 1.0`: every `Ok(())` must match exact `i128` reference.
+        let (mut proven, mut rejected) = (0usize, 0usize);
+        for &mag in &[560_000i64, 620_000, 680_000, 710_000, 725_000, 730_000] {
+            let x: Vec<i64> = base_signs.iter().map(|&s| s * mag).collect();
+            let want = exact_cyc_sqr(&x);
+            for cap in [1, usize::MAX] {
+                cap_lanes(cap);
+                let mut sp = plan.forward_i64(&x, &mut s_buf);
+                sp.square();
+                let bnd = sp.error_bound();
+                if (0.5..1.0).contains(&bnd) {
+                    let mut out = vec![0i64; n];
+                    match plan.invert_i64(sp, &mut out) {
+                        Ok(()) => {
+                            assert_eq!(out, want, "checked invert_i64 false positive at mag={mag}, B={bnd}");
+                            proven += 1;
+                        }
+                        Err(FftError::UnprovenSpectrum { len }) => {
+                            assert_eq!(len, n);
+                            rejected += 1;
+                        }
+                        Err(other) => panic!("unexpected error: {other:?}"),
+                    }
+                }
+            }
+        }
+        assert!(proven > 0, "expected at least one checked spectrum proven exact (proven={proven}, rejected={rejected})");
+
+        // Non-integer scale, `NaN`, and `|i64| > 2^53` all fail `invert_exact` / `invert_i64`.
+        let small: Vec<i64> = vec![1, 2, 3, 4];
+        let mut sp = plan.forward_i64(&small, &mut s_buf);
+        sp.scale(1.5);
+        assert!(!sp.is_exact_int());
+        assert_eq!(plan.invert_i64(sp, &mut vec![0; n]), Err(FftError::UnprovenSpectrum { len: n }));
+
+        let mut sp = plan.forward_i64(&small, &mut s_buf);
+        sp.scale(f64::NAN);
+        assert!(!sp.error_bound().is_finite());
+        assert_eq!(plan.invert_exact(sp, &mut vec![Complex::ZERO; n]), Err(FftError::UnprovenSpectrum { len: n }));
+
+        let huge_i64 = vec![(1i64 << 53) + 1];
+        let sp = plan.forward_i64(&huge_i64, &mut s_buf);
+        assert!(!sp.is_exact_int());
+        assert_eq!(plan.invert_i64(sp, &mut vec![0; n]), Err(FftError::UnprovenSpectrum { len: n }));
+    }
+
+    cap_lanes(usize::MAX);
 }

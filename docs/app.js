@@ -276,12 +276,13 @@
     "api-shape": {
       title: "Shape",
       badge: "Public API · Level 2",
-      file: "src/convolution.rs",
+      file: "src/size.rs",
       section: "#public-api",
-      desc: "Enum selecting Convolution geometry: Shape::Linear { a, b } (a + b - 1 outputs, rounded up by find_fft_size) or Shape::Cyclic { n } (exact mod z^n - 1, verified by size_parts).",
-      uses: ["api-convolution", "sys-size", "api-error"],
+      desc: "Enum selecting Convolution and SpectrumPlan geometry: Shape::Linear { a, b } (a + b - 1 outputs), Shape::Span { len } (arbitrary linear span for batches/middle products), or Shape::Cyclic { n } (exact mod z^n - 1, verified by size_parts).",
+      uses: ["api-convolution", "api-spectrum-plan", "sys-size", "api-error"],
       callChain: [
         "Shape::Linear { a, b } -> find_fft_size(a + b - 1)",
+        "Shape::Span { len } -> find_fft_size(len)",
         "Shape::Cyclic { n } -> size_parts(n) or FftError::NotASize",
       ],
     },
@@ -290,12 +291,13 @@
       badge: "Public API · Level 2",
       file: "src/spectrum.rs",
       section: "#public-api",
-      desc: "Factory for reusable stages'-order spectra over a coefficient span min_len. Transforms operands once (forward), allocates lazy zeroed accumulators, and inverts full spans or middle-product slices (invert / invert_band).",
-      uses: ["sys-spectrum", "sys-size", "sys-twiddles", "sys-transform", "sys-conv", "api-spectrum", "api-storage", "api-sign", "api-complex", "api-tuning", "api-error"],
+      desc: "Factory for reusable stages'-order spectra unified around Shape (Linear, Span, Cyclic). Transforms Complex, f64, or i64 inputs once (with fused norm/integrality tracking and zero-padded forward), and inverts approximately (invert / invert_band) or with an exactness proof (invert_exact / invert_i64).",
+      uses: ["sys-spectrum", "sys-size", "sys-twiddles", "sys-transform", "api-shape", "api-spectrum", "api-storage", "api-sign", "api-complex", "api-tuning", "api-error"],
       callChain: [
-        "SpectrumPlan::new / new_in -> find_fft_size(min_len.max(1))",
-        "forward -> load_complex_padded -> transform::<FftForward>",
-        "invert_band -> transform::<FftBackward> -> scale(1/size)",
+        "SpectrumPlan::new / new_in -> plan_shape(Shape)",
+        "forward / forward_real / forward_i64 -> fused norms -> zp transform::<FftForward>",
+        "invert_band -> transform::<FftBackward> -> SIMD scale(1/size)",
+        "invert_exact / invert_i64 -> early-exit if B >= 1 -> bwd FFT -> SIMD round + check B + d < 1",
       ],
     },
     "api-spectrum": {
@@ -303,11 +305,13 @@
       badge: "Public API · Level 2",
       file: "src/spectrum.rs",
       section: "#public-api",
-      desc: "Opaque handle to a stages'-order frequency buffer borrowed from SpectrumStorage, tracking reach so zeroed accumulators touch no memory until first write and invert_band detects wrap-around.",
-      uses: ["api-spectrum-plan", "api-storage", "api-sign", "sys-spectrum", "sys-conv", "sys-simd"],
+      desc: "Opaque handle to a stages'-order frequency buffer borrowed from SpectrumStorage, tracking reach and dynamic SpectrumError bounds (a1/a2/ainf, e1/e2/einf, exact_int, exact_real) with fused SIMD (sum_sq, max_sq) norm tightening on every mutating operation.",
+      uses: ["api-spectrum-plan", "api-storage", "api-sign", "sys-spectrum", "sys-simd"],
       callChain: [
-        "mul_add / mul_add_shifted -> add_plain or add_shifted (stack t_run)",
-        "mul_assign / square -> pointwise_run::<false, SQR>",
+        "add_assign / sub_assign / add_shifted / neg / scale / scale_complex / shift / conj / clear / copy_from",
+        "mul_add / mul_sub / mul_add_shifted / sqr_add / sqr_sub / sqr_add_shifted (double-double BETA_W twist roots)",
+        "mul_assign / square / mul_conj_assign / mul_conj_add -> fused SIMD pointwise_measured",
+        "error_bound() / norm_bound() / reach() / is_zero() / is_exact_int() / is_exact_real() / will_wrap()",
       ],
     },
     "api-storage": {
@@ -326,7 +330,7 @@
       badge: "Public API · Level 2",
       file: "src/spectrum.rs",
       section: "#public-api",
-      desc: "Two-variant enum (Sign::Plus | Sign::Minus) controlling whether Spectrum::mul_add_shifted adds or subtracts a scaled, shifted term.",
+      desc: "Two-variant enum (Sign::Plus | Sign::Minus) controlling whether Spectrum::add_shifted, mul_add_shifted, and sqr_add_shifted add or subtract a scaled, shifted term.",
       uses: ["api-spectrum", "sys-spectrum"],
       callChain: [
         "Sign::Plus -> +scale, Sign::Minus -> -scale",
@@ -360,10 +364,10 @@
       badge: "Public API · Error",
       file: "src/size.rs",
       section: "#sizing",
-      desc: "#[non_exhaustive] core::error::Error returned at plan construction time: TooLarge { len } on usize address overflow, or NotASize { n } for unsupported Shape::Cyclic lengths.",
+      desc: "#[non_exhaustive] core::error::Error for plan refusal and unproven exactness: TooLarge { len }, NotASize { n }, Imprecise { len_a, len_b }, Unproven { len_a, len_b }, and UnprovenSpectrum { len }.",
       uses: ["sys-size", "api-product", "api-convolution", "api-spectrum-plan", "api-shape"],
       callChain: [
-        "Returned by new / new_in / table_len / cyclic_len",
+        "Returned by plan constructors, Product::mul / sqr, and SpectrumPlan::invert_exact / invert_i64",
         "Implements Display + core::error::Error in #![no_std]",
       ],
     },
@@ -390,14 +394,15 @@
       ],
     },
     "sys-spectrum": {
-      title: "Shifted Twist & Band Invert",
+      title: "Shifted Twist, Norm Tightening & Exact Invert",
       badge: "Domain Kernel",
-      file: "src/spectrum.rs",
+      file: "src/spectrum.rs & src/bound.rs",
       section: "#algorithms",
-      desc: "Unshifted (add_plain) and stages'-order shifted (add_shifted_with_buf_on) SIMD spectral accumulation using a factored stack twist table t_run, plus reach-checked invert_band.",
+      desc: "SIMD linear, bilinear, square-accumulate, and conjugate kernels with fused blocked (sum_sq, max_sq) norm tightening, bit-doubled compensated double-double twist roots (within BETA_W), and certified invert_exact / invert_i64 rounding.",
       uses: ["api-spectrum-plan", "api-spectrum", "api-sign", "sys-transform", "sys-twiddles", "sys-simd", "sys-size"],
       callChain: [
-        "w_n^(d*k) = w_run^(d*rev_r(l)) * w_n^(d*(odd*rev_{t-r}(h)+r_b))",
+        "w_n^(d*k) = round(w_run^(d*rev_r(l))) * round(scale * w_core^(d*rev_{t-r}(h)) * w_n^(d*r_b))",
+        "SpectrumError tracks (a1, a2, ainf, e1, e2, einf, exact_int, exact_real) with pure-core upward rounding",
       ],
     },
     "sys-size": {
@@ -590,22 +595,23 @@
         <div class="api-card">
           <div class="api-card-head">
             <span class="api-name">Shape</span>
-            <span class="pill cyan">src/convolution.rs</span>
+            <span class="pill cyan">src/size.rs</span>
           </div>
           <p style="margin:0;color:var(--text-muted);font-size:13.3px;">
-            Defines whether a <code>Convolution</code> computes an unaliased linear polynomial product or a
-            wrap-around cyclic product modulo <code>z<sup>n</sup> - 1</code>.
+            Shared by both <code>Convolution</code> and <code>SpectrumPlan</code>: selects unaliased linear geometry
+            (<code>Linear</code> / <code>Span</code>) or wrap-around cyclic geometry modulo <code>z<sup>n</sup> - 1</code>.
           </p>
           <table class="method-table">
             <thead><tr><th>Variant</th><th>Output Length &amp; Transform Size</th></tr></thead>
             <tbody>
               <tr><td><code>Shape::Linear { a, b }</code></td><td><code>a + b - 1</code> outputs (0 if empty); internal size = <code>find_fft_size(a + b - 1)</code>.</td></tr>
+              <tr><td><code>Shape::Span { len }</code></td><td><code>len</code> linear outputs (0 if empty); internal size = <code>find_fft_size(len)</code>.</td></tr>
               <tr><td><code>Shape::Cyclic { n }</code></td><td><code>n</code> outputs; <code>n</code> must satisfy <code>size_parts(n)</code> or returns <code>FftError::NotASize</code>.</td></tr>
             </tbody>
           </table>
           <div class="callout" style="margin:4px 0 0;">
-            Use <code>Convolution::cyclic_len(min)</code> to round any length up to the least supported cyclic size
-            <code>o &middot; 2<sup>k</sup></code>.
+            Use <code>Convolution::cyclic_len(min)</code> or <code>SpectrumPlan::cyclic_len(min)</code> to round any
+            length up to the least supported cyclic size <code>o &middot; 2<sup>k</sup></code>.
           </div>
         </div>
 
@@ -646,19 +652,21 @@ conv.<span class="fn">mul</span>(&amp;x, &amp;y, &amp;<span class="kw">mut</span
         <div class="api-card">
           <div class="api-card-head">
             <span class="api-name">SpectrumPlan&lt;'t&gt;</span>
-            <span class="pill emerald">TABLE_SLOPE = 4 &middot; SPECTRUM = 4N + 1</span>
+            <span class="pill emerald">TABLE_SLOPE = 4 &middot; SPECTRUM = 4N + 4</span>
           </div>
           <p style="margin:0;color:var(--text-muted);font-size:13.2px;">
-            Transform operands <em>once</em> into stages'-order spectra, combine shifted/scaled products in the frequency
-            domain, and invert once (either from 0 or any non-wrapped band).
+            Unified around <code>Shape</code> (<code>Linear</code>, <code>Span</code>, <code>Cyclic</code>). Transform
+            operands once into stages'-order spectra with dynamic error bounds, combine linear/bilinear/shifted terms,
+            and invert approximately or with an exact integer proof.
           </p>
           <table class="method-table">
             <thead><tr><th>Method</th><th>Internal Action</th></tr></thead>
             <tbody>
-              <tr><td><code>new / new_in(min_len, ..)</code></td><td>Plans <code>size = find_fft_size(min_len.max(1))</code>.</td></tr>
-              <tr><td><code>forward(x, storage)</code></td><td>Pads <code>x</code> into <code>storage</code>, runs <code>transform::&lt;FftForward&gt;</code>, sets <code>reach = x.len()</code>.</td></tr>
-              <tr><td><code>zeroed(storage)</code></td><td>Returns lazy empty accumulator (<code>reach = 0</code>, writes zero bytes).</td></tr>
-              <tr><td><code>invert / invert_band</code></td><td>Checks <code>from + min_len &ge; s.reach</code>, runs <code>transform::&lt;FftBackward&gt;</code>, scales by <code>1/size</code>.</td></tr>
+              <tr><td><code>new / new_in(shape, ..)</code></td><td>Plans <code>(size, len) = plan_shape(shape)</code>; also <code>cyclic_len</code>, <code>shape</code>, <code>takes</code>.</td></tr>
+              <tr><td><code>forward[_real|_i64][_into]</code></td><td>Fused norm/integrality load + zero-padded <code>transform::&lt;FftForward&gt;</code>.</td></tr>
+              <tr><td><code>zeroed(storage)</code></td><td>Lazy empty accumulator (<code>reach = 0</code>, zero memory writes).</td></tr>
+              <tr><td><code>invert / invert_band</code></td><td>Checks wrap on linear shapes, runs <code>transform::&lt;FftBackward&gt;</code> + SIMD <code>1/size</code> scale.</td></tr>
+              <tr><td><code>invert_exact / invert_i64</code></td><td>Certified integer rounding (<code>B &lt; 0.5</code> guaranteed, <code>B + d &lt; 1</code> checked, early exit if <code>B &ge; 1</code>).</td></tr>
             </tbody>
           </table>
         </div>
@@ -671,30 +679,32 @@ conv.<span class="fn">mul</span>(&amp;x, &amp;y, &amp;<span class="kw">mut</span
           <table class="method-table">
             <thead><tr><th>Type / Method</th><th>Role</th></tr></thead>
             <tbody>
-              <tr><td><code>SpectrumStorage&lt;'a&gt;</code></td><td>Sealed trait impl'd for <code>&amp;mut [Complex]</code>, <code>&amp;mut [Complex; N]</code>, <code>&amp;mut Vec&lt;Complex&gt;</code>.</td></tr>
-              <tr><td><code>Sign::Plus | Minus</code></td><td>Signs the scalar multiplier in <code>mul_add_shifted</code>.</td></tr>
-              <tr><td><code>s.mul_add(&amp;x, &amp;y)</code></td><td>SIMD <code>add_plain::&lt;FRESH&gt;</code>: overwrites if fresh, FMA-accumulates otherwise.</td></tr>
-              <tr><td><code>s.mul_add_shifted(&amp;x, &amp;y, d, k, sign)</code></td><td>SIMD <code>add_shifted::&lt;FRESH&gt;</code> using factored stack twist table <code>t_run</code>!</td></tr>
-              <tr><td><code>s.mul_assign(&amp;y) / s.square()</code></td><td>In-place unscaled SIMD <code>pointwise_run::&lt;false, SQR&gt;</code>.</td></tr>
+              <tr><td><code>SpectrumStorage&lt;'a&gt;</code></td><td>Sealed trait for <code>&amp;mut [Complex]</code>, <code>&amp;mut [Complex; N]</code>, <code>&amp;mut Vec&lt;Complex&gt;</code>.</td></tr>
+              <tr><td><code>add_assign / sub_assign / add_shifted</code></td><td>Degree-1 linear accumulation (<code>Sign::Plus | Minus</code>), plus <code>neg</code>, <code>scale</code>, <code>scale_complex</code>, <code>shift</code>.</td></tr>
+              <tr><td><code>mul_add[_shifted] / mul_sub</code></td><td>Bilinear accumulation with compensated double-double twist roots (<code>&le; BETA_W</code>).</td></tr>
+              <tr><td><code>sqr_add[_shifted] / sqr_sub</code></td><td>Single-stream <code>csqr</code> square-accumulate (<code>CSQR_GAMMA = &radic;5 u</code>).</td></tr>
+              <tr><td><code>mul_assign / square / mul_conj_* / conj</code></td><td>In-place pointwise ops with fused SIMD <code>(sum_sq, max_sq)</code> tightening; cyclic correlation.</td></tr>
+              <tr><td><code>error_bound / norm_bound / clear / copy_from</code></td><td>Tier-1 certified bound <code>B</code>, exactness flags, and zero-FFT lifecycle reuse.</td></tr>
             </tbody>
           </table>
         </div>
 
         <div class="api-card full">
           <div class="code-block-wrap">
-            <pre><code id="code-spec"><span class="kw">use</span> bigbits_fft::{<span class="ty">Complex</span>, <span class="ty">Sign</span>, <span class="ty">SpectrumPlan</span>, <span class="ty">Tuning</span>};
+            <pre><code id="code-spec"><span class="kw">use</span> bigbits_fft::{<span class="ty">Complex</span>, <span class="ty">Shape</span>, <span class="ty">Sign</span>, <span class="ty">SpectrumPlan</span>, <span class="ty">Tuning</span>};
 
-<span class="kw">let</span> plan = <span class="ty">SpectrumPlan</span>::<span class="fn">new</span>(<span class="num">4</span>, &amp;<span class="ty">Tuning</span>::<span class="fn">default</span>())?;
+<span class="kw">let</span> plan = <span class="ty">SpectrumPlan</span>::<span class="fn">new</span>(<span class="ty">Shape</span>::Span { len: <span class="num">4</span> }, &amp;<span class="ty">Tuning</span>::<span class="fn">default</span>())?;
 <span class="kw">let</span> w = plan.<span class="fn">spectrum_len</span>();
 <span class="kw">let mut</span> store = <span class="mac">vec!</span>[<span class="ty">Complex</span>::ZERO; <span class="num">3</span> * w];
 <span class="kw">let</span> (xs, rest) = store.<span class="fn">split_at_mut</span>(w);
 <span class="kw">let</span> (ys, acc) = rest.<span class="fn">split_at_mut</span>(w);
 <span class="kw">let</span> (sx, sy) = (plan.<span class="fn">forward</span>(&amp;x, xs), plan.<span class="fn">forward</span>(&amp;y, ys));
 <span class="kw">let mut</span> sum = plan.<span class="fn">zeroed</span>(acc);
-sum.<span class="fn">mul_add</span>(&amp;sx, &amp;sy);                              <span class="cmt">// + x * y</span>
-sum.<span class="fn">mul_add_shifted</span>(&amp;sy, &amp;sy, <span class="num">1</span>, <span class="num">2.0</span>, <span class="ty">Sign</span>::Minus); <span class="cmt">// - 2 * z * y^2</span>
-<span class="kw">let mut</span> out = [<span class="ty">Complex</span>::ZERO; <span class="num">4</span>];
-plan.<span class="fn">invert</span>(sum, &amp;<span class="kw">mut</span> out);</code></pre>
+sum.<span class="fn">mul_add</span>(&amp;sx, &amp;sy);                         <span class="cmt">// + x * y</span>
+sum.<span class="fn">sqr_add_shifted</span>(&amp;sy, <span class="num">1</span>, <span class="num">2.0</span>, <span class="ty">Sign</span>::Minus); <span class="cmt">// - 2 * z * y^2</span>
+<span class="mac">assert!</span>(sum.<span class="fn">error_bound</span>() &lt; <span class="num">1e-12</span>);
+<span class="kw">let mut</span> out = [<span class="num">0i64</span>; <span class="num">4</span>];
+plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> out)?;               <span class="cmt">// exact [3, -8, -40, -32]</span></code></pre>
             <button class="copy-btn" data-copy-target="code-spec">Copy</button>
           </div>
         </div>
@@ -728,6 +738,9 @@ plan.<span class="fn">invert</span>(sum, &amp;<span class="kw">mut</span> out);<
           <ul class="arch-list" style="margin:0;">
             <li>FftError::TooLarge { len } &mdash; exceeds usize addressing</li>
             <li>FftError::NotASize { n } &mdash; cyclic n not of form o * 2^k</li>
+            <li>FftError::Imprecise { len_a, len_b } &mdash; Product past checked precision bound</li>
+            <li>FftError::Unproven { len_a, len_b } &mdash; Product per-call check could not prove exact</li>
+            <li>FftError::UnprovenSpectrum { len } &mdash; exact spectrum inversion unproven or non-integer</li>
           </ul>
         </div>
 
@@ -930,44 +943,44 @@ plan.<span class="fn">invert</span>(sum, &amp;<span class="kw">mut</span> out);<
     "spectrum-batch": [
       {
         title: "Transform Shared Operands Once",
-        fn: "plan.forward(&x, xs), plan.forward(&y, ys)",
+        fn: "plan.forward[_real|_i64](&x, xs)",
         file: "src/spectrum.rs",
-        summary: "Transforms each reusable operand exactly once into caller-lent SpectrumStorage (size = find_fft_size(min_len.max(1))), leaving it in stages' order and recording reach = x.len().",
-        math: "sx = DIF_size(x) [reach = |x|],  sy = DIF_size(y) [reach = |y|]",
+        summary: "Plans SpectrumPlan::new(Shape::Span | Linear | Cyclic, &t), fuses exact norm/integrality loading with zero-padded transform::<FftForward>, and initializes SpectrumError (a1/a2/ainf, e1/e2/einf) and reach = x.len().",
+        math: "sx = DIF_size(x) [a2 = ||x||_2, e2 = rho_f ||x||_2, einf = rho_b ||x||_1]",
         buffers: [
-          { name: "xs, ys: SpectrumStorage", access: "W", desc: "Each holds size Complex values; reusable across unlimited terms" },
+          { name: "xs, ys: SpectrumStorage", access: "W", desc: "Aligned 64B slice of size Complex values; reusable across unlimited terms" },
         ],
       },
       {
         title: "Lazy Zeroed Accumulator",
         fn: "let mut sum = plan.zeroed(acc)",
         file: "src/spectrum.rs",
-        summary: "Creates a Spectrum with reach = 0 without touching a single byte of acc! The first accumulation dispatches const FRESH = true and overwrites stale storage directly.",
-        math: "sum.reach = 0  =>  fresh() == true  (zero memory writes)",
+        summary: "Creates a Spectrum with reach = 0 and SpectrumError::ZERO without touching a single byte of acc; clear() resets an existing spectrum just as cheaply. First accumulation uses const FRESH = true to overwrite directly.",
+        math: "sum.reach = 0  =>  is_zero() == true  (zero memory writes)",
         buffers: [
-          { name: "acc: SpectrumStorage", access: "R", desc: "Untouched until first mul_add / mul_add_shifted" },
+          { name: "acc: SpectrumStorage", access: "R", desc: "Untouched until first accumulation (add_shifted / mul_add / sqr_add)" },
         ],
       },
       {
-        title: "Unshifted & Shifted Spectral Sums",
-        fn: "sum.mul_add(&sx, &sy) + mul_add_shifted(..., d, s, Sign)",
-        file: "src/spectrum.rs",
-        summary: "Unshifted terms run SIMD add_plain. Shifted terms compute factored phases w_n^(d*k) directly in stages' order via stack-resident pre-deinterleaved t_run (size twist_run <= 1024) + one base root per run, updating sum.reach = max(reach, (x.reach + y.reach - 1) + shift).",
-        math: "acc[slot] +/-= scale * x[slot] * y[slot] * (t_run[l] * base_{b,h})",
+        title: "Linear, Bilinear, Shifted & Square Sums",
+        fn: "add_shifted / mul_add[_shifted] / sqr_add[_shifted] / mul_assign / square",
+        file: "src/spectrum.rs & src/bound.rs",
+        summary: "Shifted terms factor phases via bit-doubled compensated double-double roots (within BETA_W, bit-identical across backends). Every mutating kernel fuses blocked SIMD (sum_sq, max_sq) reductions to tighten SpectrumError across chained products and cancellation.",
+        math: "acc[slot] +/-= scale * term * (t_run_dd[l] * base_dd_{b,h})  |  ||Z||_p <= ||Z~||_p + ||E||_p",
         buffers: [
-          { name: "acc (sum.points)", access: "RW", desc: "Overwritten on first term (FRESH=true), FMA-added after" },
-          { name: "stack t_run[<=1024]", access: "RW", desc: "Small L1-resident stack buffer; zero heap" },
+          { name: "acc (sum.points)", access: "RW", desc: "Overwritten when FRESH=true, FMA-accumulated after with fused norm tightening" },
+          { name: "stack t_run[<=1024]", access: "RW", desc: "L1-resident stack buffer filled by root_dd doubling; zero heap" },
         ],
       },
       {
-        title: "Invert Full or Middle Band",
-        fn: "plan.invert(sum, &mut out) / invert_band(sum, from, &mut band)",
+        title: "Invert Approximate or Certified Exact",
+        fn: "invert[_band] -> ()  |  invert[_band]_exact / _i64 -> Result",
         file: "src/spectrum.rs",
-        summary: "Verifies from + min_len >= sum.reach (guaranteeing any cyclic wrap-around lands strictly below from), consumes sum in place via transform::<FftBackward>, and scales [from..from+len) by 1/size into out.",
-        math: "band[j] = (1 / size) * DIT(sum)[from + j]  (exact even if reach > size!)",
+        summary: "Linear/Span plans assert from + len >= reach; Cyclic plans wrap mod n freely. Exact methods early-exit with FftError::UnprovenSpectrum before backward FFT if B >= 1 or non-integer, guarantee exact rounding for B < 0.5, and certify fl(B + d) < 1 via SIMD rounding-distance check for 0.5 <= B < 1.",
+        math: "B = (1 + sigma)(e1 + rho_b * t1) + sigma * a1  |  exact iff B < 0.5 or fl(B + d) < 1",
         buffers: [
-          { name: "sum.points", access: "RW", desc: "Consumed by value (in-place DIT)" },
-          { name: "out / band", access: "W", desc: "Receives exact scaled coefficients [from..from+len)" },
+          { name: "sum.points", access: "RW", desc: "Consumed by value (in-place DIT); use copy_from to keep a copy" },
+          { name: "out / band", access: "W", desc: "Complex or i64 coefficients [from..from+len)" },
         ],
       },
     ],
@@ -1270,28 +1283,29 @@ plan.<span class="fn">invert</span>(sum, &amp;<span class="kw">mut</span> out);<
           ? `<strong>Plan refused!</strong> <code>${fmtNum(a)}</code> is not of the form <code>o * 2^k</code> with <code>o &isin; {1,3,5,7,9,15,21,25,27,45}</code>, so <code>Convolution::new</code> returns <code>Err(FftError::NotASize { n: ${fmtNum(a)} })</code>. Showing factorization for <code>Convolution::cyclic_len(${fmtNum(a)}) = ${fmtNum(nextValid)}</code> instead.`
           : `<strong>Valid cyclic length:</strong> <code>len == size == ${fmtNum(a)}</code>, so <code>mul</code> transforms directly inside <code>out</code> and accepts any inputs with <code>x.len() &le; ${fmtNum(a)}</code> and <code>y.len() &le; ${fmtNum(a)}</code>.`;
       } else {
-        // SpectrumPlan
-        const size = findFftSize(Math.max(1, a));
+        // SpectrumPlan (Shape::Span { len: a })
+        const size = a === 0 ? 0 : findFftSize(a);
         transformN = size;
-        const tableLen = Math.max(0, size - 1);
-        const tableBound = 2 * a;
-        const specBound = 2 * a + 1;
-        const pow2 = Math.pow(2, Math.ceil(Math.log2(Math.max(1, a))));
-        const savedPct = Math.max(0, (1 - size / pow2) * 100);
+        const tableLen = size <= 1 ? 0 : size - 1 + 18;
+        const specLen = size === 0 ? 0 : size + 3;
+        const tableBound = 2 * a + 18;
+        const specBound = 2 * a + 4;
+        const pow2 = a === 0 ? 0 : Math.pow(2, Math.ceil(Math.log2(a)));
+        const savedPct = pow2 === 0 ? 0 : Math.max(0, (1 - size / pow2) * 100);
 
         summaryCards = [
-          { k: "spectrum_len() / size", v: fmtNum(size), sub: `${sizeParts(size).odd} × 2^${sizeParts(size).twos} Complex` },
-          { k: "plan.len() (min_len)", v: `${fmtNum(a)} coeffs`, sub: formatBytes(a * 16) },
+          { k: "spectrum_len() / size", v: fmtNum(specLen), sub: size === 0 ? "Empty span (0 Complex)" : `${fmtNum(size)} (${sizeParts(size).odd} × 2^${sizeParts(size).twos}) + 3 align` },
+          { k: "plan.len() (Shape::Span)", v: `${fmtNum(a)} coeffs`, sub: formatBytes(a * 16) },
           { k: "table_len()", v: `${fmtNum(tableLen)} Complex`, sub: formatBytes(tableLen * 16) },
-          { k: "1 Spectrum size", v: formatBytes(size * 16), sub: `${fmtNum(size)} Complex in storage` },
+          { k: "1 Spectrum storage", v: formatBytes(specLen * 16), sub: `${fmtNum(specLen)} Complex (64B aligned)` },
         ];
 
         boundBars = [
-          { label: `tables: ${fmtNum(tableLen)} / ${fmtNum(tableBound)} Complex (2 * min_len)`, used: tableLen, max: Math.max(1, tableBound), cls: "amber" },
-          { label: `spectrum: ${fmtNum(size)} / ${fmtNum(specBound)} Complex (2 * min_len + 1)`, used: size, max: Math.max(1, specBound), cls: "emerald" },
+          { label: `tables: ${fmtNum(tableLen)} / ${fmtNum(tableBound)} Complex (2 * len + 18)`, used: tableLen, max: Math.max(1, tableBound), cls: "amber" },
+          { label: `spectrum: ${fmtNum(specLen)} / ${fmtNum(specBound)} Complex (2 * len + 4)`, used: specLen, max: Math.max(1, specBound), cls: "emerald" },
         ];
 
-        reuseHtml = `<strong>Middle-product band safety:</strong> <code>invert_band(s, from, out)</code> succeeds whenever <code>from + out.len() &le; ${fmtNum(a)}</code> and <code>from + ${fmtNum(a)} &ge; s.reach</code>.<br/><strong>Smooth sizing gain:</strong> vs power-of-two <code>${fmtNum(pow2)}</code>, each stored spectrum uses <strong>${savedPct.toFixed(1)}%</strong> less RAM.`;
+        reuseHtml = `<strong>Middle-product band safety:</strong> On <code>Shape::Span { len: ${fmtNum(a)} }</code>, <code>invert_band[_exact|_i64](s, from, out)</code> succeeds whenever <code>from + out.len() &le; ${fmtNum(a)}</code> and <code>from + ${fmtNum(a)} &ge; s.reach()</code>; use <code>Shape::Cyclic { n }</code> for wrap-around spectra.<br/><strong>Smooth sizing gain:</strong> vs power-of-two <code>${fmtNum(pow2)}</code>, each stored spectrum uses <strong>${savedPct.toFixed(1)}%</strong> less RAM.`;
       }
 
       summaryEl.innerHTML = summaryCards

@@ -113,12 +113,12 @@ fn main() -> Result<(), bigbits_fft::FftError> {
 ### Spectra
 
 ```rust
-use bigbits_fft::{Complex, Sign, SpectrumPlan, Tuning};
+use bigbits_fft::{Complex, Shape, Sign, SpectrumPlan, Tuning};
 
 fn main() -> Result<(), bigbits_fft::FftError> {
     let x = [Complex::new(1.0, 0.0), Complex::new(2.0, 0.0)];
     let y = [Complex::new(3.0, 0.0), Complex::new(4.0, 0.0)];
-    let plan = SpectrumPlan::new(4, &Tuning::default())?;
+    let plan = SpectrumPlan::new(Shape::Span { len: 4 }, &Tuning::default())?;
     let w = plan.spectrum_len();
     let mut store = vec![Complex::ZERO; 3 * w];
     let (xs, rest) = store.split_at_mut(w);
@@ -126,15 +126,23 @@ fn main() -> Result<(), bigbits_fft::FftError> {
     let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
     let mut sum = plan.zeroed(acc);
     sum.mul_add(&sx, &sy);
-    sum.mul_add_shifted(&sy, &sy, 1, 2.0, Sign::Minus);
-    let mut out = [Complex::ZERO; 4];
-    plan.invert(sum, &mut out);
-    for (got, want) in out.iter().zip([3.0, -8.0, -40.0, -32.0]) {
-        assert!((got.re - want).abs() < 1e-11 && got.im.abs() < 1e-11);
-    }
+    sum.sqr_add_shifted(&sy, 1, 2.0, Sign::Minus);
+    assert!(sum.error_bound() < 1e-12);
+    let mut out = [0i64; 4];
+    plan.invert_i64(sum, &mut out)?;
+    assert_eq!(out, [3, -8, -40, -32]);
     Ok(())
 }
 ```
+
+`SpectrumPlan` takes the same [`Shape`] as `Convolution`: `Shape::Linear { a, b }` or
+`Shape::Span { len }` for non-wrapping linear/middle-product spectra, and `Shape::Cyclic { n }`
+for wraparound spectra mod `z^n - 1` (including `conj`, `mul_conj_assign`, and `mul_conj_add`).
+Every `Spectrum` tracks a rigorous upper bound on its post-inversion floating-point error
+(`error_bound`, tightened dynamically via fused SIMD norm measurements across chained products
+and cancelling sums). Integer-valued and Gaussian-integer spectra can be inverted with an
+exactness proof via `invert_exact`, `invert_band_exact`, `invert_i64`, and `invert_band_i64`
+(returning `FftError::UnprovenSpectrum` before running the backward FFT if `error_bound() >= 1`).
 
 ## Static callers & `no_std`
 

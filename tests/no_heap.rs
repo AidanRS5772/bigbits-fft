@@ -147,7 +147,8 @@ fn spectra_on_lent_tables_take_no_heap() {
     for (la, lb) in SHAPES {
         let (x, y) = (cvec(la, 13), cvec(lb, 17));
         let len = (la + lb + 3).max(2 * la);
-        let cached = SpectrumPlan::new(len, &t).unwrap();
+        let shape = Shape::Span { len };
+        let cached = SpectrumPlan::new(shape, &t).unwrap();
         let w = cached.spectrum_len();
         let mut store = vec![Complex::ZERO; 3 * w];
 
@@ -158,6 +159,7 @@ fn spectra_on_lent_tables_take_no_heap() {
             let mut sum = plan.zeroed(&mut *s2);
             sum.mul_add(&fx, &fy);
             sum.mul_add_shifted(&fx, &fy, 3, 2.0, Sign::Minus);
+            sum.add_shifted(&fx, 1, 0.5, Sign::Plus);
             plan.invert(sum, out1);
             let mut sq = plan.forward(&x, &mut *s2);
             sq.square();
@@ -169,15 +171,35 @@ fn spectra_on_lent_tables_take_no_heap() {
         let (mut g1, mut g2) = (vec![Complex::ZERO; len], vec![Complex::ZERO; band]);
         run(&cached, &mut store, &mut w1, &mut w2);
 
-        let mut tables = vec![Complex::ZERO; SpectrumPlan::table_len(len).unwrap()];
+        let mut tables = vec![Complex::ZERO; SpectrumPlan::table_len(shape).unwrap()];
         let made = allocations(|| {
-            let lent = SpectrumPlan::new_in(len, &mut tables, &t).unwrap();
+            let lent = SpectrumPlan::new_in(shape, &mut tables, &t).unwrap();
             run(&lent, &mut store, &mut g1, &mut g2);
         });
         assert_eq!(made, 0, "SpectrumPlan {len} on lent tables allocated");
         assert_eq!(g1, w1);
         assert_eq!(g2, w2);
     }
+
+    // Exact integer spectrum inversion + cyclic plan on lent tables also allocate nothing.
+    let cyc_n = SpectrumPlan::cyclic_len(128).unwrap();
+    let cyc_shape = Shape::Cyclic { n: cyc_n };
+    let mut cyc_tables = vec![Complex::ZERO; SpectrumPlan::table_len(cyc_shape).unwrap()];
+    let mut cyc_store = vec![Complex::ZERO; 3 * (cyc_n + 4)];
+    let xi: Vec<i64> = (0..64).map(|i| (i as i64 * 17) - 500).collect();
+    let mut out_i64 = vec![0i64; cyc_n];
+    let made = allocations(|| {
+        let plan = SpectrumPlan::new_in(cyc_shape, &mut cyc_tables, &t).unwrap();
+        let w = plan.spectrum_len();
+        let (s0, rest) = cyc_store.split_at_mut(w);
+        let (s1, _) = rest.split_at_mut(w);
+        let sx = plan.forward_i64(&xi, s0);
+        let mut acc = plan.zeroed(s1);
+        acc.sqr_add_shifted(&sx, 5, 3.0, Sign::Plus);
+        acc.add_shifted(&sx, 2, 1.0, Sign::Minus);
+        plan.invert_i64(acc, &mut out_i64).unwrap();
+    });
+    assert_eq!(made, 0, "exact cyclic SpectrumPlan on lent tables allocated");
 }
 
 #[repr(C)]
@@ -230,7 +252,7 @@ fn on_the_stack<const N: usize>() {
     let mut sy = Words::<Complex, N, { SpectrumPlan::SPECTRUM_SLOPE }, { SpectrumPlan::SPECTRUM_EXTRA }>::new(Complex::ZERO);
     let mut s_out = [[Complex::ZERO; N]; 2];
     let made = allocations(|| {
-        let plan = SpectrumPlan::new_in(2 * N, s_tw.slice(), &t).unwrap();
+        let plan = SpectrumPlan::new_in(Shape::Span { len: 2 * N }, s_tw.slice(), &t).unwrap();
         let fy = plan.forward(&cy, sy.slice());
         let mut prod = plan.forward(&cx, sx.slice());
         prod.mul_assign(&fy);

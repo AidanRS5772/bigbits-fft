@@ -36,10 +36,10 @@ mod precision_tests;
 pub struct ReadmeDoctests;
 
 // The public API: 10 names, with `Tuning` below.
-pub use convolution::{Convolution, Shape};
+pub use convolution::Convolution;
 pub use product::Product;
 pub use simd::Complex;
-pub use size::FftError;
+pub use size::{FftError, Shape};
 pub use spectrum::{Sign, Spectrum, SpectrumPlan, SpectrumStorage};
 
 // Not API: low-level transforms, reorderings, tables and diagnostics for benches, examples and tests.

@@ -2,7 +2,7 @@
 //! tables, plus the bit-reversed recombine roots for `Product`. Backward is forward's conjugate
 //! transpose on the same roots, so there is no inverse table.
 
-use super::simd::{align_points, align_words, as_complex_mut, by_arch, cmul, root_dd, two_sum_v, Complex, Dd, DdC, Lanes, ALIGN};
+use super::simd::{align_points, align_words, as_complex_mut, by_arch, root_dd, two_sum_v, Complex, Dd, DdC, Lanes, ALIGN};
 use super::size::{fft_table_points, product_table_words, recombine_tw_len, FFT_ODD_PARTS};
 #[cfg(feature = "std")]
 use super::size::size_parts;
@@ -238,7 +238,7 @@ unsafe fn dd_products_lanes<V: Lanes>(hi: *const Complex, lo: *const Complex, a:
 
 // `(dst_hi, dst_lo)[i] = a * (hi[i] + lo[i])` for `i < n`, as double-doubles.
 #[inline(always)]
-unsafe fn dd_products_on<V: Lanes>(n: usize, (hi, lo): (*const Complex, *const Complex), a: DdC, (dh, dl): (*mut Complex, *mut Complex)) {
+pub(crate) unsafe fn dd_products_on<V: Lanes>(n: usize, (hi, lo): (*const Complex, *const Complex), a: DdC, (dh, dl): (*mut Complex, *mut Complex)) {
     let whole = n - n % V::N;
     let mut i = 0;
     while i < whole {
@@ -283,17 +283,17 @@ unsafe fn fill_blocks_on<V: Lanes>(bases: &DdRoots, steps: &DdRoots, anchor: imp
 }
 
 // 64 double-double roots as `hi` and `lo` parts.
-type DdRoots = ([Complex; ANCHOR_BLOCK], [Complex; ANCHOR_BLOCK]);
+pub(crate) type DdRoots = ([Complex; ANCHOR_BLOCK], [Complex; ANCHOR_BLOCK]);
 
 #[inline(always)]
-unsafe fn doubled_roots<V: Lanes>(head: usize, root: impl Fn(usize) -> DdC) -> DdRoots {
+pub(crate) unsafe fn doubled_roots<V: Lanes>(head: usize, root: impl Fn(usize) -> DdC) -> DdRoots {
     let (mut hi, mut lo) = ([Complex::ZERO; ANCHOR_BLOCK], [Complex::ZERO; ANCHOR_BLOCK]);
     double_roots_on::<V>(head, (&mut hi, &mut lo), root);
     (hi, lo)
 }
 
 #[inline(always)]
-unsafe fn round_products_on<V: Lanes>(hi: &[Complex], lo: &[Complex], a: DdC, dst: &mut [Complex]) {
+pub(crate) unsafe fn round_products_on<V: Lanes>(hi: &[Complex], lo: &[Complex], a: DdC, dst: &mut [Complex]) {
     let len = dst.len();
     debug_assert!(hi.len() >= len && lo.len() >= len);
     let whole = len - len % V::N;
@@ -398,26 +398,6 @@ unsafe fn fill_recombine_tw_on<V: Lanes>(oracle: &RootOracle, m: usize, dst: &mu
 }
 
 by_arch!(fn fill_recombine_tw<>(oracle: &RootOracle, m: usize, dst: &mut [Complex]) => fill_recombine_tw_on);
-
-// Kept for `Spectrum`'s twist tables: `dst[i] = src[i] * anchor`.
-#[inline(always)]
-pub(crate) unsafe fn scale_complex_on<V: Lanes>(src: &[Complex], dst: &mut [Complex], anchor: Complex) {
-    debug_assert!(src.len() == dst.len());
-    let len = src.len();
-    let whole = len - len % V::N;
-    let a = (V::splat(anchor.re), V::splat(anchor.im));
-    let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
-    let mut i = 0;
-    while i < whole {
-        let (yr, yi) = cmul(V::load_complex(sp.add(i)), a);
-        V::store_complex(dp.add(i), yr, yi);
-        i += V::N;
-    }
-    while i < len {
-        *dp.add(i) = *sp.add(i) * anchor;
-        i += 1;
-    }
-}
 
 // -----------------------------------------------------------------------------
 // Lent twiddle tables (zero allocation, `no_std` and `std` `*_in` constructors)

@@ -554,7 +554,8 @@ fn test_spectra_match_naive() {
         let shift = min_len.saturating_sub(2 * lb).min(min_len / 3);
 
         for t in tunings {
-            let plan = SpectrumPlan::new(min_len, &t).unwrap();
+            let plan = SpectrumPlan::new(Shape::Span { len: min_len }, &t).unwrap();
+            assert_eq!(plan.shape(), Shape::Span { len: min_len });
             let w = plan.spectrum_len();
             let mut store = vec![Complex::ZERO; 4 * w];
             let mut parts = store.chunks_exact_mut(w);
@@ -570,11 +571,12 @@ fn test_spectra_match_naive() {
             // sum = x * y - 2.5 * shift(y^2, shift) + 0.5 * shift(x * y, 1 if fits)
             let mut sum = plan.zeroed(acc);
             sum.mul_add(&sx, &sy);
-            sum.mul_add_shifted(&sy, &sy, shift, 2.5, Sign::Minus);
+            sum.sqr_add_shifted(&sy, shift, 2.5, Sign::Minus);
             let s2 = usize::from(la + lb <= min_len);
             if s2 > 0 {
                 sum.mul_add_shifted(&sx, &sy, s2, 0.5, Sign::Plus);
             }
+            let bnd = sum.error_bound();
             let mut out = vec![Complex::ZERO; min_len];
             plan.invert(sum, &mut out);
 
@@ -591,7 +593,7 @@ fn test_spectra_match_naive() {
                 }
             }
             assert!(
-                max_diff(&out, &want) / max_norm(&want) < 1e-11,
+                max_diff(&out, &want) <= bnd + 1e-10 * max_norm(&want) && max_diff(&out, &want) / max_norm(&want) < 1e-11,
                 "spectrum batch mismatch at min_len={min_len}, t={t:?}"
             );
 
@@ -625,7 +627,7 @@ fn test_spectra_match_naive() {
     let s = 40;
     let long = complex_vec(2 * s - 1, 1111);
     let short = complex_vec(s, 2222);
-    let plan = SpectrumPlan::new(2 * s + 1, &Tuning::default()).unwrap();
+    let plan = SpectrumPlan::new(Shape::Span { len: 2 * s + 1 }, &Tuning::default()).unwrap();
     let w = plan.spectrum_len();
     let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
     let mut p = plan.forward(&long, &mut a);
@@ -654,7 +656,7 @@ fn test_lent_tables_leave_cache_alone() {
     let mut c_out_c = vec![Complex::ZERO; c_cached.len()];
     let mut c_scr = vec![Complex::ZERO; c_cached.scratch_len()];
     c_cached.mul(&cx, &cy, &mut c_out_c, &mut c_scr);
-    let s_cached = SpectrumPlan::new(cx.len() + cy.len(), &t).unwrap();
+    let s_cached = SpectrumPlan::new(Shape::Span { len: cx.len() + cy.len() }, &t).unwrap();
     let mut s_store = vec![Complex::ZERO; 2 * s_cached.spectrum_len()];
     let (s0, s1) = s_store.split_at_mut(s_cached.spectrum_len());
     let mut sp = s_cached.forward(&cx, s0);
@@ -676,8 +678,9 @@ fn test_lent_tables_leave_cache_alone() {
     let mut c_out_l = vec![Complex::ZERO; c_lent.len()];
     c_lent.mul(&cx, &cy, &mut c_out_l, &mut c_scr);
 
-    let mut s_tw = vec![Complex::new(f64::NAN, f64::NAN); SpectrumPlan::table_len(cx.len() + cy.len()).unwrap()];
-    let s_lent = SpectrumPlan::new_in(cx.len() + cy.len(), &mut s_tw, &t).unwrap();
+    let s_shape = Shape::Span { len: cx.len() + cy.len() };
+    let mut s_tw = vec![Complex::new(f64::NAN, f64::NAN); SpectrumPlan::table_len(s_shape).unwrap()];
+    let s_lent = SpectrumPlan::new_in(s_shape, &mut s_tw, &t).unwrap();
     let (s0, s1) = s_store.split_at_mut(s_lent.spectrum_len());
     let mut sp = s_lent.forward(&cx, s0);
     sp.mul_assign(&s_lent.forward(&cy, s1));
@@ -784,7 +787,7 @@ fn test_buffers_align_wherever_they_start() {
         }
     }
 
-    let plan = SpectrumPlan::new(cx.len() + cy.len(), &t).unwrap();
+    let plan = SpectrumPlan::new(Shape::Span { len: cx.len() + cy.len() }, &t).unwrap();
     let w = plan.spectrum_len();
     let mut want = vec![Complex::ZERO; plan.len()];
     let (mut s0, mut s1) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
@@ -844,9 +847,10 @@ fn test_plans_are_within_their_linear_bounds() {
         assert!(ctw <= Convolution::TABLE_SLOPE * l / 2 + Convolution::TABLE_EXTRA, "Convolution table bound at l={l}");
         assert!(c.scratch_len() <= Convolution::SCRATCH_SLOPE * l / 2 + Convolution::SCRATCH_EXTRA, "Convolution scratch bound at l={l}");
 
-        // SpectrumPlan with min_len == l.
-        let sp = SpectrumPlan::new(l, &t).unwrap();
-        let stw = SpectrumPlan::table_len(l).unwrap();
+        // SpectrumPlan with Span { len: l }.
+        let s_shape = Shape::Span { len: l };
+        let sp = SpectrumPlan::new(s_shape, &t).unwrap();
+        let stw = SpectrumPlan::table_len(s_shape).unwrap();
         assert!(stw <= SpectrumPlan::TABLE_SLOPE * l / 2 + SpectrumPlan::TABLE_EXTRA, "Spectrum table bound at l={l}");
         assert!(sp.spectrum_len() <= SpectrumPlan::SPECTRUM_SLOPE * l / 2 + SpectrumPlan::SPECTRUM_EXTRA, "Spectrum bound at l={l}");
         assert!(find_fft_size(l).unwrap() >= l.max(1));
@@ -901,7 +905,7 @@ fn test_any_tuning_gives_the_same_results() {
         conv.mul(&cx, &cy, &mut cout, &mut cscr);
         assert!(max_diff(&cout, &want_conv) / max_norm(&want_conv) < 1e-11, "Convolution mismatch under {t:?}");
 
-        let sp = SpectrumPlan::new(cx.len() + cy.len(), &t).unwrap();
+        let sp = SpectrumPlan::new(Shape::Span { len: cx.len() + cy.len() }, &t).unwrap();
         let w = sp.spectrum_len();
         let mut store = vec![Complex::ZERO; 3 * w];
         let (s0, rest) = store.split_at_mut(w);
@@ -931,12 +935,148 @@ fn test_product_panics_on_too_long_operands() {
 #[should_panic(expected = "what wraps")]
 fn test_spectrum_panics_on_wrapped_band() {
     let t = Tuning::default();
-    let plan = SpectrumPlan::new(8, &t).unwrap();
+    let plan = SpectrumPlan::new(Shape::Span { len: 8 }, &t).unwrap();
     let w = plan.spectrum_len();
     let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
     let mut s = plan.forward(&[Complex::ONE; 6], &mut a);
     s.mul_assign(&plan.forward(&[Complex::ONE; 6], &mut b));
+    assert!(s.will_wrap(2));
     let mut out = [Complex::ZERO; 4];
-    // reach = 11, min_len = 8, from = 2 => 2 + 8 = 10 < 11 -> wraps!
+    // reach = 11, len = 8, from = 2 => 2 + 8 = 10 < 11 -> wraps!
     plan.invert_band(s, 2, &mut out);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[should_panic(expected = "Shape::Cyclic")]
+fn test_spectrum_conj_panics_on_linear_plan() {
+    let t = Tuning::default();
+    let plan = SpectrumPlan::new(Shape::Span { len: 8 }, &t).unwrap();
+    let mut buf = vec![Complex::ZERO; plan.spectrum_len()];
+    let mut s = plan.forward(&[Complex::ONE, Complex::new(2.0, 1.0)], &mut buf);
+    s.conj();
+}
+
+#[test]
+fn test_spectrum_expanded_operations_and_edge_cases() {
+    let t = Tuning::default();
+
+    // 1. Empty Span / Linear plan edge cases (zero table_len, zero spectrum_len, empty invert_exact).
+    for empty_shape in [Shape::Span { len: 0 }, Shape::Linear { a: 0, b: 5 }] {
+        let p = SpectrumPlan::new(empty_shape, &t).unwrap();
+        assert!(p.is_empty() && p.spectrum_len() == 0);
+        assert_eq!(SpectrumPlan::table_len(empty_shape).unwrap(), 0);
+        assert!(p.takes(0) && !p.takes(1));
+        let mut s = p.forward(&[], &mut []);
+        s.scale(2.0);
+        s.neg();
+        s.shift(3);
+        s.square();
+        assert!(s.is_zero() && s.error_bound() == 0.0);
+        p.invert_exact(s, &mut []).unwrap();
+    }
+
+    // 2. Cyclic plan refusal on non-size, cyclic_len, wraparound without panic, conj & correlation.
+    assert_eq!(SpectrumPlan::new(Shape::Cyclic { n: 11 }, &t).unwrap_err(), FftError::NotASize { n: 11 });
+    let n = SpectrumPlan::cyclic_len(11).unwrap();
+    assert_eq!(n, 12);
+    let cyc = SpectrumPlan::new(Shape::Cyclic { n }, &t).unwrap();
+    let w = cyc.spectrum_len();
+    let (mut b0, mut b1, mut b2) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+    let x = [Complex::new(1.0, 2.0), Complex::new(-3.0, 1.0), Complex::new(4.0, -2.0), Complex::new(0.0, 5.0)];
+    let y = [Complex::new(2.0, -1.0), Complex::new(3.0, 4.0), Complex::new(-1.0, 2.0)];
+    let sx = cyc.forward(&x, &mut b0);
+    let sy = cyc.forward(&y, &mut b1);
+    let mut s = cyc.zeroed(&mut b2);
+    s.copy_from(&sx);
+    s.mul_conj_assign(&sy);
+    assert!(!s.will_wrap(0));
+    let mut got = vec![Complex::ZERO; n];
+    cyc.invert_exact(s, &mut got).unwrap();
+    let mut want = vec![Complex::ZERO; n];
+    for (i, &xi) in x.iter().enumerate() {
+        for (j, &yj) in y.iter().enumerate() {
+            want[(i + n - j) % n] += xi * yj.conj();
+        }
+    }
+    assert_eq!(got, want);
+
+    // conj alone: F^{-1}(conj(F(x)))[k] = conj(x[-k mod n])
+    let mut sc = cyc.forward(&x, &mut b2);
+    sc.conj();
+    cyc.invert_exact(sc, &mut got).unwrap();
+    for (k, &got_k) in got.iter().enumerate() {
+        let src_idx = (n - k) % n;
+        let expected = if src_idx < x.len() { x[src_idx].conj() } else { Complex::ZERO };
+        assert_eq!(got_k, expected);
+    }
+
+    // 3. Linear ops: add_assign, sub_assign, add_shifted, neg, scale, scale_complex, shift,
+    //    mul_sub, sqr_add, sqr_sub, clear, copy_from, forward_real, forward_i64, forward_into.
+    let plan = SpectrumPlan::new(Shape::Span { len: 16 }, &t).unwrap();
+    let pw = plan.spectrum_len();
+    let (mut a_buf, mut b_buf, mut c_buf, mut d_buf) = (
+        vec![Complex::ZERO; pw],
+        vec![Complex::ZERO; pw],
+        vec![Complex::ZERO; pw],
+        vec![Complex::ZERO; pw],
+    );
+    let ai = [1i64, -2, 3, 4];
+    let bi = [5i64, 0, -1, 2];
+    let af: Vec<f64> = ai.iter().map(|&v| v as f64).collect();
+    let mut sa = plan.forward_real(&af, &mut a_buf);
+    let sb = plan.forward_i64(&bi, &mut b_buf);
+    // Test reload via forward_i64_into & forward_into
+    plan.forward_i64_into(&ai, &mut sa);
+
+    // Build: (2 * shift(a, 1) - b) + (a^2 - b^2) - a*b
+    let mut acc = plan.zeroed(&mut c_buf);
+    acc.copy_from(&sa);
+    acc.shift(1);
+    acc.scale(2.0);
+    acc.sub_assign(&sb);
+    acc.sqr_add(&sa);
+    acc.sqr_sub(&sb);
+    acc.mul_sub(&sa, &sb);
+    // Double check neg + add_assign cancels to 0!
+    let mut mirror = plan.zeroed(&mut d_buf);
+    mirror.copy_from(&acc);
+    mirror.neg();
+    mirror.add_assign(&acc);
+    let mut z_out = [99i64; 16];
+    plan.invert_i64(mirror, &mut z_out).unwrap();
+    assert_eq!(z_out, [0i64; 16]);
+
+    let mut out_i64 = [0i64; 16];
+    plan.invert_i64(acc, &mut out_i64).unwrap();
+    let mut want_i64 = [0i64; 16];
+    for (i, &v) in ai.iter().enumerate() { want_i64[i + 1] += 2 * v; }
+    for (i, &v) in bi.iter().enumerate() { want_i64[i] -= v; }
+    for (i, &u) in ai.iter().enumerate() {
+        for (j, &v) in ai.iter().enumerate() { want_i64[i + j] += u * v; }
+    }
+    for (i, &u) in bi.iter().enumerate() {
+        for (j, &v) in bi.iter().enumerate() { want_i64[i + j] -= u * v; }
+    }
+    for (i, &u) in ai.iter().enumerate() {
+        for (j, &v) in bi.iter().enumerate() { want_i64[i + j] -= u * v; }
+    }
+    assert_eq!(out_i64, want_i64);
+
+    // scale_complex with Gaussian integer scalar (2 + 3i)
+    let mut gc = plan.forward_i64(&ai, &mut c_buf);
+    gc.scale_complex(Complex::new(2.0, 3.0));
+    assert!(gc.is_exact_int() && !gc.is_exact_real());
+    let mut g_out = [Complex::ZERO; 16];
+    plan.invert_exact(gc, &mut g_out).unwrap();
+    for (i, &v) in ai.iter().enumerate() {
+        assert_eq!(g_out[i], Complex::new((2 * v) as f64, (3 * v) as f64));
+    }
+
+    // Repeated square() saturates `reach` without overflowing usize!
+    let mut rep = cyc.forward_i64(&[1, 1], &mut b2);
+    for _ in 0..70 {
+        rep.square();
+    }
+    assert_eq!(rep.reach(), usize::MAX);
 }
