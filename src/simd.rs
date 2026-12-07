@@ -101,14 +101,12 @@ impl MulAssign for Complex {
     }
 }
 
-// Pure-core absolute value (available in `no_std`).
 #[inline(always)]
 pub(crate) fn abs_f64(x: f64) -> f64 {
     f64::from_bits(x.to_bits() & !(1u64 << 63))
 }
 
-// Pure-core IEEE-754 round-to-nearest-even (available in `no_std`, bit-identical to
-// `f64::round_ties_even` for every finite value).
+// Pure-core IEEE-754 round-to-nearest-even (bit-identical to `f64::round_ties_even` on finites).
 #[inline(always)]
 pub(crate) fn round_ties_even(x: f64) -> f64 {
     let bits = x.to_bits();
@@ -134,56 +132,46 @@ pub(crate) fn round_ties_even(x: f64) -> f64 {
     f64::from_bits(sign | out)
 }
 
-// Pure-core directed-upward arithmetic and classification helpers for `bound.rs` (`no_std`).
+// IEEE-754 magic rounding bias `3 * 2^51`: for `|x| < 2^51`, `x + ROUND_MAGIC` rounds to even
+// in the low 52 mantissa bits with signed offset `ROUND_MAGIC_BITS`.
+pub(crate) const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
+pub(crate) const ROUND_MAGIC_BITS: i64 = ROUND_MAGIC.to_bits() as i64;
 
-/// Rigorous upper bound on `a + b` for non-negative `a, b` (`+Inf` on non-finite/negative).
 #[inline(always)]
-pub(crate) fn up_add(a: f64, b: f64) -> f64 {
-    if !(a >= 0.0 && b >= 0.0 && a.is_finite() && b.is_finite()) {
-        return f64::INFINITY;
-    }
+pub(crate) fn magic_unbias_i64(biased: f64) -> i64 {
+    (biased.to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS)
+}
+
+// Pure-core directed-upward arithmetic (`a, b >= +0.0`, no `-0.0`; `+Inf`/`NaN` preserved).
+
+#[inline(always)]
+pub(crate) fn up_add_nonneg(a: f64, b: f64) -> f64 {
+    debug_assert!((a.is_nan() || (a >= 0.0 && a.to_bits() >> 63 == 0)) && (b.is_nan() || (b >= 0.0 && b.to_bits() >> 63 == 0)));
     let s = a + b;
-    if !s.is_finite() {
-        return f64::INFINITY;
-    }
-    if s == 0.0 { 0.0 } else { f64::from_bits(s.to_bits() + 1) }
+    let bits = s.to_bits();
+    f64::from_bits(bits + u64::from(bits != 0 && bits < 0x7FF0_0000_0000_0000))
 }
 
-/// Rigorous upper bound on `a * b` for non-negative `a, b` (`+Inf` on non-finite/negative).
 #[inline(always)]
-pub(crate) fn up_mul(a: f64, b: f64) -> f64 {
-    if !(a >= 0.0 && b >= 0.0 && a.is_finite() && b.is_finite()) {
-        return f64::INFINITY;
-    }
-    if a == 0.0 || b == 0.0 {
-        return 0.0;
-    }
+pub(crate) fn up_mul_nonneg(a: f64, b: f64) -> f64 {
+    debug_assert!((a.is_nan() || (a >= 0.0 && a.to_bits() >> 63 == 0)) && (b.is_nan() || (b >= 0.0 && b.to_bits() >> 63 == 0)));
     let p = a * b;
-    if !p.is_finite() {
-        return f64::INFINITY;
-    }
-    // Even if `p` underflowed to `+0.0`, `to_bits() + 1 == 1` (`2^-1074 >= exact a * b`).
-    f64::from_bits(p.to_bits() + 1)
+    let bits = p.to_bits();
+    let nz = (a.to_bits() != 0) & (b.to_bits() != 0);
+    f64::from_bits(bits + u64::from(nz & (bits < 0x7FF0_0000_0000_0000)))
 }
 
-/// Rigorous upper bound on `a / b` for `a >= 0, b > 0` (`+Inf` on non-finite/invalid).
 #[inline(always)]
-pub(crate) fn up_div(a: f64, b: f64) -> f64 {
-    if !(a >= 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
-        return f64::INFINITY;
-    }
-    if a == 0.0 {
-        return 0.0;
-    }
+pub(crate) fn up_div_pos(a: f64, b: f64) -> f64 {
+    debug_assert!((a.is_nan() || (a >= 0.0 && a.to_bits() >> 63 == 0)) && b > 0.0 && b.is_finite());
     let q = a / b;
-    if !q.is_finite() {
-        return f64::INFINITY;
-    }
-    f64::from_bits(q.to_bits() + 1)
+    let bits = q.to_bits();
+    f64::from_bits(bits + u64::from((a.to_bits() != 0) & (bits < 0x7FF0_0000_0000_0000)))
 }
 
-/// Pure-`core` rigorous upper bound on `sqrt(x)` for non-negative `x`, certified via exact
-/// Dekker `two_prod(r, r) >= x` (within 1 ULP for every positive finite `f64`).
+// Rigorous upper bound on `sqrt(x)` for `x >= 0` (`+Inf` on non-finite/negative; <= 1 ULP).
+#[cfg(feature = "std")]
+#[inline(always)]
 pub(crate) fn up_sqrt(x: f64) -> f64 {
     if !(x >= 0.0 && x.is_finite()) {
         return f64::INFINITY;
@@ -191,7 +179,18 @@ pub(crate) fn up_sqrt(x: f64) -> f64 {
     if x == 0.0 {
         return 0.0;
     }
-    // Keep `r` inside `[2^-450, 2^450]` so `two_prod(r, r)` never overflows or underflows.
+    f64::from_bits(x.sqrt().to_bits() + 1)
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) fn up_sqrt(x: f64) -> f64 {
+    if !(x >= 0.0 && x.is_finite()) {
+        return f64::INFINITY;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    // Keep `r` in `[2^-450, 2^450]` so Dekker `two_prod(r, r)` never overflows/underflows.
     const LO_THRESH: f64 = f64::from_bits((1023 - 900) << 52);
     const HI_THRESH: f64 = f64::from_bits((1023 + 900) << 52);
     const UP_256: f64 = f64::from_bits((1023 + 256) << 52);
@@ -210,7 +209,7 @@ pub(crate) fn up_sqrt(x: f64) -> f64 {
         r = 0.5 * (r + y / r);
     }
     loop {
-        let (p, e) = two_prod(r, r);
+        let (p, e) = f64::two_prod(r, r);
         if p > y || (p == y && e >= 0.0) {
             return r * unscale;
         }
@@ -218,117 +217,18 @@ pub(crate) fn up_sqrt(x: f64) -> f64 {
     }
 }
 
-/// Whether `x` is a finite exact integer in `f64`.
 #[inline(always)]
 pub(crate) fn is_exact_int(x: f64) -> bool {
     x.is_finite() && x == round_ties_even(x)
 }
 
-/// Whether multiplying by `x` is exact (zero or an exact signed power of two).
 #[inline(always)]
 pub(crate) fn is_exact_pow2(x: f64) -> bool {
-    if x == 0.0 {
-        return true;
-    }
-    if !x.is_finite() {
-        return false;
-    }
-    let abs = abs_f64(x).to_bits();
-    let exp = abs >> 52;
-    let frac = abs & ((1u64 << 52) - 1);
-    if exp == 0 { frac.is_power_of_two() } else { frac == 0 }
+    let abs = x.to_bits() & !(1u64 << 63);
+    abs == 0 || (abs < 0x7FF0_0000_0000_0000 && if abs < (1u64 << 52) { abs.is_power_of_two() } else { abs & ((1u64 << 52) - 1) == 0 })
 }
 
-// High/low split of pi/4 (~106 bits).
-#[cfg(test)]
-const FRAC_PI_4_HI: f64 = core::f64::consts::FRAC_PI_4;
-#[cfg(test)]
-const FRAC_PI_4_LO: f64 = 3.061_616_997_868_383e-17;
-
-// Octant-reduced (sin(2 pi k / n), cos(2 pi k / n)) in `core`: exact on axes, <= 1 ULP elsewhere.
-#[cfg(test)]
-#[inline(always)]
-pub(crate) fn sin_cos_turn(k: usize, n: usize) -> (f64, f64) {
-    debug_assert!(n > 0);
-    let pow2 = n.is_power_of_two() && (n as u64) <= (1u64 << 60);
-    let (oct, rem) = if pow2 {
-        let mask = (n - 1) as u64;
-        let t = ((k as u64) & mask) << 3;
-        ((t >> n.trailing_zeros()) as u32, t & mask)
-    } else if (n as u64) < (1u64 << 60) {
-        let t = ((if k < n { k } else { k % n }) as u64) << 3;
-        ((t / n as u64) as u32, t % n as u64)
-    } else {
-        let t = ((if k < n { k } else { k % n }) as u128) << 3;
-        ((t / n as u128) as u32, (t % n as u128) as u64)
-    };
-    if rem == 0 && (oct & 1) == 0 {
-        return match oct {
-            0 => (0.0, 1.0),
-            2 => (1.0, 0.0),
-            4 => (0.0, -1.0),
-            _ => (-1.0, 0.0),
-        };
-    }
-    let r = if (oct & 1) == 1 { n as u64 - rem } else { rem };
-    let q = if pow2 { (r as f64) * (1.0 / (n as f64)) } else { (r as f64) / (n as f64) };
-    let (hi, lo) = (q * FRAC_PI_4_HI, q * FRAC_PI_4_LO);
-    let x2 = hi * hi;
-    let s_poly = x2
-        * (-1.0 / 6.0
-            + x2 * (1.0 / 120.0
-                + x2 * (-1.0 / 5_040.0
-                    + x2 * (1.0 / 362_880.0
-                        + x2 * (-1.0 / 39_916_800.0
-                            + x2 * (1.0 / 6_227_020_800.0
-                                + x2 * (-1.0 / 1_307_674_368_000.0 + x2 * (1.0 / 355_687_428_096_000.0))))))));
-    let s0 = hi + hi * s_poly;
-    let c_poly = x2
-        * x2
-        * (1.0 / 24.0
-            + x2 * (-1.0 / 720.0
-                + x2 * (1.0 / 40_320.0
-                    + x2 * (-1.0 / 3_628_800.0
-                        + x2 * (1.0 / 479_001_600.0
-                            + x2 * (-1.0 / 87_178_291_200.0 + x2 * (1.0 / 20_922_789_888_000.0)))))));
-    let c0 = 1.0 - 0.5 * x2 + c_poly;
-    let (s, c) = (s0 + lo * c0, c0 - lo * s0);
-    match oct {
-        0 => (s, c),
-        1 => (c, s),
-        2 => (c, -s),
-        3 => (s, -c),
-        4 => (-s, -c),
-        5 => (-c, -s),
-        6 => (-c, s),
-        _ => (-s, c),
-    }
-}
-
-/// Forward primitive root power `w_n^k = e^(-2 pi i k / n) = cos(2 pi k / n) - i sin(2 pi k / n)`.
-#[cfg(test)]
-#[inline(always)]
-pub(crate) fn unit_root(k: usize, n: usize) -> Complex {
-    let (s, c) = sin_cos_turn(k, n);
-    Complex { re: c, im: -s }
-}
-
-// -----------------------------------------------------------------------------
-// Double-double arithmetic for twiddle tables (pure `core`, error-free transformations)
-// -----------------------------------------------------------------------------
-//
-// Every operation here is an IEEE-754 binary64 `+`, `-`, `*` or `/` (round to nearest, no
-// contraction), so results are bit-identical on every target. `two_sum` and `two_prod` are exact
-// (Knuth; Dekker 1971) away from overflow and underflow, which unit roots and their products never
-// reach.
-
-// `(s, e)` with `s = fl(a + b)` and `a + b = s + e` exactly.
-#[inline(always)]
-pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let v = s - a;
-    (s, (a - (s - v)) + (b - v))
-}
+// Double-double arithmetic (pure `core`, error-free transforms -> bit-identical across backends).
 
 // `two_sum` for `|a| >= |b|` (or `a == 0`).
 #[inline(always)]
@@ -337,20 +237,10 @@ fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
     (s, b - (s - a))
 }
 
-// Veltkamp's split: `a = hi + lo` with `hi` and `lo` of at most 26 significant bits.
-const DEKKER_SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+// Veltkamp's split constant `2^27 + 1`.
+const DEKKER_SPLIT: f64 = 134_217_729.0;
 
-// `(p, e)` with `p = fl(a * b)` and `a * b = p + e` exactly (Dekker's product, no FMA needed).
-#[inline(always)]
-pub(crate) fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let p = a * b;
-    let (ta, tb) = (DEKKER_SPLIT * a, DEKKER_SPLIT * b);
-    let (ah, bh) = (ta - (ta - a), tb - (tb - b));
-    let (al, bl) = (a - ah, b - bh);
-    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
-}
-
-/// A double-double `hi + lo` (`hi = fl(hi + lo)`), about 106 significant bits.
+// A double-double `hi + lo` (`hi = fl(hi + lo)`), ~106 significant bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Dd {
     pub(crate) hi: f64,
@@ -372,11 +262,10 @@ impl Dd {
         Dd { hi: -self.hi, lo: -self.lo }
     }
 
-    // Accurate sum (relative error <= 3 * 2^-106 when no cancellation, absolute <= 2^-105 * |a| + |b| otherwise).
     #[inline(always)]
     pub(crate) fn add(self, o: Dd) -> Dd {
-        let (s, e) = two_sum(self.hi, o.hi);
-        let (t, f) = two_sum(self.lo, o.lo);
+        let (s, e) = two_sum_v(self.hi, o.hi);
+        let (t, f) = two_sum_v(self.lo, o.lo);
         let (s, e) = fast_two_sum(s, e + t);
         Dd::norm(s, e + f)
     }
@@ -386,24 +275,13 @@ impl Dd {
         self.add(o.neg())
     }
 
-    // Product (relative error <= 7 * 2^-106, dropping only `lo * lo`).
     #[inline(always)]
-    pub(crate) fn mul(self, o: Dd) -> Dd {
-        let (p, e) = two_prod(self.hi, o.hi);
+    pub(crate) fn mul_on<V: Lanes>(self, o: Dd) -> Dd {
+        let (p, e) = V::two_prod_f64(self.hi, o.hi);
         Dd::norm(p, e + (self.hi * o.lo + self.lo * o.hi))
-    }
-
-    // Quotient by a nonzero `f64` exact integer (relative error <= 4 * 2^-106).
-    #[inline(always)]
-    fn div_f64(self, d: f64) -> Dd {
-        let q1 = self.hi / d;
-        let (p, e) = two_prod(q1, d);
-        let r = ((self.hi - p) - e) + self.lo;
-        Dd::norm(q1, r / d)
     }
 }
 
-/// A double-double complex number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DdC {
     pub(crate) re: Dd,
@@ -413,36 +291,76 @@ pub(crate) struct DdC {
 impl DdC {
     pub(crate) const ONE: DdC = DdC { re: Dd::ONE, im: Dd::ZERO };
 
-    // Complex product: for unit-modulus factors the absolute error is below `2^-101`.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn mul(self, o: DdC) -> DdC {
+        self.mul_on::<f64>(o)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mul_on<V: Lanes>(self, o: DdC) -> DdC {
         DdC {
-            re: self.re.mul(o.re).sub(self.im.mul(o.im)),
-            im: self.re.mul(o.im).add(self.im.mul(o.re)),
+            re: self.re.mul_on::<V>(o.re).sub(self.im.mul_on::<V>(o.im)),
+            im: self.re.mul_on::<V>(o.im).add(self.im.mul_on::<V>(o.re)),
         }
     }
 
-    // The nearest `Complex` (each part is `hi`, the rounded value of `hi + lo`).
     #[inline(always)]
     pub(crate) fn round(self) -> Complex {
         Complex { re: self.re.hi, im: self.im.hi }
     }
 }
 
-// pi/4 as an unevaluated sum of three `f64`s (~160 bits).
+// pi/4 (~160 bits) and sqrt(2)/2 (~106 bits).
 const PI4_DD: Dd = Dd { hi: core::f64::consts::FRAC_PI_4, lo: 3.061_616_997_868_383e-17 };
 const PI4_LO3: f64 = -7.486_924_524_295_849e-34;
+const SQRT1_2_DD: Dd = Dd { hi: f64::from_bits(0x3fe6_a09e_667f_3bcd), lo: f64::from_bits(0xbc8b_dd34_13b2_6456) };
 
-// `(sin(2 pi k / n), cos(2 pi k / n))` as double-doubles: absolute error below `2^-100`.
-//
-// The octant reduction is the exact integer one of `sin_cos_turn`; `q = r / n` is formed as a
-// double-double through Dekker's exact remainder; `x = q * pi/4 in [0, pi/4]` carries a three-term
-// pi/4; and the nested Taylor series stop at `x^27 / 27!` (sine) and `x^28 / 28!` (cosine), whose
-// remainders are below `2^-112`. Each of the 14 nested steps adds at most `~2^-103` relative error.
-pub(crate) fn sin_cos_dd(k: usize, n: usize) -> (Dd, Dd) {
+// Precomputed Taylor coefficients for `sin(x)/x` and `cos(x)` on `[0, pi/4]` (error < 2^-110).
+const SIN_DD: [Dd; 8] = [
+    Dd { hi: f64::from_bits(0xbfc5_5555_5555_5555), lo: f64::from_bits(0xbc65_5555_5555_5555) },
+    Dd { hi: f64::from_bits(0x3f81_1111_1111_1111), lo: f64::from_bits(0x3c01_1111_1111_1111) },
+    Dd { hi: f64::from_bits(0xbf2a_01a0_1a01_a01a), lo: f64::from_bits(0xbb6a_01a0_1a01_a01a) },
+    Dd { hi: f64::from_bits(0x3ec7_1de3_a556_c734), lo: f64::from_bits(0xbb6c_154f_8ddc_6c00) },
+    Dd { hi: f64::from_bits(0xbe5a_e645_67f5_44e4), lo: f64::from_bits(0x3afc_062e_06d1_f209) },
+    Dd { hi: f64::from_bits(0x3de6_1246_13a8_6d09), lo: f64::from_bits(0x3a8f_28e0_cc74_8ebe) },
+    Dd { hi: f64::from_bits(0xbd6a_e7f3_e733_b81f), lo: f64::from_bits(0xb9e1_d865_6b0e_e8cb) },
+    Dd { hi: f64::from_bits(0x3ce9_52c7_7030_ad4a), lo: f64::from_bits(0x398a_c981_465d_dc6c) },
+];
+const SIN_TAIL: [f64; 5] = [
+    f64::from_bits(0xbc62_f49b_4681_4157),
+    f64::from_bits(0x3bd7_1b8e_f6dc_f572),
+    f64::from_bits(0xbb47_61b4_1316_381a),
+    f64::from_bits(0x3ab3_f3cc_dd16_5fa9),
+    f64::from_bits(0xba1d_1ab1_c2dc_cea3),
+];
+const COS_DD: [Dd; 8] = [
+    Dd { hi: f64::from_bits(0xbfe0_0000_0000_0000), lo: 0.0 },
+    Dd { hi: f64::from_bits(0x3fa5_5555_5555_5555), lo: f64::from_bits(0x3c45_5555_5555_5555) },
+    Dd { hi: f64::from_bits(0xbf56_c16c_16c1_6c17), lo: f64::from_bits(0x3bef_49f4_9f49_f49f) },
+    Dd { hi: f64::from_bits(0x3efa_01a0_1a01_a01a), lo: f64::from_bits(0x3b3a_01a0_1a01_a01a) },
+    Dd { hi: f64::from_bits(0xbe92_7e4f_b778_9f5c), lo: f64::from_bits(0xbb3c_bbc0_5b4f_a99a) },
+    Dd { hi: f64::from_bits(0x3e21_eed8_eff8_d898), lo: f64::from_bits(0xbac2_aec9_59e1_4c06) },
+    Dd { hi: f64::from_bits(0xbda9_3974_a8c0_7c9d), lo: f64::from_bits(0xba30_5d6f_8a2e_fd1f) },
+    Dd { hi: f64::from_bits(0x3d2a_e7f3_e733_b81f), lo: f64::from_bits(0x39a1_d865_6b0e_e8cb) },
+];
+const COS_TAIL: [f64; 6] = [
+    f64::from_bits(0xbca6_8278_63b9_7d97),
+    f64::from_bits(0x3c1e_542b_a402_0225),
+    f64::from_bits(0xbb90_ce39_6db7_f853),
+    f64::from_bits(0x3aff_2cf0_1972_f578),
+    f64::from_bits(0xba68_8e85_fc6a_4e5a),
+    f64::from_bits(0x39d0_a18a_2635_085d),
+];
+
+// `(sin(2 pi k / n), cos(2 pi k / n))` as double-doubles (< 2^-100 error, bit-identical across backends).
+#[inline(always)]
+pub(crate) fn sin_cos_dd_on<V: Lanes>(k: usize, n: usize) -> (Dd, Dd) {
     debug_assert!(n > 0 && (n as u64) < (1u64 << 53));
-    let t = ((if k < n { k } else { k % n }) as u128) << 3;
-    let (oct, rem) = ((t / n as u128) as u32, (t % n as u128) as u64);
+    let k_mod = (if k < n { k } else { k % n }) as u64;
+    let n64 = n as u64;
+    let t = k_mod << 3;
+    let (oct, rem) = ((t / n64) as u32, t % n64);
     if rem == 0 && (oct & 1) == 0 {
         let (s, c) = match oct {
             0 => (0.0, 1.0),
@@ -452,29 +370,36 @@ pub(crate) fn sin_cos_dd(k: usize, n: usize) -> (Dd, Dd) {
         };
         return (Dd { hi: s, lo: 0.0 }, Dd { hi: c, lo: 0.0 });
     }
-    let r = if (oct & 1) == 1 { n as u64 - rem } else { rem };
-    let (rf, nf) = (r as f64, n as f64);
-    let q_hi = rf / nf;
-    let (p, e) = two_prod(q_hi, nf);
-    let q = Dd::norm(q_hi, ((rf - p) - e) / nf);
-    let x = {
-        let m = q.mul(PI4_DD);
-        Dd::norm(m.hi, m.lo + q.hi * PI4_LO3)
+    let (s, c) = if rem == 0 {
+        (SQRT1_2_DD, SQRT1_2_DD)
+    } else {
+        let r = if (oct & 1) == 1 { n64 - rem } else { rem };
+        let (rf, nf) = (r as f64, n64 as f64);
+        let q_hi = rf / nf;
+        let (p, e) = V::two_prod_f64(q_hi, nf);
+        let q = Dd::norm(q_hi, ((rf - p) - e) / nf);
+        let m = q.mul_on::<V>(PI4_DD);
+        let x = Dd::norm(m.hi, m.lo + q.hi * PI4_LO3);
+        let x2 = x.mul_on::<V>(x);
+        macro_rules! horner {
+            ($head:expr, $tail:expr) => {{
+                let mut t = $tail[$tail.len() - 1];
+                let mut i = $tail.len() - 1;
+                while i > 0 {
+                    i -= 1;
+                    t = $tail[i] + x2.hi * t;
+                }
+                let mut acc = Dd { hi: t, lo: 0.0 };
+                let mut i = $head.len();
+                while i > 0 {
+                    i -= 1;
+                    acc = $head[i].add(x2.mul_on::<V>(acc));
+                }
+                Dd::ONE.add(x2.mul_on::<V>(acc))
+            }};
+        }
+        (x.mul_on::<V>(horner!(SIN_DD, SIN_TAIL)), horner!(COS_DD, COS_TAIL))
     };
-    let x2 = x.mul(x);
-    let mut s = Dd::ONE;
-    let mut j = 13.0;
-    while j >= 1.0 {
-        s = Dd::ONE.sub(x2.mul(s).div_f64((2.0 * j) * (2.0 * j + 1.0)));
-        j -= 1.0;
-    }
-    let s = x.mul(s);
-    let mut c = Dd::ONE;
-    let mut j = 14.0;
-    while j >= 1.0 {
-        c = Dd::ONE.sub(x2.mul(c).div_f64((2.0 * j - 1.0) * (2.0 * j)));
-        j -= 1.0;
-    }
     match oct {
         0 => (s, c),
         1 => (c, s),
@@ -487,13 +412,17 @@ pub(crate) fn sin_cos_dd(k: usize, n: usize) -> (Dd, Dd) {
     }
 }
 
-/// `w_n^k` as a double-double complex (absolute error below `2^-100`).
-pub(crate) fn root_dd(k: usize, n: usize) -> DdC {
-    let (s, c) = sin_cos_dd(k, n);
+#[inline(always)]
+pub(crate) fn root_dd_on<V: Lanes>(k: usize, n: usize) -> DdC {
+    let (s, c) = sin_cos_dd_on::<V>(k, n);
     DdC { re: c, im: s.neg() }
 }
 
-// Lane-wise `two_sum`.
+#[cfg(test)]
+pub(crate) fn root_dd(k: usize, n: usize) -> DdC {
+    root_dd_on::<f64>(k, n)
+}
+
 #[inline(always)]
 pub(crate) fn two_sum_v<V: Lanes>(a: V, b: V) -> (V, V) {
     let s = a.vadd(b);
@@ -501,11 +430,9 @@ pub(crate) fn two_sum_v<V: Lanes>(a: V, b: V) -> (V, V) {
     (s, a.vsub(s.vsub(v)).vadd(b.vsub(v)))
 }
 
-// Maximum SIMD f64 lanes across all supported targets (AVX-512F = 8).
 pub(crate) const MAX_LANES: usize = 8;
 
-// A hint to read the line at `ptr` into L1 cache: `prfm` on AArch64, `prefetcht0` on x86-64,
-// nothing elsewhere.
+// Prefetch `ptr` into L1 (`prfm` on AArch64, `prefetcht0` on x86-64, no-op elsewhere).
 #[inline(always)]
 pub(crate) fn ahead<T>(ptr: *const T) {
     // SAFETY: a prefetch faults on no address and writes nothing.
@@ -522,18 +449,15 @@ pub(crate) fn ahead<T>(ptr: *const T) {
     let _ = ptr;
 }
 
-// f64 vector lanes for FFT kernels. `f64` is the 1-lane scalar backend; NEON and Wasm simd128 have
-// 2 lanes, AVX2 has 4, AVX-512F has 8.
+// f64 vector lanes: scalar (1), NEON/Wasm (2), AVX2 (4), AVX-512F (8).
 pub(crate) trait Lanes: Copy {
     const N: usize;
     fn splat(x: f64) -> Self;
     unsafe fn load(src: *const f64) -> Self;
     unsafe fn store(self, dst: *mut f64);
-    // Load/store N consecutive Complex values as (re, im) in this backend's native lane order.
     unsafe fn load_complex(src: *const Complex) -> (Self, Self);
     unsafe fn store_complex(dst: *mut Complex, re: Self, im: Self);
-    // Load/store N Complex values descending from `src` (`src`, `src-1`, ..., `src-(N-1)`) in the
-    // exact same lane order as `load_complex`, for real-FFT conjugate mirror pairs.
+    // Load/store N Complex descending from `src` in `load_complex` lane order (for real-FFT mirrors).
     unsafe fn load_complex_rev(src: *const Complex) -> (Self, Self);
     unsafe fn store_complex_rev(dst: *mut Complex, re: Self, im: Self);
     fn vadd(self, rhs: Self) -> Self;
@@ -543,24 +467,50 @@ pub(crate) trait Lanes: Copy {
     fn vabs(self) -> Self;
     fn vmax(self, rhs: Self) -> Self;
     fn vround(self) -> Self;
-    fn fmadd(self, b: Self, c: Self) -> Self;
-    fn fnmadd(self, b: Self, c: Self) -> Self;
-    fn split<const H: usize>(a: Self, b: Self) -> (Self, Self);
-    fn join<const H: usize>(x: Self, y: Self) -> (Self, Self);
-    // Error-free product `(p, e)`: `p = fl(a * b)` and `a * b = p + e` exactly. Dekker's split by
-    // default; a fused `fmadd` where the backend's `fmadd` is a hardware FMA. Both are exact, so
-    // every backend returns the same bits.
+    #[inline(always)]
+    fn fmadd(self, b: Self, c: Self) -> Self {
+        self.vmul(b).vadd(c)
+    }
+    #[inline(always)]
+    fn fnmadd(self, b: Self, c: Self) -> Self {
+        c.vsub(self.vmul(b))
+    }
+    fn split<const H: usize>(_: Self, _: Self) -> (Self, Self) {
+        unreachable!("no layer is narrower than one lane")
+    }
+    #[inline(always)]
+    fn join<const H: usize>(x: Self, y: Self) -> (Self, Self) {
+        Self::split::<H>(x, y)
+    }
+    const HAS_FMA: bool = false;
+    // Error-free product `(p, e)`: `a * b = p + e` exactly (hardware FMA when `HAS_FMA`, else Dekker).
     #[inline(always)]
     fn two_prod(a: Self, b: Self) -> (Self, Self) {
-        let c = Self::splat(DEKKER_SPLIT);
         let p = a.vmul(b);
+        if Self::HAS_FMA {
+            return (p, a.fmadd(b, p.vneg()));
+        }
+        let c = Self::splat(DEKKER_SPLIT);
         let (ta, tb) = (c.vmul(a), c.vmul(b));
         let (ah, bh) = (ta.vsub(ta.vsub(a)), tb.vsub(tb.vsub(b)));
         let (al, bl) = (a.vsub(ah), b.vsub(bh));
         (p, ah.vmul(bh).vsub(p).vadd(ah.vmul(bl)).vadd(al.vmul(bh)).vadd(al.vmul(bl)))
     }
-    // Whether an odd-log2 core fuses its radix-2 top layer and the radix-4 pass under it into one
-    // radix-8 pass (8 points and 7 twiddles live at once): on backends with 32 vector registers.
+    #[inline(always)]
+    fn two_prod_f64(a: f64, b: f64) -> (f64, f64) {
+        if !Self::HAS_FMA {
+            return f64::two_prod(a, b);
+        }
+        let (p, e) = Self::two_prod(Self::splat(a), Self::splat(b));
+        let (mut ps, mut es) = ([0.0f64; MAX_LANES], [0.0f64; MAX_LANES]);
+        // SAFETY: `MAX_LANES >= Self::N`.
+        unsafe {
+            p.store(ps.as_mut_ptr());
+            e.store(es.as_mut_ptr());
+        }
+        (ps[0], es[0])
+    }
+    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends.
     const TOP_RADIX8: bool = false;
     #[inline(always)]
     unsafe fn narrow_radix4(_x: *mut Complex, _n: usize, _inv: bool) -> bool {
@@ -571,11 +521,7 @@ pub(crate) trait Lanes: Copy {
         false
     }
     #[inline(always)]
-    unsafe fn single_layer_fast(_x: *mut Complex, _m: usize, _h: usize, _tw: *const Complex, _inv: bool) -> bool {
-        false
-    }
-    #[inline(always)]
-    unsafe fn single_layer_zp_fast(_x: *mut Complex, _h: usize, _tw: *const Complex) -> bool {
+    unsafe fn single_layer_fast<const ZP: bool>(_x: *mut Complex, _h: usize, _tw: *const Complex, _inv: bool) -> bool {
         false
     }
     #[inline(always)]
@@ -584,34 +530,7 @@ pub(crate) trait Lanes: Copy {
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn pass_3_fast<const ZP: bool>(
-        _buf: *mut Complex,
-        _total: usize,
-        _len: usize,
-        _leg: usize,
-        _tw: *const Complex,
-        _whole: usize,
-        _inv: bool,
-    ) -> bool {
-        false
-    }
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn pass_5_fast<const ZP: bool>(
-        _buf: *mut Complex,
-        _total: usize,
-        _len: usize,
-        _leg: usize,
-        _tw: *const Complex,
-        _whole: usize,
-        _inv: bool,
-        _prefetch: Option<usize>,
-    ) -> bool {
-        false
-    }
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn pass_7_fast<const ZP: bool>(
+    unsafe fn pass_odd_fast<const R: usize, const ZP: bool>(
         _buf: *mut Complex,
         _total: usize,
         _len: usize,
@@ -636,7 +555,6 @@ pub(crate) trait Lanes: Copy {
     }
 }
 
-// Complex arithmetic helpers over `V: Lanes`.
 #[inline(always)]
 pub(crate) fn cadd<V: Lanes>((ar, ai): (V, V), (br, bi): (V, V)) -> (V, V) {
     (ar.vadd(br), ai.vadd(bi))
@@ -647,25 +565,21 @@ pub(crate) fn csub<V: Lanes>((ar, ai): (V, V), (br, bi): (V, V)) -> (V, V) {
     (ar.vsub(br), ai.vsub(bi))
 }
 
-// (ar + i ai) * (wr + i wi) = (ar wr - ai wi) + i (ar wi + ai wr)
 #[inline(always)]
 pub(crate) fn cmul<V: Lanes>((ar, ai): (V, V), (wr, wi): (V, V)) -> (V, V) {
     (ai.fnmadd(wi, ar.vmul(wr)), ai.fmadd(wr, ar.vmul(wi)))
 }
 
-// (cr + i ci) + (ar + i ai) * (br + i bi)
 #[inline(always)]
 pub(crate) fn cmadd<V: Lanes>((cr, ci): (V, V), (ar, ai): (V, V), (br, bi): (V, V)) -> (V, V) {
     (ar.fmadd(br, ai.fnmadd(bi, cr)), ar.fmadd(bi, ai.fmadd(br, ci)))
 }
 
-// (ar + i ai) * (wr - i wi) = (ar wr + ai wi) + i (ai wr - ar wi)
 #[inline(always)]
 pub(crate) fn cmul_conj<V: Lanes>((ar, ai): (V, V), (wr, wi): (V, V)) -> (V, V) {
     (ai.fmadd(wi, ar.vmul(wr)), ar.fnmadd(wi, ai.vmul(wr)))
 }
 
-// (ar + i ai)^2 = (ar^2 - ai^2) + i (2 ar ai)
 #[inline(always)]
 pub(crate) fn csqr<V: Lanes>((ar, ai): (V, V)) -> (V, V) {
     let two_ar = ar.vadd(ar);
@@ -684,45 +598,21 @@ pub(crate) const AVX512_ORDER: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
 
 #[cfg(any(target_arch = "x86_64", test))]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
-pub(crate) const fn split_lanes_512(h: usize) -> [[u64; 8]; 2] {
-    let mut out = [[0u64; 8]; 2];
-    let (mut point, mut lane) = (0, 0);
-    while point < 16 {
-        if point % (2 * h) < h {
-            let mut k = 0;
-            while k < 16 {
-                let p = (k & 8) + AVX512_ORDER[k & 7];
-                if p == point {
-                    out[0][lane] = k as u64;
-                } else if p == point + h {
-                    out[1][lane] = k as u64;
-                }
-                k += 1;
-            }
-            lane += 1;
-        }
-        point += 1;
-    }
-    out
-}
-
-#[cfg(any(target_arch = "x86_64", test))]
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
-pub(crate) const fn join_lanes_512(h: usize) -> [[u64; 8]; 2] {
+pub(crate) const fn lanes_512(h: usize, join: bool) -> [[u64; 8]; 2] {
     let mut out = [[0u64; 8]; 2];
     let mut lane = 0;
     while lane < 16 {
         let point = (lane & 8) + AVX512_ORDER[lane & 7];
         let idx = point / (2 * h) * h + point % h;
         let from = if point % (2 * h) < h { idx } else { 8 + idx };
-        out[lane / 8][lane % 8] = from as u64;
+        let (dst, val) = if join { (lane, from) } else { (from, lane) };
+        out[dst / 8][dst % 8] = val as u64;
         lane += 1;
     }
     out
 }
 
-// Compile-time vector type selection. Only x86-64 built without both AVX2 and FMA uses runtime
-// CPUID detection (`simd::cpu`), and test builds may cap lanes via `cap_lanes`.
+// Compile-time vector type selection; generic x86-64 uses runtime `simd::cpu`.
 #[cfg(target_arch = "aarch64")]
 #[allow(dead_code)]
 pub(crate) type Vector = Neon;
@@ -744,9 +634,7 @@ pub(crate) type Vector = Avx2;
 #[allow(dead_code)]
 pub(crate) type Vector = f64;
 
-// Runtime CPU feature detection on x86-64 using `core` alone (CPUID + XCR0), bit-for-bit aligned
-// with `std`'s `is_x86_feature_detected!`. Used on generic x86-64 builds (and `+avx2` without
-// `+fma`) in both `std` and `no_std`.
+// Runtime x86-64 CPUID + XCR0 detection in `core`.
 #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
 pub(crate) mod cpu {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
@@ -775,9 +663,7 @@ pub(crate) mod cpu {
         found
     }
 
-    // Check OSXSAVE and XCR0 before trusting YMM/ZMM bits. `#[target_feature(enable = "avx512f")]`
-    // implies FMA and F16C in rustc, so AVX-512F counts only with both present. Under SGX, CPUID
-    // faults in an enclave, so fall back to scalar.
+    // Verify OSXSAVE+XCR0 before YMM/ZMM; rustc's avx512f implies FMA+F16C; SGX faults on CPUID.
     #[allow(unused_unsafe)]
     fn features() -> u8 {
         if cfg!(target_env = "sgx") {
@@ -859,9 +745,7 @@ fn capped(mode: usize) -> usize {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Scalar backend (1 f64 lane)
-// -----------------------------------------------------------------------------
+// --- Scalar backend (1 f64 lane) ---
 
 impl Lanes for f64 {
     const N: usize = 1;
@@ -923,25 +807,9 @@ impl Lanes for f64 {
     fn vround(self) -> Self {
         round_ties_even(self)
     }
-    #[inline(always)]
-    fn fmadd(self, b: Self, c: Self) -> Self {
-        self * b + c
-    }
-    #[inline(always)]
-    fn fnmadd(self, b: Self, c: Self) -> Self {
-        c - self * b
-    }
-    fn split<const H: usize>(_: Self, _: Self) -> (Self, Self) {
-        unreachable!("no layer is narrower than one lane")
-    }
-    fn join<const H: usize>(_: Self, _: Self) -> (Self, Self) {
-        unreachable!("no layer is narrower than one lane")
-    }
 }
 
-// -----------------------------------------------------------------------------
-// AArch64 NEON backend (2 f64 lanes, hardware FMA)
-// -----------------------------------------------------------------------------
+// --- AArch64 NEON backend (2 f64 lanes, hardware FMA) ---
 
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
@@ -950,6 +818,7 @@ pub(crate) struct Neon(core::arch::aarch64::float64x2_t);
 #[cfg(target_arch = "aarch64")]
 impl Lanes for Neon {
     const N: usize = 2;
+    const HAS_FMA: bool = true;
     const TOP_RADIX8: bool = true;
     #[inline(always)]
     fn splat(x: f64) -> Self {
@@ -1022,14 +891,7 @@ impl Lanes for Neon {
     }
     #[inline(always)]
     fn fnmadd(self, b: Self, c: Self) -> Self {
-        // vfmsq_f64(acc, a, b) = acc - a * b.
         unsafe { Neon(core::arch::aarch64::vfmsq_f64(c.0, self.0, b.0)) }
-    }
-    // Hardware FMA: `e = fma(a, b, -p)` is exact.
-    #[inline(always)]
-    fn two_prod(a: Self, b: Self) -> (Self, Self) {
-        let p = a.vmul(b);
-        (p, a.fmadd(b, p.vneg()))
     }
     #[inline(always)]
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
@@ -1040,10 +902,6 @@ impl Lanes for Neon {
                 _ => unreachable!(),
             }
         }
-    }
-    #[inline(always)]
-    fn join<const H: usize>(x: Self, y: Self) -> (Self, Self) {
-        Self::split::<H>(x, y)
     }
     #[inline(always)]
     unsafe fn narrow_radix4(x: *mut Complex, n: usize, inv: bool) -> bool {
@@ -1088,9 +946,7 @@ impl Lanes for Neon {
     }
 }
 
-// -----------------------------------------------------------------------------
-// WebAssembly simd128 backend (2 f64 lanes)
-// -----------------------------------------------------------------------------
+// --- WebAssembly simd128 backend (2 f64 lanes) ---
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[derive(Clone, Copy)]
@@ -1168,24 +1024,12 @@ impl Lanes for Wasm {
         Wasm(core::arch::wasm32::f64x2_nearest(self.0))
     }
     #[inline(always)]
-    fn fmadd(self, b: Self, c: Self) -> Self {
-        self.vmul(b).vadd(c)
-    }
-    #[inline(always)]
-    fn fnmadd(self, b: Self, c: Self) -> Self {
-        c.vsub(self.vmul(b))
-    }
-    #[inline(always)]
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
         use core::arch::wasm32::*;
         match H {
             1 => (Wasm(i64x2_shuffle::<0, 2>(a.0, b.0)), Wasm(i64x2_shuffle::<1, 3>(a.0, b.0))),
             _ => unreachable!(),
         }
-    }
-    #[inline(always)]
-    fn join<const H: usize>(x: Self, y: Self) -> (Self, Self) {
-        Self::split::<H>(x, y)
     }
     #[inline(always)]
     unsafe fn narrow_radix4(x: *mut Complex, n: usize, inv: bool) -> bool {
@@ -1226,9 +1070,7 @@ impl Lanes for Wasm {
     }
 }
 
-// -----------------------------------------------------------------------------
-// x86-64 AVX2 backends (4 f64 lanes, lane order [0, 2, 1, 3])
-// -----------------------------------------------------------------------------
+// --- x86-64 AVX2 backends (4 f64 lanes, lane order [0, 2, 1, 3]) ---
 
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx512f", not(test)), allow(dead_code))]
@@ -1241,8 +1083,247 @@ pub(crate) struct Avx2(core::arch::x86_64::__m256d);
 pub(crate) struct Avx2NoFma(core::arch::x86_64::__m256d);
 
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx512f", not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_i_sign(inv: bool) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::_mm256_set_pd;
+    if !inv { _mm256_set_pd(-0.0, 0.0, -0.0, 0.0) } else { _mm256_set_pd(0.0, -0.0, 0.0, -0.0) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx512f", not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_pair_4_fwd(
+    (v0, v1, v2, v3): (core::arch::x86_64::__m256d, core::arch::x86_64::__m256d, core::arch::x86_64::__m256d, core::arch::x86_64::__m256d),
+    sign: core::arch::x86_64::__m256d,
+    p: *mut f64,
+) {
+    use core::arch::x86_64::*;
+    let (s0, d0) = (_mm256_add_pd(v0, v1), _mm256_sub_pd(v0, v1));
+    let (s1, d1) = (_mm256_add_pd(v2, v3), _mm256_sub_pd(v2, v3));
+    let (t0, t1) = (_mm256_permute2f128_pd::<0x20>(s0, s1), _mm256_permute2f128_pd::<0x31>(s0, s1));
+    let (t2, u3) = (_mm256_permute2f128_pd::<0x20>(d0, d1), _mm256_permute2f128_pd::<0x31>(d0, d1));
+    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
+    let (y0, y1) = (_mm256_add_pd(t0, t1), _mm256_sub_pd(t0, t1));
+    let (y2, y3) = (_mm256_add_pd(t2, t3), _mm256_sub_pd(t2, t3));
+    _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(y0, y1));
+    _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x20>(y2, y3));
+    _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x31>(y0, y1));
+    _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(y2, y3));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx512f", not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_pair_4_inv(
+    p: *const f64,
+    sign: core::arch::x86_64::__m256d,
+) -> (core::arch::x86_64::__m256d, core::arch::x86_64::__m256d, core::arch::x86_64::__m256d, core::arch::x86_64::__m256d) {
+    use core::arch::x86_64::*;
+    let (v0, v1) = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(4)));
+    let (v2, v3) = (_mm256_loadu_pd(p.add(8)), _mm256_loadu_pd(p.add(12)));
+    let (a0, a1) = (_mm256_permute2f128_pd::<0x20>(v0, v2), _mm256_permute2f128_pd::<0x31>(v0, v2));
+    let (a2, a3) = (_mm256_permute2f128_pd::<0x20>(v1, v3), _mm256_permute2f128_pd::<0x31>(v1, v3));
+    let (t0, t1) = (_mm256_add_pd(a0, a1), _mm256_sub_pd(a0, a1));
+    let (t2, u3) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
+    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
+    let (y0, y1) = (_mm256_add_pd(t0, t2), _mm256_add_pd(t1, t3));
+    let (y2, y3) = (_mm256_sub_pd(t0, t2), _mm256_sub_pd(t1, t3));
+    (
+        _mm256_permute2f128_pd::<0x20>(y0, y1),
+        _mm256_permute2f128_pd::<0x20>(y2, y3),
+        _mm256_permute2f128_pd::<0x31>(y0, y1),
+        _mm256_permute2f128_pd::<0x31>(y2, y3),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_cmul_aos<const SAFE: bool>(
+    z: core::arch::x86_64::__m256d,
+    wp: *const f64,
+    inv: bool,
+) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::*;
+    let (wr, wi) = if SAFE {
+        let w = _mm256_loadu_pd(wp);
+        (_mm256_movedup_pd(w), _mm256_unpackhi_pd(w, w))
+    } else {
+        (_mm256_movedup_pd(_mm256_loadu_pd(wp)), _mm256_movedup_pd(_mm256_loadu_pd(wp.add(1))))
+    };
+    let prod = _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi);
+    if !inv { _mm256_fmaddsub_pd(z, wr, prod) } else { _mm256_fmsubadd_pd(z, wr, prod) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_alt_sign(v: f64, inv: bool) -> core::arch::x86_64::__m256d {
+    let x = if inv { v } else { -v };
+    core::arch::x86_64::_mm256_set_pd(x, -x, x, -x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_odd_pair<const SAFE: bool, const ZP: bool>(
+    pa: *const f64,
+    pb: *const f64,
+    wa: *const f64,
+    wb: *const f64,
+    inv: bool,
+) -> (core::arch::x86_64::__m256d, core::arch::x86_64::__m256d) {
+    use core::arch::x86_64::*;
+    let mut xa = _mm256_loadu_pd(pa);
+    if ZP {
+        return (xa, xa);
+    }
+    let mut xb = _mm256_loadu_pd(pb);
+    if inv {
+        xa = avx2_cmul_aos::<SAFE>(xa, wa, true);
+        xb = avx2_cmul_aos::<SAFE>(xb, wb, true);
+    }
+    (_mm256_add_pd(xa, xb), _mm256_sub_pd(xa, xb))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_odd_store<const SAFE: bool>(
+    a: core::arch::x86_64::__m256d,
+    b: core::arch::x86_64::__m256d,
+    pa: *mut f64,
+    pb: *mut f64,
+    wa: *const f64,
+    wb: *const f64,
+    inv: bool,
+) {
+    use core::arch::x86_64::*;
+    let (mut ya, mut yb) = (_mm256_add_pd(a, b), _mm256_sub_pd(a, b));
+    if !inv {
+        ya = avx2_cmul_aos::<SAFE>(ya, wa, false);
+        yb = avx2_cmul_aos::<SAFE>(yb, wb, false);
+    }
+    _mm256_storeu_pd(pa, ya);
+    _mm256_storeu_pd(pb, yb);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_odd_step<const R: usize, const SAFE: bool, const ZP: bool>(
+    base: *mut f64,
+    tw: *const f64,
+    stride: usize,
+    off: usize,
+    inv: bool,
+) {
+    use core::arch::x86_64::*;
+    use super::transform::{R3_S1, R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3};
+    let p = |k: usize| base.add(k * stride + off);
+    let w = |k: usize| tw.add((k - 1) * stride + off);
+    let x0 = _mm256_loadu_pd(p(0));
+    match R {
+        3 => {
+            let (t1, t2) = avx2_odd_pair::<SAFE, ZP>(p(1), p(2), w(1), w(2), inv);
+            let y0 = _mm256_add_pd(x0, t1);
+            let m1 = _mm256_fnmadd_pd(_mm256_set1_pd(0.5), t1, x0);
+            let m2 = _mm256_mul_pd(_mm256_permute_pd::<0x5>(t2), avx2_alt_sign(R3_S1, inv));
+            _mm256_storeu_pd(p(0), y0);
+            avx2_odd_store::<SAFE>(m1, m2, p(1), p(2), w(1), w(2), inv);
+        }
+        5 => {
+            let (t1, t3) = avx2_odd_pair::<SAFE, ZP>(p(1), p(4), w(1), w(4), inv);
+            let (t2, t4) = avx2_odd_pair::<SAFE, ZP>(p(2), p(3), w(2), w(3), inv);
+            let t5 = _mm256_add_pd(t1, t2);
+            let y0 = _mm256_add_pd(x0, t5);
+            let m1 = _mm256_fnmadd_pd(_mm256_set1_pd(0.25), t5, x0);
+            let m2 = _mm256_mul_pd(_mm256_set1_pd(R5_C2), _mm256_sub_pd(t1, t2));
+            let (a1, a2) = (_mm256_add_pd(m1, m2), _mm256_sub_pd(m1, m2));
+            let (t3s, t4s) = (_mm256_permute_pd::<0x5>(t3), _mm256_permute_pd::<0x5>(t4));
+            let (s1, s2) = (avx2_alt_sign(R5_S1, inv), avx2_alt_sign(R5_S2, inv));
+            let ib1 = _mm256_fmadd_pd(s2, t4s, _mm256_mul_pd(s1, t3s));
+            let ib2 = _mm256_fnmadd_pd(s1, t4s, _mm256_mul_pd(s2, t3s));
+            _mm256_storeu_pd(p(0), y0);
+            avx2_odd_store::<SAFE>(a1, ib1, p(1), p(4), w(1), w(4), inv);
+            avx2_odd_store::<SAFE>(a2, ib2, p(2), p(3), w(2), w(3), inv);
+        }
+        7 => {
+            let (u1, v1) = avx2_odd_pair::<SAFE, ZP>(p(1), p(6), w(1), w(6), inv);
+            let (u2, v2) = avx2_odd_pair::<SAFE, ZP>(p(2), p(5), w(2), w(5), inv);
+            let (u3, v3) = avx2_odd_pair::<SAFE, ZP>(p(3), p(4), w(3), w(4), inv);
+            let y0 = _mm256_add_pd(_mm256_add_pd(x0, u1), _mm256_add_pd(u2, u3));
+            if !ZP {
+                _mm256_storeu_pd(p(0), y0);
+            }
+            let (c1, c2, c3) = (_mm256_set1_pd(R7_C1), _mm256_set1_pd(R7_C2), _mm256_set1_pd(R7_C3));
+            let r1 = _mm256_fmadd_pd(c3, u3, _mm256_fmadd_pd(c2, u2, _mm256_fmadd_pd(c1, u1, x0)));
+            let r2 = _mm256_fmadd_pd(c1, u3, _mm256_fmadd_pd(c3, u2, _mm256_fmadd_pd(c2, u1, x0)));
+            let r3 = _mm256_fmadd_pd(c2, u3, _mm256_fmadd_pd(c1, u2, _mm256_fmadd_pd(c3, u1, x0)));
+            let (v1s, v2s, v3s) = (
+                _mm256_permute_pd::<0x5>(v1),
+                _mm256_permute_pd::<0x5>(v2),
+                _mm256_permute_pd::<0x5>(v3),
+            );
+            let (s1, s2, s3) = (avx2_alt_sign(R7_S1, inv), avx2_alt_sign(R7_S2, inv), avx2_alt_sign(R7_S3, inv));
+            let iq1 = _mm256_fmadd_pd(s3, v3s, _mm256_fmadd_pd(s2, v2s, _mm256_mul_pd(s1, v1s)));
+            let iq2 = _mm256_fnmadd_pd(s1, v3s, _mm256_fnmadd_pd(s3, v2s, _mm256_mul_pd(s2, v1s)));
+            let iq3 = _mm256_fmadd_pd(s2, v3s, _mm256_fnmadd_pd(s1, v2s, _mm256_mul_pd(s3, v1s)));
+            if ZP {
+                _mm256_storeu_pd(p(0), y0);
+            }
+            avx2_odd_store::<SAFE>(r1, iq1, p(1), p(6), w(1), w(6), inv);
+            avx2_odd_store::<SAFE>(r2, iq2, p(2), p(5), w(2), w(5), inv);
+            avx2_odd_store::<SAFE>(r3, iq3, p(3), p(4), w(3), w(4), inv);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx2_odd_loop<const R: usize, const ZP: bool, const PF: bool>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    tw: *const Complex,
+    whole: usize,
+    inv: bool,
+    pa: usize,
+) {
+    let (stride, end, pa_f, tw_f) = (2 * leg, 2 * whole, 2 * pa, tw as *const f64);
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block) as *mut f64;
+        let mut off = 0;
+        while off < end {
+            if PF {
+                let at = off + pa_f;
+                for k in 0..R {
+                    ahead(base.wrapping_add(k * stride + at));
+                    if k + 1 < R {
+                        ahead(tw_f.wrapping_add(k * stride + at));
+                    }
+                }
+            }
+            avx2_odd_step::<R, false, ZP>(base, tw_f, stride, off, inv);
+            avx2_odd_step::<R, true, ZP>(base, tw_f, stride, off + 4, inv);
+            off += 8;
+        }
+        if ZP {
+            break;
+        }
+        block += len;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 macro_rules! impl_avx2_lanes {
-    ($name:ident, fma = $fma:tt) => {
+    ($name:ident $(, { $($extra:tt)* })?) => {
         impl Lanes for $name {
             const N: usize = 4;
             #[inline(always)]
@@ -1276,8 +1357,7 @@ macro_rules! impl_avx2_lanes {
             unsafe fn load_complex_rev(src: *const Complex) -> (Self, Self) {
                 use core::arch::x86_64::*;
                 let p = src as *const f64;
-                // Build `[z[r], z[r-1]]` and `[z[r-2], z[r-3]]` via 128-bit loads + `vinsertf128`
-                // so LLVM does not lower `vperm2f128(vunpck)` into four 3-cycle `vpermpd`s.
+                // 128-bit loads + vinsertf128 avoids LLVM emitting four 3-cycle vpermpds.
                 let a = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(p)), _mm_loadu_pd(p.sub(2)));
                 let b = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(_mm_loadu_pd(p.sub(4))), _mm_loadu_pd(p.sub(6)));
                 ($name(_mm256_unpacklo_pd(a, b)), $name(_mm256_unpackhi_pd(a, b)))
@@ -1322,9 +1402,7 @@ macro_rules! impl_avx2_lanes {
                 use core::arch::x86_64::*;
                 unsafe { $name(_mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(self.0)) }
             }
-            impl_avx2_fma!($name, $fma);
-            // Under lane order [0, 2, 1, 3], H=2 is in-lane unpack and H=1 is permute2f128; both
-            // are self-inverse.
+            // Under lane order [0, 2, 1, 3], H=2 (unpack) and H=1 (permute2f128) are self-inverse.
             #[inline(always)]
             fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
                 use core::arch::x86_64::*;
@@ -1337,69 +1415,28 @@ macro_rules! impl_avx2_lanes {
                 }
             }
             #[inline(always)]
-            fn join<const H: usize>(x: Self, y: Self) -> (Self, Self) {
-                Self::split::<H>(x, y)
-            }
-            // Zero-multiply interleaved radix-4 over two 4-point blocks (8 Complex) per iteration.
-            #[inline(always)]
             unsafe fn narrow_radix4(x: *mut Complex, n: usize, inv: bool) -> bool {
                 use core::arch::x86_64::*;
                 debug_assert!(n.is_multiple_of(8));
-                let sign = if !inv {
-                    _mm256_set_pd(-0.0, 0.0, -0.0, 0.0)
-                } else {
-                    _mm256_set_pd(0.0, -0.0, 0.0, -0.0)
-                };
+                let sign = avx2_i_sign(inv);
                 let mut p = x as *mut f64;
                 let end = p.add(2 * n);
                 while p < end {
-                    let v0 = _mm256_loadu_pd(p);
-                    let v1 = _mm256_loadu_pd(p.add(4));
-                    let v2 = _mm256_loadu_pd(p.add(8));
-                    let v3 = _mm256_loadu_pd(p.add(12));
-                    let (y0, y1, y2, y3) = if !inv {
-                        let s0 = _mm256_add_pd(v0, v1);
-                        let d0 = _mm256_sub_pd(v0, v1);
-                        let s1 = _mm256_add_pd(v2, v3);
-                        let d1 = _mm256_sub_pd(v2, v3);
-                        let t0 = _mm256_permute2f128_pd::<0x20>(s0, s1);
-                        let t1 = _mm256_permute2f128_pd::<0x31>(s0, s1);
-                        let t2 = _mm256_permute2f128_pd::<0x20>(d0, d1);
-                        let u3 = _mm256_permute2f128_pd::<0x31>(d0, d1);
-                        let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
-                        (
-                            _mm256_add_pd(t0, t1),
-                            _mm256_sub_pd(t0, t1),
-                            _mm256_add_pd(t2, t3),
-                            _mm256_sub_pd(t2, t3),
-                        )
+                    if !inv {
+                        let vs = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(4)), _mm256_loadu_pd(p.add(8)), _mm256_loadu_pd(p.add(12)));
+                        avx2_pair_4_fwd(vs, sign, p);
                     } else {
-                        let a0 = _mm256_permute2f128_pd::<0x20>(v0, v2);
-                        let a1 = _mm256_permute2f128_pd::<0x31>(v0, v2);
-                        let a2 = _mm256_permute2f128_pd::<0x20>(v1, v3);
-                        let a3 = _mm256_permute2f128_pd::<0x31>(v1, v3);
-                        let t0 = _mm256_add_pd(a0, a1);
-                        let t1 = _mm256_sub_pd(a0, a1);
-                        let t2 = _mm256_add_pd(a2, a3);
-                        let u3 = _mm256_sub_pd(a2, a3);
-                        let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
-                        (
-                            _mm256_add_pd(t0, t2),
-                            _mm256_add_pd(t1, t3),
-                            _mm256_sub_pd(t0, t2),
-                            _mm256_sub_pd(t1, t3),
-                        )
-                    };
-                    _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(y0, y1));
-                    _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x20>(y2, y3));
-                    _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x31>(y0, y1));
-                    _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(y2, y3));
+                        let (y0, y1, y2, y3) = avx2_pair_4_inv(p, sign);
+                        _mm256_storeu_pd(p, y0);
+                        _mm256_storeu_pd(p.add(4), y1);
+                        _mm256_storeu_pd(p.add(8), y2);
+                        _mm256_storeu_pd(p.add(12), y3);
+                    }
                     p = p.add(16);
                 }
                 true
             }
-            // 4-limb SIMD scale, magic-bias round to unsigned 52-bit digits (u_k = d_k + 2^51),
-            // 4x4 transpose, unbiased (lo: u64, hi: i64) split, and 1-carry-add/limb propagation.
+            // 4-limb SIMD scale, magic-bias round to unsigned 52-bit digits, 4x4 transpose, and carry.
             #[inline(always)]
             unsafe fn scale_and_accumulate_4<const CHECK: bool>(
                 coefs: *const f64,
@@ -1410,15 +1447,14 @@ macro_rules! impl_avx2_lanes {
                 dist: &mut f64,
             ) -> bool {
                 use core::arch::x86_64::*;
-                const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
+                use super::product::carry_limb;
                 debug_assert!(n_limbs.is_multiple_of(4));
                 let inv = Self::splat(inv_s);
                 let magic = Self::splat(ROUND_MAGIC);
                 let mask52 = _mm256_set1_epi64x((1i64 << 52) - 1);
                 let mask16 = _mm256_set1_epi64x(0xFFFF);
                 let mask32 = _mm256_set1_epi64x(0xFFFF_FFFF);
-                // Bias of u_k = d_k + 2^51 is 2^51 + ((1<<3)+(1<<19)+(1<<35))*2^64;
-                // subtracting 2^19 from `b` (weight 2^32) cancels 2^51 without underflow (u2 > 2^50).
+                // Bias of u_k = d_k + 2^51 is 2^51 + ((1<<3)+(1<<19)+(1<<35))*2^64.
                 let bias_b = _mm256_set1_epi64x(1i64 << 19);
                 let bias_hi = _mm256_set1_epi64x((1i64 << 3) | (1i64 << 19) | (1i64 << 35));
 
@@ -1431,7 +1467,6 @@ macro_rules! impl_avx2_lanes {
                     let (x0, x1, x2, x3) = (Self::load(p), Self::load(p.add(4)), Self::load(p.add(8)), Self::load(p.add(12)));
                     let (v0, v1, v2, v3) = (x0.fmadd(inv, magic), x1.fmadd(inv, magic), x2.fmadd(inv, magic), x3.fmadd(inv, magic));
                     if CHECK {
-                        // `|x / scale - n|`: the scaled value against the integer it rounded to.
                         let d = |x: Self, v: Self| _mm256_andnot_pd(sign, x.vmul(inv).vsub(v.vsub(magic)).0);
                         dmax = _mm256_max_pd(_mm256_max_pd(dmax, _mm256_max_pd(d(x0, v0), d(x1, v1))), _mm256_max_pd(d(x2, v2), d(x3, v3)));
                     }
@@ -1464,23 +1499,13 @@ macro_rules! impl_avx2_lanes {
                         bias_hi,
                     );
 
-                    let lo01 = _mm256_castsi256_si128(lo_v);
-                    let lo23 = _mm256_extracti128_si256::<1>(lo_v);
-                    let hi01 = _mm256_castsi256_si128(hi_v);
-                    let hi23 = _mm256_extracti128_si256::<1>(hi_v);
+                    let (lo01, lo23) = (_mm256_castsi256_si128(lo_v), _mm256_extracti128_si256::<1>(lo_v));
+                    let (hi01, hi23) = (_mm256_castsi256_si128(hi_v), _mm256_extracti128_si256::<1>(hi_v));
                     let dst = out.add(k);
-
-                    #[inline(always)]
-                    unsafe fn prop(lo: u64, hi: i64, dst: *mut u64, c: &mut i64) {
-                        let prev = *c;
-                        let (w, cf) = lo.carrying_add(prev as u64, false);
-                        *dst = w;
-                        *c = (hi as u64).carrying_add((prev >> 63) as u64, cf).0 as i64;
-                    }
-                    prop(_mm_cvtsi128_si64(lo01) as u64, _mm_cvtsi128_si64(hi01), dst, &mut c);
-                    prop(_mm_extract_epi64::<1>(lo01) as u64, _mm_extract_epi64::<1>(hi01), dst.add(1), &mut c);
-                    prop(_mm_cvtsi128_si64(lo23) as u64, _mm_cvtsi128_si64(hi23), dst.add(2), &mut c);
-                    prop(_mm_extract_epi64::<1>(lo23) as u64, _mm_extract_epi64::<1>(hi23), dst.add(3), &mut c);
+                    *dst = carry_limb((_mm_cvtsi128_si64(lo01) as u64, _mm_cvtsi128_si64(hi01)), &mut c);
+                    *dst.add(1) = carry_limb((_mm_extract_epi64::<1>(lo01) as u64, _mm_extract_epi64::<1>(hi01)), &mut c);
+                    *dst.add(2) = carry_limb((_mm_cvtsi128_si64(lo23) as u64, _mm_cvtsi128_si64(hi23)), &mut c);
+                    *dst.add(3) = carry_limb((_mm_extract_epi64::<1>(lo23) as u64, _mm_extract_epi64::<1>(hi23)), &mut c);
                     k += 4;
                 }
                 *carry = c;
@@ -1491,730 +1516,235 @@ macro_rules! impl_avx2_lanes {
                 }
                 true
             }
+            $($($extra)*)?
         }
     };
 }
 
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
-#[inline(always)]
-unsafe fn avx2_cmul_aos<const SAFE: bool>(
-    z: core::arch::x86_64::__m256d,
-    wp: *const f64,
-    inv: bool,
-) -> core::arch::x86_64::__m256d {
-    use core::arch::x86_64::*;
-    let (wr, wi) = if SAFE {
-        let w = _mm256_loadu_pd(wp);
-        (_mm256_movedup_pd(w), _mm256_unpackhi_pd(w, w))
-    } else {
-        (_mm256_movedup_pd(_mm256_loadu_pd(wp)), _mm256_movedup_pd(_mm256_loadu_pd(wp.add(1))))
-    };
-    let prod = _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi);
-    if !inv { _mm256_fmaddsub_pd(z, wr, prod) } else { _mm256_fmsubadd_pd(z, wr, prod) }
-}
+impl_avx2_lanes!(Avx2NoFma);
 
 #[cfg(target_arch = "x86_64")]
-macro_rules! impl_avx2_fma {
-    ($name:ident, true) => {
+impl_avx2_lanes!(Avx2, {
+    const HAS_FMA: bool = true;
+    #[inline(always)]
+    fn fmadd(self, b: Self, c: Self) -> Self {
+        unsafe { Avx2(core::arch::x86_64::_mm256_fmadd_pd(self.0, b.0, c.0)) }
+    }
+    #[inline(always)]
+    fn fnmadd(self, b: Self, c: Self) -> Self {
+        unsafe { Avx2(core::arch::x86_64::_mm256_fnmadd_pd(self.0, b.0, c.0)) }
+    }
+    // Interleaved AoS radix-2 top layer (zero split loads; `ZP` writes `b = a * w`).
+    #[inline(always)]
+    unsafe fn single_layer_fast<const ZP: bool>(x: *mut Complex, h: usize, tw: *const Complex, inv: bool) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(h >= 4 && h.is_multiple_of(4) && (!ZP || !inv));
+
         #[inline(always)]
-        fn fmadd(self, b: Self, c: Self) -> Self {
-            unsafe { $name(core::arch::x86_64::_mm256_fmadd_pd(self.0, b.0, c.0)) }
-        }
-        #[inline(always)]
-        fn fnmadd(self, b: Self, c: Self) -> Self {
-            unsafe { $name(core::arch::x86_64::_mm256_fnmadd_pd(self.0, b.0, c.0)) }
-        }
-        // Hardware FMA: `e = fma(a, b, -p)` is exact.
-        #[inline(always)]
-        fn two_prod(a: Self, b: Self) -> (Self, Self) {
-            let p = a.vmul(b);
-            (p, a.fmadd(b, p.vneg()))
-        }
-        // Interleaved AoS radix-2 top layer using single 32-byte twiddle loads (zero split loads).
-        #[inline(always)]
-        unsafe fn single_layer_fast(x: *mut Complex, m: usize, h: usize, tw: *const Complex, inv: bool) -> bool {
-            use core::arch::x86_64::*;
-            debug_assert!(h >= 4 && h.is_multiple_of(4));
-
-            #[inline(always)]
-            unsafe fn step(ap: *mut f64, bp: *mut f64, wp: *const f64, inv: bool) {
-                let a = _mm256_loadu_pd(ap);
-                let b = _mm256_loadu_pd(bp);
-                if !inv {
-                    let u = _mm256_add_pd(a, b);
-                    let v = avx2_cmul_aos::<true>(_mm256_sub_pd(a, b), wp, false);
-                    _mm256_storeu_pd(ap, u);
-                    _mm256_storeu_pd(bp, v);
-                } else {
-                    let bw = avx2_cmul_aos::<true>(b, wp, true);
-                    _mm256_storeu_pd(ap, _mm256_add_pd(a, bw));
-                    _mm256_storeu_pd(bp, _mm256_sub_pd(a, bw));
-                }
+        unsafe fn step<const SAFE: bool, const ZP: bool>(ap: *mut f64, bp: *mut f64, wp: *const f64, inv: bool) {
+            let a = _mm256_loadu_pd(ap);
+            if ZP {
+                _mm256_storeu_pd(bp, avx2_cmul_aos::<SAFE>(a, wp, false));
+                return;
             }
-
-            let tw_f = tw as *const f64;
-            let end = 2 * h;
-            let mut k = 0;
-            while k < m {
-                let a = x.add(k) as *mut f64;
-                let b = x.add(k + h) as *mut f64;
-                let mut off = 0;
-                while off < end {
-                    step(a.add(off), b.add(off), tw_f.add(off), inv);
-                    let off2 = off + 4;
-                    step(a.add(off2), b.add(off2), tw_f.add(off2), inv);
-                    off += 8;
-                }
-                k += 2 * h;
-            }
-            true
-        }
-        // Zero-padded forward top radix-2 layer (`b == 0`): `a` stays unchanged, `b = a * w`.
-        #[inline(always)]
-        unsafe fn single_layer_zp_fast(x: *mut Complex, h: usize, tw: *const Complex) -> bool {
-            use core::arch::x86_64::*;
-            debug_assert!(h >= 4 && h.is_multiple_of(4));
-            let a = x as *const f64;
-            let b = x.add(h) as *mut f64;
-            let tw_f = tw as *const f64;
-            let end = 2 * h;
-            let mut off = 0;
-            while off < end {
-                _mm256_storeu_pd(b.add(off), avx2_cmul_aos::<false>(_mm256_loadu_pd(a.add(off)), tw_f.add(off), false));
-                let off2 = off + 4;
-                _mm256_storeu_pd(b.add(off2), avx2_cmul_aos::<true>(_mm256_loadu_pd(a.add(off2)), tw_f.add(off2), false));
-                off += 8;
-            }
-            true
-        }
-        // Interleaved AoS radix-4 pass (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
-        #[inline(always)]
-        unsafe fn pass_4_fast<const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex, inv: bool) -> bool {
-            use core::arch::x86_64::*;
-            debug_assert!(q >= 4 && q.is_multiple_of(4));
-            debug_assert!(!ZP || !inv);
-
-            #[inline(always)]
-            unsafe fn step<const SAFE: bool, const ZP: bool>(
-                (p0, p1, p2, p3): (*mut f64, *mut f64, *mut f64, *mut f64),
-                (w1, w2, w3): (*const f64, *const f64, *const f64),
-                sign: __m256d,
-                inv: bool,
-            ) {
-                if !inv {
-                    let (x0, x1) = (_mm256_loadu_pd(p0), _mm256_loadu_pd(p1));
-                    let ((t0, t2), (t1, d)) = if ZP {
-                        ((x0, x0), (x1, x1))
-                    } else {
-                        let (x2, x3) = (_mm256_loadu_pd(p2), _mm256_loadu_pd(p3));
-                        ((_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2)), (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3)))
-                    };
-                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
-                    _mm256_storeu_pd(p0, _mm256_add_pd(t0, t1));
-                    _mm256_storeu_pd(p1, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t0, t1), w2, false));
-                    _mm256_storeu_pd(p2, avx2_cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
-                    _mm256_storeu_pd(p3, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
-                } else {
-                    let x0 = _mm256_loadu_pd(p0);
-                    let a1 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p1), w2, true);
-                    let a2 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p2), w1, true);
-                    let a3 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p3), w3, true);
-                    let (t0, t1) = (_mm256_add_pd(x0, a1), _mm256_sub_pd(x0, a1));
-                    let (t2, d) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
-                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
-                    _mm256_storeu_pd(p0, _mm256_add_pd(t0, t2));
-                    _mm256_storeu_pd(p1, _mm256_add_pd(t1, t3));
-                    _mm256_storeu_pd(p2, _mm256_sub_pd(t0, t2));
-                    _mm256_storeu_pd(p3, _mm256_sub_pd(t1, t3));
-                }
-            }
-
-            let sign = if !inv {
-                _mm256_set_pd(-0.0, 0.0, -0.0, 0.0)
-            } else {
-                _mm256_set_pd(0.0, -0.0, 0.0, -0.0)
-            };
-            let w1_base = core_even.add(q - 4) as *const f64;
-            let stride = 2 * q;
-            let w2_base = w1_base.add(stride);
-            let w3_base = w2_base.add(stride);
-            let p0_base = x as *mut f64;
-            let p1_base = p0_base.add(stride);
-            let p2_base = p1_base.add(stride);
-            let p3_base = p2_base.add(stride);
-            let mut off = 0;
-            // Two pairs (4 Complex = 64 B) per iteration: first half uses load-port `vmovddup`
-            // within bytes 0..40 of the 64-byte-aligned twiddle line; second half uses a single
-            // 32-byte load over bytes 32..64 (zero cache-line splits, zero OOB, 14 p5 vs 15 FP cyc).
-            while off < stride {
-                step::<false, ZP>(
-                    (p0_base.add(off), p1_base.add(off), p2_base.add(off), p3_base.add(off)),
-                    (w1_base.add(off), w2_base.add(off), w3_base.add(off)),
-                    sign,
-                    inv,
-                );
-                let off2 = off + 4;
-                step::<true, ZP>(
-                    (p0_base.add(off2), p1_base.add(off2), p2_base.add(off2), p3_base.add(off2)),
-                    (w1_base.add(off2), w2_base.add(off2), w3_base.add(off2)),
-                    sign,
-                    inv,
-                );
-                off += 8;
-            }
-            true
-        }
-        // Fused radix-16 leaf: `pass_4(q=4)` + 4-point XMM butterflies with compile-time roots.
-        #[inline(always)]
-        unsafe fn leaf_16_fast(x: *mut Complex, n: usize, inv: bool) -> bool {
-            use core::arch::x86_64::*;
-            const COS_PI_8: f64 = 0.923_879_532_511_286_7;
-            const SIN_PI_8: f64 = 0.382_683_432_365_089_8;
-            const R: f64 = core::f64::consts::FRAC_1_SQRT_2;
-            debug_assert!(n.is_multiple_of(16));
-
-            #[inline(always)]
-            unsafe fn wi_alt(im0: f64, im1: f64, inv: bool) -> __m256d {
-                if !inv {
-                    _mm256_set_pd(im1, -im1, im0, -im0)
-                } else {
-                    _mm256_set_pd(-im1, im1, -im0, im0)
-                }
-            }
-
-            #[inline(always)]
-            unsafe fn cmul_k(z: __m256d, wr: __m256d, wi: __m256d) -> __m256d {
-                _mm256_fmadd_pd(z, wr, _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi))
-            }
-
-            #[inline(always)]
-            unsafe fn pair_4_fwd(
-                (v0, v1, v2, v3): (__m256d, __m256d, __m256d, __m256d),
-                sign: __m256d,
-                p: *mut f64,
-            ) {
-                let s0 = _mm256_add_pd(v0, v1);
-                let d0 = _mm256_sub_pd(v0, v1);
-                let s1 = _mm256_add_pd(v2, v3);
-                let d1 = _mm256_sub_pd(v2, v3);
-                let t0 = _mm256_permute2f128_pd::<0x20>(s0, s1);
-                let t1 = _mm256_permute2f128_pd::<0x31>(s0, s1);
-                let t2 = _mm256_permute2f128_pd::<0x20>(d0, d1);
-                let u3 = _mm256_permute2f128_pd::<0x31>(d0, d1);
-                let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
-                let (y0, y1) = (_mm256_add_pd(t0, t1), _mm256_sub_pd(t0, t1));
-                let (y2, y3) = (_mm256_add_pd(t2, t3), _mm256_sub_pd(t2, t3));
-                _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(y0, y1));
-                _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x20>(y2, y3));
-                _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x31>(y0, y1));
-                _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(y2, y3));
-            }
-
-            #[inline(always)]
-            unsafe fn pair_4_inv(p: *const f64, sign: __m256d) -> (__m256d, __m256d, __m256d, __m256d) {
-                let (v0, v1) = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(4)));
-                let (v2, v3) = (_mm256_loadu_pd(p.add(8)), _mm256_loadu_pd(p.add(12)));
-                let a0 = _mm256_permute2f128_pd::<0x20>(v0, v2);
-                let a1 = _mm256_permute2f128_pd::<0x31>(v0, v2);
-                let a2 = _mm256_permute2f128_pd::<0x20>(v1, v3);
-                let a3 = _mm256_permute2f128_pd::<0x31>(v1, v3);
-                let (t0, t1) = (_mm256_add_pd(a0, a1), _mm256_sub_pd(a0, a1));
-                let (t2, u3) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
-                let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(u3), sign);
-                let (y0, y1) = (_mm256_add_pd(t0, t2), _mm256_add_pd(t1, t3));
-                let (y2, y3) = (_mm256_sub_pd(t0, t2), _mm256_sub_pd(t1, t3));
-                (
-                    _mm256_permute2f128_pd::<0x20>(y0, y1),
-                    _mm256_permute2f128_pd::<0x20>(y2, y3),
-                    _mm256_permute2f128_pd::<0x31>(y0, y1),
-                    _mm256_permute2f128_pd::<0x31>(y2, y3),
-                )
-            }
-
-            let sign = if !inv {
-                _mm256_set_pd(-0.0, 0.0, -0.0, 0.0)
-            } else {
-                _mm256_set_pd(0.0, -0.0, 0.0, -0.0)
-            };
-            let w1a_r = _mm256_set_pd(COS_PI_8, COS_PI_8, 1.0, 1.0);
-            let w1a_i = wi_alt(0.0, -SIN_PI_8, inv);
-            let w2a_r = _mm256_set_pd(R, R, 1.0, 1.0);
-            let w2a_i = wi_alt(0.0, -R, inv);
-            let w3a_r = _mm256_set_pd(SIN_PI_8, SIN_PI_8, 1.0, 1.0);
-            let w3a_i = wi_alt(0.0, -COS_PI_8, inv);
-            let w1b_r = _mm256_set_pd(SIN_PI_8, SIN_PI_8, R, R);
-            let w1b_i = wi_alt(-R, -COS_PI_8, inv);
-            let w2b_r = _mm256_set_pd(-R, -R, 0.0, 0.0);
-            let w2b_i = wi_alt(-1.0, -R, inv);
-            let w3b_r = _mm256_set_pd(-COS_PI_8, -COS_PI_8, -R, -R);
-            let w3b_i = wi_alt(-R, SIN_PI_8, inv);
-
-            let mut p = x as *mut f64;
-            let end = p.add(2 * n);
+            let b = _mm256_loadu_pd(bp);
             if !inv {
-                while p < end {
-                    let (a0, a1) = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(8)));
-                    let (a2, a3) = (_mm256_loadu_pd(p.add(16)), _mm256_loadu_pd(p.add(24)));
-                    let (t0, t2) = (_mm256_add_pd(a0, a2), _mm256_sub_pd(a0, a2));
-                    let (t1, d) = (_mm256_add_pd(a1, a3), _mm256_sub_pd(a1, a3));
-                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
-                    let u0a = _mm256_add_pd(t0, t1);
-                    let u1a = cmul_k(_mm256_sub_pd(t0, t1), w2a_r, w2a_i);
-                    let u2a = cmul_k(_mm256_add_pd(t2, t3), w1a_r, w1a_i);
-                    let u3a = cmul_k(_mm256_sub_pd(t2, t3), w3a_r, w3a_i);
-
-                    let (b0, b1) = (_mm256_loadu_pd(p.add(4)), _mm256_loadu_pd(p.add(12)));
-                    let (b2, b3) = (_mm256_loadu_pd(p.add(20)), _mm256_loadu_pd(p.add(28)));
-                    let (s0, s2) = (_mm256_add_pd(b0, b2), _mm256_sub_pd(b0, b2));
-                    let (s1, e) = (_mm256_add_pd(b1, b3), _mm256_sub_pd(b1, b3));
-                    let s3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(e), sign);
-                    let u0b = _mm256_add_pd(s0, s1);
-                    let u1b = cmul_k(_mm256_sub_pd(s0, s1), w2b_r, w2b_i);
-                    let u2b = cmul_k(_mm256_add_pd(s2, s3), w1b_r, w1b_i);
-                    let u3b = cmul_k(_mm256_sub_pd(s2, s3), w3b_r, w3b_i);
-
-                    pair_4_fwd((u0a, u0b, u1a, u1b), sign, p);
-                    pair_4_fwd((u2a, u2b, u3a, u3b), sign, p.add(16));
-                    p = p.add(32);
-                }
+                _mm256_storeu_pd(ap, _mm256_add_pd(a, b));
+                _mm256_storeu_pd(bp, avx2_cmul_aos::<true>(_mm256_sub_pd(a, b), wp, false));
             } else {
-                while p < end {
-                    let (u0a, u0b, u1a, u1b) = pair_4_inv(p, sign);
-                    let (u2a, u2b, u3a, u3b) = pair_4_inv(p.add(16), sign);
-
-                    let q1a = cmul_k(u1a, w2a_r, w2a_i);
-                    let q2a = cmul_k(u2a, w1a_r, w1a_i);
-                    let q3a = cmul_k(u3a, w3a_r, w3a_i);
-                    let (t0, t1) = (_mm256_add_pd(u0a, q1a), _mm256_sub_pd(u0a, q1a));
-                    let (t2, d) = (_mm256_add_pd(q2a, q3a), _mm256_sub_pd(q2a, q3a));
-                    let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
-                    _mm256_storeu_pd(p, _mm256_add_pd(t0, t2));
-                    _mm256_storeu_pd(p.add(8), _mm256_add_pd(t1, t3));
-                    _mm256_storeu_pd(p.add(16), _mm256_sub_pd(t0, t2));
-                    _mm256_storeu_pd(p.add(24), _mm256_sub_pd(t1, t3));
-
-                    let q1b = cmul_k(u1b, w2b_r, w2b_i);
-                    let q2b = cmul_k(u2b, w1b_r, w1b_i);
-                    let q3b = cmul_k(u3b, w3b_r, w3b_i);
-                    let (s0, s1) = (_mm256_add_pd(u0b, q1b), _mm256_sub_pd(u0b, q1b));
-                    let (s2, e) = (_mm256_add_pd(q2b, q3b), _mm256_sub_pd(q2b, q3b));
-                    let s3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(e), sign);
-                    _mm256_storeu_pd(p.add(4), _mm256_add_pd(s0, s2));
-                    _mm256_storeu_pd(p.add(12), _mm256_add_pd(s1, s3));
-                    _mm256_storeu_pd(p.add(20), _mm256_sub_pd(s0, s2));
-                    _mm256_storeu_pd(p.add(28), _mm256_sub_pd(s1, s3));
-                    p = p.add(32);
-                }
+                let bw = avx2_cmul_aos::<true>(b, wp, true);
+                _mm256_storeu_pd(ap, _mm256_add_pd(a, bw));
+                _mm256_storeu_pd(bp, _mm256_sub_pd(a, bw));
             }
-            true
         }
-        // Interleaved AoS radix-3 pass (3 data YMMs, zero spills, 8 Port-5 shuffles vs 16).
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn pass_3_fast<const ZP: bool>(
-            buf: *mut Complex,
-            total: usize,
-            len: usize,
-            leg: usize,
-            tw: *const Complex,
-            whole: usize,
-            inv: bool,
-        ) -> bool {
-            use core::arch::x86_64::*;
-            const R3_S1: f64 = 0.866_025_403_784_438_6;
-            debug_assert!(whole.is_multiple_of(4));
-            debug_assert!(!ZP || (!inv && total == len));
 
-            #[inline(always)]
-            unsafe fn step<const SAFE: bool, const ZP: bool>(
-                (p0, p1, p2): (*mut f64, *mut f64, *mut f64),
-                (w1, w2): (*const f64, *const f64),
-                half: __m256d,
-                s1_alt: __m256d,
-                inv: bool,
-            ) {
+        let (a, b, tw_f, end) = (x as *mut f64, x.add(h) as *mut f64, tw as *const f64, 2 * h);
+        let mut off = 0;
+        while off < end {
+            step::<false, ZP>(a.add(off), b.add(off), tw_f.add(off), inv);
+            let off2 = off + 4;
+            step::<true, ZP>(a.add(off2), b.add(off2), tw_f.add(off2), inv);
+            off += 8;
+        }
+        true
+    }
+    // Interleaved AoS radix-4 pass (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
+    #[inline(always)]
+    unsafe fn pass_4_fast<const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex, inv: bool) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(q >= 4 && q.is_multiple_of(4) && (!ZP || !inv));
+
+        #[inline(always)]
+        unsafe fn step<const SAFE: bool, const ZP: bool>(
+            (p0, p1, p2, p3): (*mut f64, *mut f64, *mut f64, *mut f64),
+            (w1, w2, w3): (*const f64, *const f64, *const f64),
+            sign: __m256d,
+            inv: bool,
+        ) {
+            if !inv {
+                let (x0, x1) = (_mm256_loadu_pd(p0), _mm256_loadu_pd(p1));
+                let ((t0, t2), (t1, d)) = if ZP {
+                    ((x0, x0), (x1, x1))
+                } else {
+                    let (x2, x3) = (_mm256_loadu_pd(p2), _mm256_loadu_pd(p3));
+                    ((_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2)), (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3)))
+                };
+                let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+                _mm256_storeu_pd(p0, _mm256_add_pd(t0, t1));
+                _mm256_storeu_pd(p1, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t0, t1), w2, false));
+                _mm256_storeu_pd(p2, avx2_cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
+                _mm256_storeu_pd(p3, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
+            } else {
                 let x0 = _mm256_loadu_pd(p0);
-                let mut x1 = _mm256_loadu_pd(p1);
-                let (t1, t2) = if ZP {
-                    (x1, x1)
-                } else {
-                    let mut x2 = _mm256_loadu_pd(p2);
-                    if inv {
-                        x1 = avx2_cmul_aos::<SAFE>(x1, w1, true);
-                        x2 = avx2_cmul_aos::<SAFE>(x2, w2, true);
-                    }
-                    (_mm256_add_pd(x1, x2), _mm256_sub_pd(x1, x2))
-                };
-                let y0 = _mm256_add_pd(x0, t1);
-                let m1 = _mm256_fnmadd_pd(half, t1, x0);
-                let m2 = _mm256_mul_pd(_mm256_permute_pd::<0x5>(t2), s1_alt);
-                let mut y1 = _mm256_add_pd(m1, m2);
-                let mut y2 = _mm256_sub_pd(m1, m2);
-                if !inv {
-                    y1 = avx2_cmul_aos::<SAFE>(y1, w1, false);
-                    y2 = avx2_cmul_aos::<SAFE>(y2, w2, false);
-                }
-                _mm256_storeu_pd(p0, y0);
-                _mm256_storeu_pd(p1, y1);
-                _mm256_storeu_pd(p2, y2);
+                let a1 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p1), w2, true);
+                let a2 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p2), w1, true);
+                let a3 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p3), w3, true);
+                let (t0, t1) = (_mm256_add_pd(x0, a1), _mm256_sub_pd(x0, a1));
+                let (t2, d) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
+                let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+                _mm256_storeu_pd(p0, _mm256_add_pd(t0, t2));
+                _mm256_storeu_pd(p1, _mm256_add_pd(t1, t3));
+                _mm256_storeu_pd(p2, _mm256_sub_pd(t0, t2));
+                _mm256_storeu_pd(p3, _mm256_sub_pd(t1, t3));
             }
-
-            let half = _mm256_set1_pd(0.5);
-            let s1_alt = if inv {
-                _mm256_set_pd(R3_S1, -R3_S1, R3_S1, -R3_S1)
-            } else {
-                _mm256_set_pd(-R3_S1, R3_S1, -R3_S1, R3_S1)
-            };
-            let stride = 2 * leg;
-            let end = 2 * whole;
-            let w1_base = tw as *const f64;
-            let w2_base = w1_base.add(stride);
-            let mut block = 0;
-            while block < total {
-                let p0_base = buf.add(block) as *mut f64;
-                let p1_base = p0_base.add(stride);
-                let p2_base = p1_base.add(stride);
-                let mut off = 0;
-                while off < end {
-                    step::<false, ZP>(
-                        (p0_base.add(off), p1_base.add(off), p2_base.add(off)),
-                        (w1_base.add(off), w2_base.add(off)),
-                        half,
-                        s1_alt,
-                        inv,
-                    );
-                    let off2 = off + 4;
-                    step::<true, ZP>(
-                        (p0_base.add(off2), p1_base.add(off2), p2_base.add(off2)),
-                        (w1_base.add(off2), w2_base.add(off2)),
-                        half,
-                        s1_alt,
-                        inv,
-                    );
-                    off += 8;
-                }
-                if ZP {
-                    break;
-                }
-                block += len;
-            }
-            true
         }
-        // Interleaved AoS radix-5 pass (Winograd, 5 data YMMs, zero YMM spills, 16 P5 vs 30).
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn pass_5_fast<const ZP: bool>(
-            buf: *mut Complex,
-            total: usize,
-            len: usize,
-            leg: usize,
-            tw: *const Complex,
-            whole: usize,
-            inv: bool,
-            prefetch: Option<usize>,
-        ) -> bool {
-            use core::arch::x86_64::*;
-            const R5_C2: f64 = 0.559_016_994_374_947_5;
-            const R5_S1: f64 = 0.951_056_516_295_153_5;
-            const R5_S2: f64 = 0.587_785_252_292_473_1;
-            debug_assert!(whole.is_multiple_of(4));
-            debug_assert!(!ZP || (!inv && total == len));
 
-            #[inline(always)]
-            unsafe fn step<const SAFE: bool, const ZP: bool>(
-                base: *mut f64,
-                tw: *const f64,
-                stride: usize,
-                off: usize,
-                (quarter, c2, s1_alt, s2_alt): (__m256d, __m256d, __m256d, __m256d),
-                inv: bool,
-            ) {
-                let p = |k: usize| base.add(k * stride + off);
-                let w = |k: usize| tw.add((k - 1) * stride + off);
-                let x0 = _mm256_loadu_pd(p(0));
-                let mut x1 = _mm256_loadu_pd(p(1));
-                let (t1, t3) = if ZP {
-                    (x1, x1)
-                } else {
-                    let mut x4 = _mm256_loadu_pd(p(4));
-                    if inv {
-                        x1 = avx2_cmul_aos::<SAFE>(x1, w(1), true);
-                        x4 = avx2_cmul_aos::<SAFE>(x4, w(4), true);
-                    }
-                    (_mm256_add_pd(x1, x4), _mm256_sub_pd(x1, x4))
-                };
-                let mut x2 = _mm256_loadu_pd(p(2));
-                let (t2, t4) = if ZP {
-                    (x2, x2)
-                } else {
-                    let mut x3 = _mm256_loadu_pd(p(3));
-                    if inv {
-                        x2 = avx2_cmul_aos::<SAFE>(x2, w(2), true);
-                        x3 = avx2_cmul_aos::<SAFE>(x3, w(3), true);
-                    }
-                    (_mm256_add_pd(x2, x3), _mm256_sub_pd(x2, x3))
-                };
-                let t5 = _mm256_add_pd(t1, t2);
-                let y0 = _mm256_add_pd(x0, t5);
-                let m1 = _mm256_fnmadd_pd(quarter, t5, x0);
-                let m2 = _mm256_mul_pd(c2, _mm256_sub_pd(t1, t2));
-                let (a1, a2) = (_mm256_add_pd(m1, m2), _mm256_sub_pd(m1, m2));
-                let (t3s, t4s) = (_mm256_permute_pd::<0x5>(t3), _mm256_permute_pd::<0x5>(t4));
-                let ib1 = _mm256_fmadd_pd(s2_alt, t4s, _mm256_mul_pd(s1_alt, t3s));
-                let ib2 = _mm256_fnmadd_pd(s1_alt, t4s, _mm256_mul_pd(s2_alt, t3s));
-                let (mut y1, mut y4) = (_mm256_add_pd(a1, ib1), _mm256_sub_pd(a1, ib1));
-                let (mut y2, mut y3) = (_mm256_add_pd(a2, ib2), _mm256_sub_pd(a2, ib2));
-                if !inv {
-                    y1 = avx2_cmul_aos::<SAFE>(y1, w(1), false);
-                    y4 = avx2_cmul_aos::<SAFE>(y4, w(4), false);
-                    y2 = avx2_cmul_aos::<SAFE>(y2, w(2), false);
-                    y3 = avx2_cmul_aos::<SAFE>(y3, w(3), false);
-                }
-                _mm256_storeu_pd(p(0), y0);
-                _mm256_storeu_pd(p(1), y1);
-                _mm256_storeu_pd(p(4), y4);
-                _mm256_storeu_pd(p(2), y2);
-                _mm256_storeu_pd(p(3), y3);
-            }
-
-            let quarter = _mm256_set1_pd(0.25);
-            let c2 = _mm256_set1_pd(R5_C2);
-            let (s1_alt, s2_alt) = if inv {
-                (
-                    _mm256_set_pd(R5_S1, -R5_S1, R5_S1, -R5_S1),
-                    _mm256_set_pd(R5_S2, -R5_S2, R5_S2, -R5_S2),
-                )
-            } else {
-                (
-                    _mm256_set_pd(-R5_S1, R5_S1, -R5_S1, R5_S1),
-                    _mm256_set_pd(-R5_S2, R5_S2, -R5_S2, R5_S2),
-                )
-            };
-            let consts = (quarter, c2, s1_alt, s2_alt);
-            let stride = 2 * leg;
-            let end = 2 * whole;
-            let tw_f = tw as *const f64;
-            let mut block = 0;
-            if let Some(pa) = prefetch {
-                let pa_f = 2 * pa;
-                while block < total {
-                    let base = buf.add(block) as *mut f64;
-                    let mut off = 0;
-                    while off < end {
-                        let at = off + pa_f;
-                        for k in 0..5 {
-                            ahead(base.wrapping_add(k * stride + at));
-                            if k < 4 {
-                                ahead(tw_f.wrapping_add(k * stride + at));
-                            }
-                        }
-                        step::<false, ZP>(base, tw_f, stride, off, consts, inv);
-                        step::<true, ZP>(base, tw_f, stride, off + 4, consts, inv);
-                        off += 8;
-                    }
-                    if ZP {
-                        break;
-                    }
-                    block += len;
-                }
-            } else {
-                while block < total {
-                    let base = buf.add(block) as *mut f64;
-                    let mut off = 0;
-                    while off < end {
-                        step::<false, ZP>(base, tw_f, stride, off, consts, inv);
-                        step::<true, ZP>(base, tw_f, stride, off + 4, consts, inv);
-                        off += 8;
-                    }
-                    if ZP {
-                        break;
-                    }
-                    block += len;
-                }
-            }
-            true
+        let sign = avx2_i_sign(inv);
+        let stride = 2 * q;
+        let w1_base = core_even.add(q - 4) as *const f64;
+        let (w2_base, w3_base) = (w1_base.add(stride), w1_base.add(2 * stride));
+        let p0_base = x as *mut f64;
+        let (p1_base, p2_base, p3_base) = (p0_base.add(stride), p0_base.add(2 * stride), p0_base.add(3 * stride));
+        let mut off = 0;
+        // Two pairs (64 B) per iter: first uses load-port vmovddup; second uses 32 B load (zero splits/OOB).
+        while off < stride {
+            step::<false, ZP>(
+                (p0_base.add(off), p1_base.add(off), p2_base.add(off), p3_base.add(off)),
+                (w1_base.add(off), w2_base.add(off), w3_base.add(off)),
+                sign,
+                inv,
+            );
+            let off2 = off + 4;
+            step::<true, ZP>(
+                (p0_base.add(off2), p1_base.add(off2), p2_base.add(off2), p3_base.add(off2)),
+                (w1_base.add(off2), w2_base.add(off2), w3_base.add(off2)),
+                sign,
+                inv,
+            );
+            off += 8;
         }
-        // Interleaved AoS radix-7 pass: keeps all 7 legs in 7 YMMs (zero YMM stack spills).
+        true
+    }
+    // Fused radix-16 leaf: `pass_4(q=4)` + 4-point butterflies with compile-time roots.
+    #[inline(always)]
+    unsafe fn leaf_16_fast(x: *mut Complex, n: usize, inv: bool) -> bool {
+        use core::arch::x86_64::*;
+        use super::transform::{COS_PI_8, SIN_PI_8, SQRT1_2 as R};
+        debug_assert!(n.is_multiple_of(16));
+
         #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn pass_7_fast<const ZP: bool>(
-            buf: *mut Complex,
-            total: usize,
-            len: usize,
-            leg: usize,
-            tw: *const Complex,
-            whole: usize,
-            inv: bool,
-            prefetch: Option<usize>,
-        ) -> bool {
-            use core::arch::x86_64::*;
-            const R7_C1: f64 = 0.623_489_801_858_733_5;
-            const R7_C2: f64 = -0.222_520_933_956_314_4;
-            const R7_C3: f64 = -0.900_968_867_902_419_1;
-            const R7_S1: f64 = 0.781_831_482_468_029_8;
-            const R7_S2: f64 = 0.974_927_912_181_823_6;
-            const R7_S3: f64 = 0.433_883_739_117_558_1;
-            debug_assert!(whole.is_multiple_of(4));
-            debug_assert!(!ZP || (!inv && total == len));
-
-            #[inline(always)]
-            unsafe fn step<const SAFE: bool, const ZP: bool>(base: *mut f64, tw: *const f64, stride: usize, off: usize, inv: bool) {
-                let p = |k: usize| base.add(k * stride + off);
-                let w = |k: usize| tw.add((k - 1) * stride + off);
-                let x0 = _mm256_loadu_pd(p(0));
-                let mut x1 = _mm256_loadu_pd(p(1));
-                let (u1, v1) = if ZP {
-                    (x1, x1)
-                } else {
-                    let mut x6 = _mm256_loadu_pd(p(6));
-                    if inv {
-                        x1 = avx2_cmul_aos::<SAFE>(x1, w(1), true);
-                        x6 = avx2_cmul_aos::<SAFE>(x6, w(6), true);
-                    }
-                    (_mm256_add_pd(x1, x6), _mm256_sub_pd(x1, x6))
-                };
-                let mut x2 = _mm256_loadu_pd(p(2));
-                let (u2, v2) = if ZP {
-                    (x2, x2)
-                } else {
-                    let mut x5 = _mm256_loadu_pd(p(5));
-                    if inv {
-                        x2 = avx2_cmul_aos::<SAFE>(x2, w(2), true);
-                        x5 = avx2_cmul_aos::<SAFE>(x5, w(5), true);
-                    }
-                    (_mm256_add_pd(x2, x5), _mm256_sub_pd(x2, x5))
-                };
-                let mut x3 = _mm256_loadu_pd(p(3));
-                let (u3, v3) = if ZP {
-                    (x3, x3)
-                } else {
-                    let mut x4 = _mm256_loadu_pd(p(4));
-                    if inv {
-                        x3 = avx2_cmul_aos::<SAFE>(x3, w(3), true);
-                        x4 = avx2_cmul_aos::<SAFE>(x4, w(4), true);
-                    }
-                    (_mm256_add_pd(x3, x4), _mm256_sub_pd(x3, x4))
-                };
-
-                let y0 = _mm256_add_pd(_mm256_add_pd(x0, u1), _mm256_add_pd(u2, u3));
-                if !ZP {
-                    _mm256_storeu_pd(p(0), y0);
-                }
-
-                let (c1, c2, c3) = (_mm256_set1_pd(R7_C1), _mm256_set1_pd(R7_C2), _mm256_set1_pd(R7_C3));
-                let r1 = _mm256_fmadd_pd(c3, u3, _mm256_fmadd_pd(c2, u2, _mm256_fmadd_pd(c1, u1, x0)));
-                let r2 = _mm256_fmadd_pd(c1, u3, _mm256_fmadd_pd(c3, u2, _mm256_fmadd_pd(c2, u1, x0)));
-                let r3 = _mm256_fmadd_pd(c2, u3, _mm256_fmadd_pd(c1, u2, _mm256_fmadd_pd(c3, u1, x0)));
-
-                let (v1s, v2s, v3s) = (
-                    _mm256_permute_pd::<0x5>(v1),
-                    _mm256_permute_pd::<0x5>(v2),
-                    _mm256_permute_pd::<0x5>(v3),
-                );
-                let (s1, s2, s3) = if inv {
-                    (
-                        _mm256_set_pd(R7_S1, -R7_S1, R7_S1, -R7_S1),
-                        _mm256_set_pd(R7_S2, -R7_S2, R7_S2, -R7_S2),
-                        _mm256_set_pd(R7_S3, -R7_S3, R7_S3, -R7_S3),
-                    )
-                } else {
-                    (
-                        _mm256_set_pd(-R7_S1, R7_S1, -R7_S1, R7_S1),
-                        _mm256_set_pd(-R7_S2, R7_S2, -R7_S2, R7_S2),
-                        _mm256_set_pd(-R7_S3, R7_S3, -R7_S3, R7_S3),
-                    )
-                };
-                let iq1 = _mm256_fmadd_pd(s3, v3s, _mm256_fmadd_pd(s2, v2s, _mm256_mul_pd(s1, v1s)));
-                let iq2 = _mm256_fnmadd_pd(s1, v3s, _mm256_fnmadd_pd(s3, v2s, _mm256_mul_pd(s2, v1s)));
-                let iq3 = _mm256_fmadd_pd(s2, v3s, _mm256_fnmadd_pd(s1, v2s, _mm256_mul_pd(s3, v1s)));
-
-                let (mut y1, mut y6) = (_mm256_add_pd(r1, iq1), _mm256_sub_pd(r1, iq1));
-                let (mut y2, mut y5) = (_mm256_add_pd(r2, iq2), _mm256_sub_pd(r2, iq2));
-                let (mut y3, mut y4) = (_mm256_add_pd(r3, iq3), _mm256_sub_pd(r3, iq3));
-                if !inv {
-                    y1 = avx2_cmul_aos::<SAFE>(y1, w(1), false);
-                    y6 = avx2_cmul_aos::<SAFE>(y6, w(6), false);
-                    y2 = avx2_cmul_aos::<SAFE>(y2, w(2), false);
-                    y5 = avx2_cmul_aos::<SAFE>(y5, w(5), false);
-                    y3 = avx2_cmul_aos::<SAFE>(y3, w(3), false);
-                    y4 = avx2_cmul_aos::<SAFE>(y4, w(4), false);
-                }
-                if ZP {
-                    _mm256_storeu_pd(p(0), y0);
-                }
-                _mm256_storeu_pd(p(1), y1);
-                _mm256_storeu_pd(p(6), y6);
-                _mm256_storeu_pd(p(2), y2);
-                _mm256_storeu_pd(p(5), y5);
-                _mm256_storeu_pd(p(3), y3);
-                _mm256_storeu_pd(p(4), y4);
-            }
-
-            let stride = 2 * leg;
-            let end = 2 * whole;
-            let tw_f = tw as *const f64;
-            let mut block = 0;
-            if let Some(pa) = prefetch {
-                let pa_f = 2 * pa;
-                while block < total {
-                    let base = buf.add(block) as *mut f64;
-                    let mut off = 0;
-                    while off < end {
-                        let at = off + pa_f;
-                        for k in 0..7 {
-                            ahead(base.wrapping_add(k * stride + at));
-                            if k < 6 {
-                                ahead(tw_f.wrapping_add(k * stride + at));
-                            }
-                        }
-                        step::<false, ZP>(base, tw_f, stride, off, inv);
-                        step::<true, ZP>(base, tw_f, stride, off + 4, inv);
-                        off += 8;
-                    }
-                    if ZP {
-                        break;
-                    }
-                    block += len;
-                }
-            } else {
-                while block < total {
-                    let base = buf.add(block) as *mut f64;
-                    let mut off = 0;
-                    while off < end {
-                        step::<false, ZP>(base, tw_f, stride, off, inv);
-                        step::<true, ZP>(base, tw_f, stride, off + 4, inv);
-                        off += 8;
-                    }
-                    if ZP {
-                        break;
-                    }
-                    block += len;
-                }
-            }
-            true
-        }
-    };
-    ($name:ident, false) => {
-        #[inline(always)]
-        fn fmadd(self, b: Self, c: Self) -> Self {
-            self.vmul(b).vadd(c)
+        unsafe fn wi_alt(im0: f64, im1: f64, inv: bool) -> __m256d {
+            let (a, b) = if inv { (-im0, -im1) } else { (im0, im1) };
+            _mm256_set_pd(b, -b, a, -a)
         }
         #[inline(always)]
-        fn fnmadd(self, b: Self, c: Self) -> Self {
-            c.vsub(self.vmul(b))
+        unsafe fn cmul_k(z: __m256d, wr: __m256d, wi: __m256d) -> __m256d {
+            _mm256_fmadd_pd(z, wr, _mm256_mul_pd(_mm256_permute_pd::<0x5>(z), wi))
         }
-    };
-}
+        #[inline(always)]
+        unsafe fn bfly4_fwd_k(
+            p: *const f64,
+            (w1r, w1i, w2r, w2i, w3r, w3i): (__m256d, __m256d, __m256d, __m256d, __m256d, __m256d),
+            sign: __m256d,
+        ) -> (__m256d, __m256d, __m256d, __m256d) {
+            let (a0, a1) = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(8)));
+            let (a2, a3) = (_mm256_loadu_pd(p.add(16)), _mm256_loadu_pd(p.add(24)));
+            let (t0, t2) = (_mm256_add_pd(a0, a2), _mm256_sub_pd(a0, a2));
+            let (t1, d) = (_mm256_add_pd(a1, a3), _mm256_sub_pd(a1, a3));
+            let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+            (
+                _mm256_add_pd(t0, t1),
+                cmul_k(_mm256_sub_pd(t0, t1), w2r, w2i),
+                cmul_k(_mm256_add_pd(t2, t3), w1r, w1i),
+                cmul_k(_mm256_sub_pd(t2, t3), w3r, w3i),
+            )
+        }
+        #[inline(always)]
+        unsafe fn bfly4_inv_k(
+            (u0, u1, u2, u3): (__m256d, __m256d, __m256d, __m256d),
+            (w1r, w1i, w2r, w2i, w3r, w3i): (__m256d, __m256d, __m256d, __m256d, __m256d, __m256d),
+            sign: __m256d,
+            p: *mut f64,
+        ) {
+            let (q1, q2, q3) = (cmul_k(u1, w2r, w2i), cmul_k(u2, w1r, w1i), cmul_k(u3, w3r, w3i));
+            let (t0, t1) = (_mm256_add_pd(u0, q1), _mm256_sub_pd(u0, q1));
+            let (t2, d) = (_mm256_add_pd(q2, q3), _mm256_sub_pd(q2, q3));
+            let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+            _mm256_storeu_pd(p, _mm256_add_pd(t0, t2));
+            _mm256_storeu_pd(p.add(8), _mm256_add_pd(t1, t3));
+            _mm256_storeu_pd(p.add(16), _mm256_sub_pd(t0, t2));
+            _mm256_storeu_pd(p.add(24), _mm256_sub_pd(t1, t3));
+        }
 
-#[cfg(target_arch = "x86_64")]
-impl_avx2_lanes!(Avx2, fma = true);
-#[cfg(target_arch = "x86_64")]
-impl_avx2_lanes!(Avx2NoFma, fma = false);
+        let sign = avx2_i_sign(inv);
+        let wa = (
+            _mm256_set_pd(COS_PI_8, COS_PI_8, 1.0, 1.0),
+            wi_alt(0.0, -SIN_PI_8, inv),
+            _mm256_set_pd(R, R, 1.0, 1.0),
+            wi_alt(0.0, -R, inv),
+            _mm256_set_pd(SIN_PI_8, SIN_PI_8, 1.0, 1.0),
+            wi_alt(0.0, -COS_PI_8, inv),
+        );
+        let wb = (
+            _mm256_set_pd(SIN_PI_8, SIN_PI_8, R, R),
+            wi_alt(-R, -COS_PI_8, inv),
+            _mm256_set_pd(-R, -R, 0.0, 0.0),
+            wi_alt(-1.0, -R, inv),
+            _mm256_set_pd(-COS_PI_8, -COS_PI_8, -R, -R),
+            wi_alt(-R, SIN_PI_8, inv),
+        );
+        let mut p = x as *mut f64;
+        let end = p.add(2 * n);
+        while p < end {
+            if !inv {
+                let (u0a, u1a, u2a, u3a) = bfly4_fwd_k(p, wa, sign);
+                let (u0b, u1b, u2b, u3b) = bfly4_fwd_k(p.add(4), wb, sign);
+                avx2_pair_4_fwd((u0a, u0b, u1a, u1b), sign, p);
+                avx2_pair_4_fwd((u2a, u2b, u3a, u3b), sign, p.add(16));
+            } else {
+                let (u0a, u0b, u1a, u1b) = avx2_pair_4_inv(p, sign);
+                let (u2a, u2b, u3a, u3b) = avx2_pair_4_inv(p.add(16), sign);
+                bfly4_inv_k((u0a, u1a, u2a, u3a), wa, sign, p);
+                bfly4_inv_k((u0b, u1b, u2b, u3b), wb, sign, p.add(4));
+            }
+            p = p.add(32);
+        }
+        true
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_odd_fast<const R: usize, const ZP: bool>(
+        buf: *mut Complex,
+        total: usize,
+        len: usize,
+        leg: usize,
+        tw: *const Complex,
+        whole: usize,
+        inv: bool,
+        prefetch: Option<usize>,
+    ) -> bool {
+        debug_assert!(whole.is_multiple_of(4) && (!ZP || (!inv && total == len)));
+        if let Some(pa) = prefetch {
+            avx2_odd_loop::<R, ZP, true>(buf, total, len, leg, tw, whole, inv, pa);
+        } else {
+            avx2_odd_loop::<R, ZP, false>(buf, total, len, leg, tw, whole, inv, 0);
+        }
+        true
+    }
+});
 
-// -----------------------------------------------------------------------------
-// x86-64 AVX-512F backend (8 f64 lanes, lane order [0, 4, 1, 5, 2, 6, 3, 7])
-// -----------------------------------------------------------------------------
+// --- x86-64 AVX-512F backend (8 f64 lanes, lane order [0, 4, 1, 5, 2, 6, 3, 7]) ---
 
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
@@ -2224,10 +1754,10 @@ pub(crate) struct Avx512(core::arch::x86_64::__m512d);
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
 impl Avx512 {
-    const SPLIT_1: [[u64; 8]; 2] = split_lanes_512(1);
-    const SPLIT_2: [[u64; 8]; 2] = split_lanes_512(2);
-    const JOIN_1: [[u64; 8]; 2] = join_lanes_512(1);
-    const JOIN_2: [[u64; 8]; 2] = join_lanes_512(2);
+    const SPLIT_1: [[u64; 8]; 2] = lanes_512(1, false);
+    const SPLIT_2: [[u64; 8]; 2] = lanes_512(2, false);
+    const JOIN_1: [[u64; 8]; 2] = lanes_512(1, true);
+    const JOIN_2: [[u64; 8]; 2] = lanes_512(2, true);
 
     #[inline(always)]
     fn permute2(a: Self, b: Self, table: &[[u64; 8]; 2]) -> (Self, Self) {
@@ -2243,6 +1773,7 @@ impl Avx512 {
 #[cfg(target_arch = "x86_64")]
 impl Lanes for Avx512 {
     const N: usize = 8;
+    const HAS_FMA: bool = true;
     const TOP_RADIX8: bool = true;
     #[inline(always)]
     fn splat(x: f64) -> Self {
@@ -2334,12 +1865,6 @@ impl Lanes for Avx512 {
     fn fnmadd(self, b: Self, c: Self) -> Self {
         unsafe { Avx512(core::arch::x86_64::_mm512_fnmadd_pd(self.0, b.0, c.0)) }
     }
-    // Hardware FMA: `e = fma(a, b, -p)` is exact.
-    #[inline(always)]
-    fn two_prod(a: Self, b: Self) -> (Self, Self) {
-        let p = a.vmul(b);
-        (p, a.fmadd(b, p.vneg()))
-    }
     #[inline(always)]
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
         use core::arch::x86_64::*;
@@ -2414,27 +1939,15 @@ macro_rules! by_arch {
 }
 pub(crate) use by_arch;
 
-// Every lent working buffer and twiddle table starts on an `ALIGN`-byte boundary (a cache line and
-// the widest vector): an unaligned start splits vector loads across cache lines, which costs a
-// product 10-20%. Plans take at most `ALIGN_WORDS` `u64` words, or `ALIGN_POINTS` `Complex`
-// points, more than their data so that any start the caller lends reaches one.
+// Align lent buffers/tables to 64 B (`ALIGN_WORDS` / `ALIGN_POINTS` cover the prefix skip).
 pub(crate) const ALIGN: usize = 64;
 pub(crate) const ALIGN_WORDS: usize = ALIGN / 8 - 1;
 pub(crate) const ALIGN_POINTS: usize = ALIGN / 16 - 1;
 
-// `words` from its first `ALIGN`-byte boundary (skipping at most `ALIGN_WORDS`).
 #[inline(always)]
-pub(crate) fn align_words(words: &mut [u64]) -> &mut [u64] {
-    let skip = ((words.as_ptr() as usize).wrapping_neg() % ALIGN / 8).min(words.len());
-    &mut words[skip..]
-}
-
-// `points` from its first `ALIGN`-byte boundary (skipping at most `ALIGN_POINTS`), or from 8 bytes
-// before it when `points` starts 8 bytes off a 16-byte boundary.
-#[inline(always)]
-pub(crate) fn align_points(points: &mut [Complex]) -> &mut [Complex] {
-    let skip = ((points.as_ptr() as usize).wrapping_neg() % ALIGN / 16).min(points.len());
-    &mut points[skip..]
+pub(crate) fn align_slice<T>(buf: &mut [T]) -> &mut [T] {
+    let skip = ((buf.as_ptr() as usize).wrapping_neg() % ALIGN / size_of::<T>()).min(buf.len());
+    &mut buf[skip..]
 }
 
 #[inline(always)]

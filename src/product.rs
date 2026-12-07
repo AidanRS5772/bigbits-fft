@@ -1,14 +1,19 @@
 //! Level 1: big-integer multiplication and squaring (`Product`) via balanced 16-bit digits and
 //! half-length stages'-order real-FFT packing.
 
-use super::simd::{align_words, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, root_dd, Complex, Lanes};
+use super::simd::{
+    abs_f64, align_slice, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, magic_unbias_i64, root_dd_on, round_ties_even,
+    Complex, Lanes, ROUND_MAGIC,
+};
 use super::size::{
     find_product_digits, product_scratch_words, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
-use super::transform::{transform_with_tables, transform_with_tables_fwd_zp, StageTables, RESIDUE_BLOCKS};
+use super::transform::{pow2_zp_cutoff, transform_with_tables, StageTables, RESIDUE_BLOCKS};
 use super::twiddles::{exact_roots, FftBackward, FftForward, FftTwiddles, ProductLent};
-use super::bound::{find_product_digits_within, max_checked_norm_product, max_norm_product, norm_product, operand_bound};
+use super::bound::{
+    error_bound, find_product_plan, norm_product, norm_within, operand_bound, CHECKED_NORM_LIMIT, EXACT_NORM_LIMIT,
+};
 use super::Tuning;
 
 // Balanced 16-bit digit decomposition: each u64 limb -> four signed digits in [-2^15, 2^15) + carry.
@@ -22,68 +27,66 @@ fn balance_limb(x: u64, carry: &mut bool) -> u64 {
 }
 
 #[inline(always)]
-fn decompose_packed_scalar(buf: &[u64], coefs: &mut [f64]) -> bool {
-    let mut idx = 0;
-    let mut carry = false;
-    for &limb in buf {
-        let b = balance_limb(limb, &mut carry);
-        for k in 0..4 {
-            coefs[idx + k] = ((b >> (16 * k)) as u16 as i16) as f64;
+fn decompose_packed_scalar(buf: &[u64], coefs: &mut [f64], carry: &mut bool) {
+    let mut c = *carry;
+    for (&limb, out) in buf.iter().zip(coefs.as_chunks_mut::<4>().0) {
+        let b = balance_limb(limb, &mut c);
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = ((b >> (16 * k)) as u16 as i16) as f64;
         }
-        idx += 4;
     }
-    carry
+    *carry = c;
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn decompose_packed_neon(buf: &[u64], coefs: &mut [f64]) -> bool {
+unsafe fn decompose_packed_neon(buf: &[u64], coefs: &mut [f64], carry: &mut bool) {
     use core::arch::aarch64::*;
     let out = coefs.as_mut_ptr();
     let mut idx = 0usize;
-    let mut carry = false;
+    let mut c = *carry;
     for &limb in buf {
-        let b = balance_limb(limb, &mut carry);
+        let b = balance_limb(limb, &mut c);
         let i32x4 = vmovl_s16(vreinterpret_s16_u64(vdup_n_u64(b)));
         vst1q_f64(out.add(idx), vcvtq_f64_s64(vmovl_s32(vget_low_s32(i32x4))));
         vst1q_f64(out.add(idx + 2), vcvtq_f64_s64(vmovl_s32(vget_high_s32(i32x4))));
         idx += 4;
     }
-    carry
+    *carry = c;
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-unsafe fn decompose_packed_wasm(buf: &[u64], coefs: &mut [f64]) -> bool {
+unsafe fn decompose_packed_wasm(buf: &[u64], coefs: &mut [f64], carry: &mut bool) {
     use core::arch::wasm32::*;
     let out = coefs.as_mut_ptr() as *mut v128;
     let mut idx = 0usize;
-    let mut carry = false;
+    let mut c = *carry;
     for &limb in buf {
-        let b = balance_limb(limb, &mut carry);
+        let b = balance_limb(limb, &mut c);
         let i32x4 = i32x4_extend_low_i16x8(u64x2_splat(b));
         v128_store(out.add(idx), f64x2_convert_low_i32x4(i32x4));
         v128_store(out.add(idx + 1), f64x2_convert_low_i32x4(u32x4_shuffle::<2, 3, 2, 3>(i32x4, i32x4)));
         idx += 2;
     }
-    carry
+    *carry = c;
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn decompose_packed_avx2(buf: &[u64], coefs: &mut [f64]) -> bool {
+unsafe fn decompose_packed_avx2(buf: &[u64], coefs: &mut [f64], carry: &mut bool) {
     use core::arch::x86_64::*;
     let out = coefs.as_mut_ptr();
     let mut idx = 0usize;
-    let mut carry = 0u8;
+    let mut c = u8::from(*carry);
     let (chunks, rem) = buf.as_chunks::<4>();
     // Group four `_addcarry_u64`s before XORing bias so x86-64 keeps CF live across `adc`.
     for &[x0, x1, x2, x3] in chunks {
         let (mut y0, mut y1, mut y2, mut y3) = (0u64, 0u64, 0u64, 0u64);
-        carry = _addcarry_u64(carry, x0, FFT_DIGIT_BIAS, &mut y0);
-        carry = _addcarry_u64(carry, x1, FFT_DIGIT_BIAS, &mut y1);
-        carry = _addcarry_u64(carry, x2, FFT_DIGIT_BIAS, &mut y2);
-        carry = _addcarry_u64(carry, x3, FFT_DIGIT_BIAS, &mut y3);
+        c = _addcarry_u64(c, x0, FFT_DIGIT_BIAS, &mut y0);
+        c = _addcarry_u64(c, x1, FFT_DIGIT_BIAS, &mut y1);
+        c = _addcarry_u64(c, x2, FFT_DIGIT_BIAS, &mut y2);
+        c = _addcarry_u64(c, x3, FFT_DIGIT_BIAS, &mut y3);
         let b0 = (y0 ^ FFT_DIGIT_BIAS) as i64;
         let b1 = (y1 ^ FFT_DIGIT_BIAS) as i64;
         let b2 = (y2 ^ FFT_DIGIT_BIAS) as i64;
@@ -94,89 +97,101 @@ unsafe fn decompose_packed_avx2(buf: &[u64], coefs: &mut [f64]) -> bool {
         _mm256_storeu_pd(out.add(idx + 12), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b3))));
         idx += 16;
     }
-    let mut carry_b = carry != 0;
+    let mut carry_b = c != 0;
     for &limb in rem {
         let b = balance_limb(limb, &mut carry_b);
         _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b as i64))));
         idx += 4;
     }
-    carry_b
+    *carry = carry_b;
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn decompose_packed_avx512(buf: &[u64], coefs: &mut [f64]) -> bool {
+unsafe fn decompose_packed_avx512(buf: &[u64], coefs: &mut [f64], carry: &mut bool) {
     use core::arch::x86_64::*;
     let out = coefs.as_mut_ptr();
     let mut idx = 0usize;
-    let mut carry = 0u8;
+    let mut c = u8::from(*carry);
     let (chunks, rem) = buf.as_chunks::<2>();
     for &[x0, x1] in chunks {
         let (mut y0, mut y1) = (0u64, 0u64);
-        carry = _addcarry_u64(carry, x0, FFT_DIGIT_BIAS, &mut y0);
-        carry = _addcarry_u64(carry, x1, FFT_DIGIT_BIAS, &mut y1);
+        c = _addcarry_u64(c, x0, FFT_DIGIT_BIAS, &mut y0);
+        c = _addcarry_u64(c, x1, FFT_DIGIT_BIAS, &mut y1);
         let v = _mm_set_epi64x((y1 ^ FFT_DIGIT_BIAS) as i64, (y0 ^ FFT_DIGIT_BIAS) as i64);
         _mm512_storeu_pd(out.add(idx), _mm512_cvtepi32_pd(_mm256_cvtepi16_epi32(v)));
         idx += 8;
     }
-    let mut carry_b = carry != 0;
+    let mut carry_b = c != 0;
     if let Some(&limb) = rem.first() {
         let b = balance_limb(limb, &mut carry_b);
         _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b as i64))));
     }
-    carry_b
+    *carry = carry_b;
 }
 
-fn decompose_packed_to(buf: &[u64], dst: &mut [Complex], zero_to: usize) {
-    debug_assert!(!buf.is_empty() && buf[buf.len() - 1] != 0 && dst.len() * 2 >= buf.len() * 4);
-    debug_assert!(zero_to >= buf.len() * 2 && zero_to <= dst.len());
-    // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s.
-    let coefs = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut f64, dst.len() * 2) };
-    let carry = match super::simd::dispatch_mode() {
+#[inline(always)]
+fn decompose_packed_slice(buf: &[u64], coefs: &mut [f64], carry: &mut bool) {
+    match super::simd::dispatch_mode() {
         #[cfg(target_arch = "x86_64")]
-        8 => unsafe { decompose_packed_avx512(buf, coefs) },
+        8 => unsafe { decompose_packed_avx512(buf, coefs, carry) },
         #[cfg(target_arch = "x86_64")]
-        4 | 3 => unsafe { decompose_packed_avx2(buf, coefs) },
+        4 | 3 => unsafe { decompose_packed_avx2(buf, coefs, carry) },
         #[cfg(target_arch = "aarch64")]
-        2 => unsafe { decompose_packed_neon(buf, coefs) },
+        2 => unsafe { decompose_packed_neon(buf, coefs, carry) },
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        2 => unsafe { decompose_packed_wasm(buf, coefs) },
-        _ => decompose_packed_scalar(buf, coefs),
-    };
-    coefs[buf.len() * 4..zero_to * 2].fill(0.0);
-    // Keep highest nonzero digit unsigned so balancing never grows digit length.
-    let len16 = (buf.len() - 1) * 4 + (buf[buf.len() - 1].ilog2() as usize) / 16 + 1;
-    let carried = if len16 == 4 * buf.len() { carry } else { core::mem::take(&mut coefs[len16]) != 0.0 };
-    if carried {
-        coefs[len16 - 1] += 65536.0;
+        2 => unsafe { decompose_packed_wasm(buf, coefs, carry) },
+        _ => decompose_packed_scalar(buf, coefs, carry),
     }
 }
 
-// One mirror pair's recombination: `Za[k], Za[m-k]` (and `Zb`'s when `!SQR`) and the root
-// `w = w_m^k` to `4 Zc[k], 4 Zc[m-k]`. With `ea = Za[k] + conj Za[m-k] = 2 Ae`,
-// `oa = -i (Za[k] - conj Za[m-k]) = 2 Ao`: `ec = ea eb + oa ob w`, `oc = ea ob + oa eb`, and the
-// pair is `ec + i oc`, `conj(ec) + i conj(oc)`.
-#[inline(always)]
-#[allow(clippy::type_complexity)]
-pub(crate) fn recombine_pair<V: Lanes, const SQR: bool>(
-    (zak, zam): ((V, V), (V, V)),
-    zb: Option<((V, V), (V, V))>,
-    w: (V, V),
-) -> ((V, V), (V, V)) {
-    let ea = (zak.0.vadd(zam.0), zak.1.vsub(zam.1));
-    let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
-    let (ec, oc) = match zb {
-        Some((zbk, zbm)) if !SQR => {
-            let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
-            let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
-            (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
+// Decompose `buf` into balanced 16-bit `f64` digits in `dst`. When `NORM`, computes exact `||a||_2^2`
+// in L1-hot 512-limb chunks (deferring zero-fill); otherwise zero-fills up to `zero_to` points.
+fn decompose_packed<const NORM: bool>(buf: &[u64], dst: &mut [Complex], zero_to: usize) -> u128 {
+    const CHUNK_LIMBS: usize = 512;
+    debug_assert!(!buf.is_empty() && buf[buf.len() - 1] != 0 && dst.len() * 2 >= buf.len() * 4);
+    debug_assert!(NORM || (zero_to >= buf.len() * 2 && zero_to <= dst.len()));
+    // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s.
+    let coefs = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut f64, dst.len() * 2) };
+    let (mut carry, mut total) = (false, 0u128);
+    if NORM {
+        for (chunk, out) in buf.chunks(CHUNK_LIMBS).zip(coefs[..buf.len() * 4].chunks_mut(CHUNK_LIMBS * 4)) {
+            decompose_packed_slice(chunk, out, &mut carry);
+            total += digit_norm_sq_lanes(out);
         }
-        _ => {
-            let eo = cmul(ea, oa);
-            (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
+    } else {
+        decompose_packed_slice(buf, coefs, &mut carry);
+        coefs[buf.len() * 4..zero_to * 2].fill(0.0);
+    }
+    // Keep highest nonzero digit unsigned so balancing never grows digit length.
+    let len16 = (buf.len() - 1) * 4 + (buf[buf.len() - 1].ilog2() as usize) / 16 + 1;
+    let carried = if len16 == 4 * buf.len() {
+        carry
+    } else {
+        let hi = core::mem::take(&mut coefs[len16]);
+        if hi != 0.0 {
+            if NORM {
+                let h = hi as i64;
+                total -= (h * h) as u128;
+            }
+            true
+        } else {
+            false
         }
     };
-    ((ec.0.vsub(oc.1), ec.1.vadd(oc.0)), (ec.0.vadd(oc.1), oc.0.vsub(ec.1)))
+    if carried {
+        if NORM {
+            let old = coefs[len16 - 1] as i64;
+            let new = old + 65536;
+            total = total - (old * old) as u128 + (new * new) as u128;
+        }
+        coefs[len16 - 1] += 65536.0;
+    }
+    #[cfg(debug_assertions)]
+    if NORM {
+        debug_assert_eq!(total, digit_norm_sq(dst, buf.len()));
+    }
+    total
 }
 
 // Stages'-order real-FFT recombination: `za[k], za[m-k]` (+ `zb` if `!SQR`) -> `4 * Zc`.
@@ -199,16 +214,24 @@ unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool>(
     let bt = (V::splat(block_tw.re), V::splat(block_tw.im));
     let mut r = 0;
     while r < len {
-        let zak = V::load_complex(za_f.add(r));
-        let zam = V::load_complex_rev(za_r.sub(r));
+        let (zak, zam) = (V::load_complex(za_f.add(r)), V::load_complex_rev(za_r.sub(r)));
         let mut w = V::load_complex(tw_p.add(r));
         if TW {
             w = cmul(w, bt);
         }
-        let zb = if SQR { None } else { Some((V::load_complex(zb_f.add(r)), V::load_complex_rev(zb_r.sub(r)))) };
-        let (fwd, rev) = recombine_pair::<V, SQR>((zak, zam), zb, w);
-        V::store_complex(za_f.add(r), fwd.0, fwd.1);
-        V::store_complex_rev(za_r.sub(r), rev.0, rev.1);
+        let ea = (zak.0.vadd(zam.0), zak.1.vsub(zam.1));
+        let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
+        let (ec, oc) = if !SQR {
+            let (zbk, zbm) = (V::load_complex(zb_f.add(r)), V::load_complex_rev(zb_r.sub(r)));
+            let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
+            let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
+            (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
+        } else {
+            let eo = cmul(ea, oa);
+            (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
+        };
+        V::store_complex(za_f.add(r), ec.0.vsub(oc.1), ec.1.vadd(oc.0));
+        V::store_complex_rev(za_r.sub(r), ec.0.vadd(oc.1), oc.0.vsub(ec.1));
         r += V::N;
     }
 }
@@ -243,7 +266,7 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
     for r in 1..=(odd - 1) / 2 {
         let fwd_off = RESIDUE_BLOCKS[part][r] as usize * core;
         let rev_off = RESIDUE_BLOCKS[part][odd - r] as usize * core + core - 1;
-        let bt = roots.get(r).copied().unwrap_or_else(|| root_dd(r, m).round());
+        let bt = roots.get(r).copied().unwrap_or_else(|| root_dd_on::<V>(r, m).round());
         if core >= V::N {
             recombine_range::<V, SQR, true>(ap, bp, tp, fwd_off, rev_off, 0, core, bt);
         } else {
@@ -255,15 +278,6 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
 // `roots`: `w_m^j` for its `j` (`exact_roots`), so block twiddles are read, not computed.
 by_arch!(pub(crate) fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
 
-// IEEE-754 round-to-nearest-even to `i64` for `|x| < 2^51` via adding `3 * 2^51`.
-const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
-const ROUND_MAGIC_BITS: i64 = 0x4338_0000_0000_0000_u64 as i64;
-
-#[inline(always)]
-fn magic_round_i64(x: f64) -> i64 {
-    ((x + ROUND_MAGIC).to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS)
-}
-
 // Diagnostic `ERR == true` path (`dev::product_raw`): exact scale-and-round + carry, tracking max rounding error.
 fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64]) -> (u64, f64) {
     let pow2 = scale.is_power_of_two();
@@ -271,12 +285,9 @@ fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64]) -> (
     let mut max_err = 0.0f64;
     let mut round = |v: f64| -> i64 {
         let s = if pow2 { v * inv_f } else { v / scale_f };
-        let r = super::simd::round_ties_even(s);
-        let e = super::simd::abs_f64(s - r);
-        if e > max_err {
-            max_err = e;
-        }
-        magic_round_i64(r)
+        let r = round_ties_even(s);
+        max_err = max_err.max(abs_f64(s - r));
+        magic_unbias_i64(r + ROUND_MAGIC)
     };
     let pairs = x.as_chunks::<2>().0;
     assert!(pairs.len() >= out.len());
@@ -286,14 +297,19 @@ fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64]) -> (
         if idx < out.len() {
             out[idx] = carry_limb(value, &mut carry);
         } else if idx == out.len() {
-            top = Some(top_limb(carry, value));
+            let w = carry_limb(value, &mut carry);
+            debug_assert_eq!(carry, 0, "product top carry overflow: {carry}");
+            top = Some(w);
         }
     }
-    (top.unwrap_or_else(|| last_carry(carry)), max_err)
+    let top = top.unwrap_or_else(|| {
+        debug_assert!(carry >= 0, "negative product top carry: {carry}");
+        carry as u64
+    });
+    (top, max_err)
 }
 
-// Split a limb's value `d0 + d1 2^16 + d2 2^32 + d3 2^48` (each `|d_k| < 2^50`) into an exact
-// `(lo: u64, hi: i64)` using pure `i64` arithmetic so the carry chain is one `add/adc` per limb.
+// Split `d0 + d1 2^16 + d2 2^32 + d3 2^48` (`|d_k| < 2^50`) into `(lo: u64, hi: i64)` for 1-adc carry.
 #[inline(always)]
 fn limb_value(d: [i64; 4]) -> (u64, i64) {
     let a = d[0] + ((d[1] & 0xFFFF) << 16);
@@ -305,42 +321,14 @@ fn limb_value(d: [i64; 4]) -> (u64, i64) {
 }
 
 #[inline(always)]
-fn carry_limb((lo, hi): (u64, i64), carry: &mut i64) -> u64 {
+pub(crate) fn carry_limb((lo, hi): (u64, i64), carry: &mut i64) -> u64 {
     let prev = *carry;
     let (out, cf) = lo.carrying_add(prev as u64, false);
     *carry = (hi as u64).carrying_add((prev >> 63) as u64, cf).0 as i64;
     out
 }
 
-// The limb above `out` when the transform holds one: what is carried into it plus its own value.
-#[inline(always)]
-fn top_limb(carry: i64, (lo, hi): (u64, i64)) -> u64 {
-    let (out, cf) = lo.carrying_add(carry as u64, false);
-    let rem = (hi as u64).carrying_add((carry >> 63) as u64, cf).0 as i64;
-    debug_assert_eq!(rem, 0, "product top carry overflow: {rem}");
-    out
-}
-
-// The limb above `out` when the transform holds none: the final carry.
-#[inline(always)]
-fn last_carry(carry: i64) -> u64 {
-    debug_assert!(carry >= 0, "negative product top carry: {carry}");
-    carry as u64
-}
-
-#[inline(always)]
-unsafe fn scaled_digits(p: *const f64, inv: f64) -> [i64; 4] {
-    [
-        magic_round_i64(*p * inv),
-        magic_round_i64(*p.add(1) * inv),
-        magic_round_i64(*p.add(2) * inv),
-        magic_round_i64(*p.add(3) * inv),
-    ]
-}
-
-// Single-pass SIMD scale by `1 / scale`, IEEE-754 magic-bias round, and exact carry into `out`.
-// With `CHECK`, also raises `dist` to `max |fl(x / scale) - n|` over every coefficient read, with
-// `n` the integer it rounded to (each difference is exact; `bound.rs`).
+// Single-pass SIMD scale by `1 / scale`, magic-bias round, and carry (`CHECK`: raises `dist` to `max |fl(x / scale) - n|`).
 #[inline(always)]
 unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> u64 {
     let inv_s = 1.0 / scale as f64;
@@ -355,7 +343,6 @@ unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], sc
         whole4
     } else {
         let (inv, magic) = (V::splat(inv_s), V::splat(ROUND_MAGIC));
-        // `step` limbs a step: their `4 * step` coefficients are whole vectors.
         let step = (V::N / 4).max(1);
         let whole = n_out - n_out % step;
         let mut tmp = [0.0f64; super::simd::MAX_LANES];
@@ -367,44 +354,44 @@ unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], sc
                 i += V::N;
             }
             if CHECK {
-                for (j, t) in tmp[..4 * step].iter().enumerate() {
-                    let n = (t.to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS);
-                    raise_dist(dist, *from.add(j) * inv_s, n);
+                for (j, &t) in tmp[..4 * step].iter().enumerate() {
+                    let n = magic_unbias_i64(t);
+                    *dist = dist.max(abs_f64(*from.add(j) * inv_s - n as f64));
                 }
             }
             for (k, limb) in chunk.iter_mut().enumerate() {
-                let digit = |j: usize| (tmp[4 * k + j].to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS);
-                *limb = carry_limb(limb_value([digit(0), digit(1), digit(2), digit(3)]), &mut carry);
+                let d = [0, 1, 2, 3].map(|j| magic_unbias_i64(tmp[4 * k + j]));
+                *limb = carry_limb(limb_value(d), &mut carry);
             }
         }
         whole
     };
     let digits = |idx: usize, dist: &mut f64| {
-        let d = scaled_digits(coefs.add(4 * idx), inv_s);
-        if CHECK {
-            for (j, &n) in d.iter().enumerate() {
-                raise_dist(dist, *coefs.add(4 * idx + j) * inv_s, n);
+        let p = coefs.add(4 * idx);
+        let d = [0, 1, 2, 3].map(|j| {
+            let s = *p.add(j) * inv_s;
+            let n = magic_unbias_i64(s + ROUND_MAGIC);
+            if CHECK {
+                *dist = dist.max(abs_f64(s - n as f64));
             }
-        }
+            n
+        });
         limb_value(d)
     };
     for (idx, limb) in out.iter_mut().enumerate().skip(done) {
         *limb = carry_limb(digits(idx, dist), &mut carry);
     }
     if n_out < total_limbs {
-        top_limb(carry, digits(n_out, dist))
+        let w = carry_limb(digits(n_out, dist), &mut carry);
+        debug_assert_eq!(carry, 0, "product top carry overflow: {carry}");
+        w
     } else {
-        last_carry(carry)
+        debug_assert!(carry >= 0, "negative product top carry: {carry}");
+        carry as u64
     }
 }
 
 by_arch!(fn scale_and_accumulate<const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> u64 => scale_and_accumulate_on);
-
-// `dist = max(dist, |scaled - n|)` for a coefficient scaled to `scaled` and rounded to `n`.
-#[inline(always)]
-fn raise_dist(dist: &mut f64, scaled: f64, n: i64) {
-    *dist = dist.max(super::simd::abs_f64(scaled - n as f64));
-}
 
 // The exact sum of squares of `x`'s balanced digits (integers of magnitude at most `2^16`): f64
 // sums over blocks of `2^20` digits, where every partial sum is an integer below `2^53` and so
@@ -412,19 +399,31 @@ fn raise_dist(dist: &mut f64, scaled: f64, n: i64) {
 #[inline(always)]
 unsafe fn digit_norm_sq_on<V: Lanes>(x: &[f64]) -> u128 {
     let mut total = 0u128;
+    let step4 = 4 * V::N;
     for block in x.chunks(1 << 20) {
-        let whole = block.len() - block.len() % (2 * V::N);
+        let len = block.len();
+        let whole4 = len - len % step4;
+        let whole = len - len % V::N;
         let p = block.as_ptr();
         let (mut s0, mut s1) = (V::splat(0.0), V::splat(0.0));
+        let (mut s2, mut s3) = (V::splat(0.0), V::splat(0.0));
         let mut i = 0;
-        while i < whole {
+        while i < whole4 {
             let (a, b) = (V::load(p.add(i)), V::load(p.add(i + V::N)));
+            let (c, d) = (V::load(p.add(i + 2 * V::N)), V::load(p.add(i + 3 * V::N)));
             s0 = a.fmadd(a, s0);
             s1 = b.fmadd(b, s1);
-            i += 2 * V::N;
+            s2 = c.fmadd(c, s2);
+            s3 = d.fmadd(d, s3);
+            i += step4;
+        }
+        while i < whole {
+            let a = V::load(p.add(i));
+            s0 = a.fmadd(a, s0);
+            i += V::N;
         }
         let mut lanes = [0.0f64; super::simd::MAX_LANES];
-        s0.vadd(s1).store(lanes.as_mut_ptr());
+        s0.vadd(s1).vadd(s2.vadd(s3)).store(lanes.as_mut_ptr());
         let sum = lanes[..V::N].iter().sum::<f64>() + block[whole..].iter().map(|v| v * v).sum::<f64>();
         total += sum as u128;
     }
@@ -434,6 +433,7 @@ unsafe fn digit_norm_sq_on<V: Lanes>(x: &[f64]) -> u128 {
 by_arch!(fn digit_norm_sq_lanes<>(x: &[f64]) -> u128 => digit_norm_sq_on);
 
 // `||a||_2^2` of an operand of `limbs` limbs decomposed into `z` (its `4 limbs` balanced digits).
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn digit_norm_sq(z: &[Complex], limbs: usize) -> u128 {
     // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s, and `z` holds at least `2 limbs` points.
     digit_norm_sq_lanes(unsafe { core::slice::from_raw_parts(z.as_ptr() as *const f64, 4 * limbs) })
@@ -447,17 +447,14 @@ fn trim(mut x: &[u64]) -> &[u64] {
     x
 }
 
-// The top limb and, with `ERR`, the largest rounding distance; `None` when the operands are past
-// the plan's a-priori guarantee (`(4 len_a + 3)(4 len_b + 3) > exact_p` after trimming) and the
-// per-call check cannot prove their product exact (`bound.rs`). Without `ERR`, `out` then holds
-// no product; the check gives up before any transform when its bound alone reaches 1.
+// Top limb (+ max rounding distance when `ERR`), or `None` if per-call check cannot prove exact.
 #[allow(clippy::too_many_arguments)]
 fn product_core<const ERR: bool>(
     a: &[u64],
     b: Option<&[u64]>,
     limbs: &mut [u64],
     digits: usize,
-    exact_p: u128,
+    k_sq: u128,
     tw: &impl FftTwiddles,
     rec_tw: &[Complex],
     scratch: &mut [u64],
@@ -471,36 +468,31 @@ fn product_core<const ERR: bool>(
     let m = digits / 2;
     let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
     let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
-    // Operands of at most `cutoff / 2` limbs run the zero-padded first pass.
-    let cutoff = match &tables {
-        None if m >= 64 || (m >= 16 && !m.trailing_zeros().is_multiple_of(2)) => m / 2,
-        None => 0,
-        Some(tables) => tables.zp_cutoff(),
-    };
+    let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(m), StageTables::zp_cutoff);
     let fill = |zp: bool| if zp { cutoff } else { m };
     let forward = |z: &mut [Complex], zp: bool| match &tables {
         None => super::transform::core_2::<FftForward>(z, tw.top_rad2(), tw.core_even(), tuning, zp),
-        Some(tables) => transform_with_tables_fwd_zp(z, tables, tuning, zp),
+        Some(tables) => transform_with_tables::<FftForward>(z, tables, tuning, zp),
     };
     let zp_a = 2 * a.len() <= cutoff;
-    decompose_packed_to(a, za, fill(zp_a));
-    // Past the guarantee, the bound from these operands' own digit norms: at least 1 proves
-    // nothing, below 1/2 proves the product exact outright, between them the rounding decides.
-    // Only then is `b` decomposed before `a`'s transform; otherwise each operand is transformed
-    // while its digits are still in cache.
-    let check = !ERR && norm_product(a.len(), b.unwrap_or(a).len()) > exact_p;
+    let check = !ERR && !norm_within(norm_product(a.len(), b.unwrap_or(a).len()), k_sq, EXACT_NORM_LIMIT);
     let bound = if check {
-        if let Some(b) = b {
-            decompose_packed_to(b, zb_buf, fill(2 * b.len() <= cutoff));
-        }
-        let norm_a = digit_norm_sq(za, a.len());
-        let norm_b = b.map_or(norm_a, |b| digit_norm_sq(zb_buf, b.len()));
+        let norm_a = decompose_packed::<true>(a, za, 0);
+        let norm_b = match b {
+            Some(b) => decompose_packed::<true>(b, zb_buf, 0),
+            None => norm_a,
+        };
         let bound = operand_bound(m, norm_a, norm_b);
         if bound >= 1.0 {
             return None;
         }
+        za[2 * a.len()..fill(zp_a)].fill(Complex::ZERO);
+        if let Some(b) = b {
+            zb_buf[2 * b.len()..fill(2 * b.len() <= cutoff)].fill(Complex::ZERO);
+        }
         bound
     } else {
+        decompose_packed::<false>(a, za, fill(zp_a));
         0.0
     };
     forward(za, zp_a);
@@ -509,7 +501,7 @@ fn product_core<const ERR: bool>(
         Some(b) => {
             let zp_b = 2 * b.len() <= cutoff;
             if !check {
-                decompose_packed_to(b, zb_buf, fill(zp_b));
+                decompose_packed::<false>(b, zb_buf, fill(zp_b));
             }
             forward(zb_buf, zp_b);
             recombine::<false>(za, zb_buf, rec_tw, roots);
@@ -518,7 +510,7 @@ fn product_core<const ERR: bool>(
     }
     match &tables {
         None => super::transform::core_2::<FftBackward>(za, tw.top_rad2(), tw.core_even(), tuning, false),
-        Some(tables) => transform_with_tables::<FftBackward>(za, tables, tuning),
+        Some(tables) => transform_with_tables::<FftBackward>(za, tables, tuning, false),
     }
     let mut dist = 0.0;
     if ERR {
@@ -526,16 +518,12 @@ fn product_core<const ERR: bool>(
     } else if bound < 0.5 {
         Some((scale_and_accumulate::<false>(za, 4 * m, limbs, &mut dist), 0.0))
     } else {
-        // Every coefficient within `dist` of the integer it rounded to and within `bound` of its
-        // exact integer: both integers agree when `bound + dist < 1`.
         let top = scale_and_accumulate::<true>(za, 4 * m, limbs, &mut dist);
         (bound + dist < 1.0).then_some((top, 0.0))
     }
 }
 
-// -----------------------------------------------------------------------------
-// Public Level 1 API: `Product<'t>`
-// -----------------------------------------------------------------------------
+// --- Public Level 1 API: `Product<'t>` ---
 
 /// A product of two big integers, `a * b`, via balanced 16-bit floating-point FFTs: limbs in,
 /// carried product limbs out.
@@ -581,36 +569,23 @@ pub struct Product<'t> {
     lens: (usize, usize),
     lent: Option<ProductLent<'t>>,
     tuning: Tuning,
-    // The largest `(4 len_a + 3)(4 len_b + 3)` this plan guarantees exact (`max_norm_product`),
-    // and the largest it takes into its checked range (`max_checked_norm_product`).
-    exact_p: u128,
-    max_p: u128,
+    // `error_k(digits / 2)^2` (0 for an empty plan).
+    k_sq: u128,
 }
 
-fn plan_product(len_a: usize, len_b: usize) -> Result<usize, FftError> {
+fn plan_product(len_a: usize, len_b: usize) -> Result<(usize, u128), FftError> {
     if len_a == 0 || len_b == 0 {
-        return Ok(0);
+        return Ok((0, 0));
+    }
+    if let Some(found) = find_product_plan(len_a, len_b) {
+        return Ok(found);
     }
     let sum = len_a.checked_add(len_b).ok_or(FftError::TooLarge { len: usize::MAX })?;
     let min_digits = sum.checked_mul(4).ok_or(FftError::TooLarge { len: sum })?;
     let least = find_product_digits(min_digits).ok_or(FftError::TooLarge { len: min_digits })?;
     product_table_words(least).ok_or(FftError::TooLarge { len: least })?;
     product_scratch_words(least).ok_or(FftError::TooLarge { len: least })?;
-    // The least size whose a-priori bound keeps every such product exact (`bound.rs`), which is
-    // the least size itself whenever it does; failing that, the least size taking the pair into
-    // its checked range.
-    find_product_digits_within(len_a, len_b, false)
-        .or_else(|| find_product_digits_within(len_a, len_b, true))
-        .ok_or(FftError::Imprecise { len_a, len_b })
-}
-
-impl<'t> Product<'t> {
-    // A plan on `digits` digits with its norm caps (0 for an empty plan, which takes only products
-    // with an empty operand).
-    fn planned(digits: usize, lens: (usize, usize), lent: Option<ProductLent<'t>>, tuning: &Tuning) -> Self {
-        let (exact_p, max_p) = if digits == 0 { (0, 0) } else { (max_norm_product(digits), max_checked_norm_product(digits)) };
-        Product { digits, lens, lent, tuning: *tuning, exact_p, max_p }
-    }
+    Err(FftError::Imprecise { len_a, len_b })
 }
 
 impl Product<'static> {
@@ -618,13 +593,13 @@ impl Product<'static> {
     /// cached twiddle tables (`std` feature; without `std`, use [`Product::new_in`]).
     #[cfg(feature = "std")]
     pub fn new(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Self, FftError> {
-        Ok(Product::planned(plan_product(len_a, len_b)?, (len_a, len_b), None, tuning))
+        let (digits, k_sq) = plan_product(len_a, len_b)?;
+        Ok(Product { digits, lens: (len_a, len_b), lent: None, tuning: *tuning, k_sq })
     }
 
     /// The `u64` words of tables [`new_in`](Product::new_in) requires for `len_a` and `len_b` limbs.
     pub fn table_len(len_a: usize, len_b: usize, _tuning: &Tuning) -> Result<usize, FftError> {
-        let digits = plan_product(len_a, len_b)?;
-        Ok(if digits == 0 { 0 } else { product_table_words(digits).unwrap() })
+        Ok(product_table_words(plan_product(len_a, len_b)?.0).unwrap())
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the linear upper bound on [`table_len`](Self::table_len):
@@ -647,9 +622,9 @@ impl<'t> Product<'t> {
     /// [`table_len`](Product::table_len) `u64` words, which need not be zeroed). Never touches the
     /// process cache and allocates nothing. Panics if `tables` is too short.
     pub fn new_in(len_a: usize, len_b: usize, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, FftError> {
-        let digits = plan_product(len_a, len_b)?;
+        let (digits, k_sq) = plan_product(len_a, len_b)?;
         let lent = (digits > 0).then(|| ProductLent::build(digits, tables));
-        Ok(Product::planned(digits, (len_a, len_b), lent, tuning))
+        Ok(Product { digits, lens: (len_a, len_b), lent, tuning: *tuning, k_sq })
     }
 
     /// Whether the plan multiplies operands of `len_a` and `len_b` limbs. Empty operands are always
@@ -661,7 +636,8 @@ impl<'t> Product<'t> {
     pub fn takes(&self, len_a: usize, len_b: usize) -> bool {
         len_a == 0
             || len_b == 0
-            || (len_a.saturating_add(len_b) <= self.digits / 4 && norm_product(len_a, len_b) <= self.max_p)
+            || (len_a.saturating_add(len_b) <= self.digits / 4
+                && norm_within(norm_product(len_a, len_b), self.k_sq, CHECKED_NORM_LIMIT))
     }
 
     /// Least limbs `out` may have for the lengths this plan was made for: `len_a + len_b - 1` (0
@@ -722,16 +698,16 @@ impl<'t> Product<'t> {
         };
         assert!(out.len() >= least, "a product of at least {least} limbs was given {} to write", out.len());
         assert!(scratch.len() >= self.scratch_len(), "a product takes {} limbs of scratch and was given {}", self.scratch_len(), scratch.len());
-        let scratch = align_words(scratch);
+        let scratch = align_slice(scratch);
         let (limbs, past) = out.split_at_mut(least);
         let (top, err) = if self.digits > 0 && least > 0 {
-            let (digits, exact_p, tuning) = (self.digits, self.exact_p, &self.tuning);
+            let (digits, k_sq, tuning) = (self.digits, self.k_sq, &self.tuning);
             let done = match self.lent {
-                Some(lent) => product_core::<ERR>(a, b, limbs, digits, exact_p, &lent.complex, lent.recombine, scratch, tuning),
+                Some(lent) => product_core::<ERR>(a, b, limbs, digits, k_sq, &lent.complex, lent.recombine, scratch, tuning),
                 #[cfg(feature = "std")]
                 None => {
                     let (tw, rec) = super::twiddles::dyn_product_tables(digits / 2);
-                    product_core::<ERR>(a, b, limbs, digits, exact_p, &tw, &rec, scratch, tuning)
+                    product_core::<ERR>(a, b, limbs, digits, k_sq, &tw, &rec, scratch, tuning)
                 }
                 #[cfg(not(feature = "std"))]
                 None => unreachable!("a plan without lent tables in a build without `std`"),
@@ -758,7 +734,10 @@ pub fn product_error_bound(product: &Product<'_>, len_a: usize, len_b: usize) ->
     if product.digits == 0 {
         return 0.0;
     }
-    super::bound::error_bound(product.digits / 2, super::bound::worst_norms(len_a, len_b))
+    let p = norm_product(len_a, len_b);
+    let root = p.isqrt();
+    let root = if root * root < p { root + 1 } else { root };
+    error_bound(product.digits / 2, root as f64 * (1u64 << 30) as f64 * (1.0 + 1e-15))
 }
 
 /// Run a `Product` multiply or square and also return the maximum rounding distance `max |x - round(x)|`

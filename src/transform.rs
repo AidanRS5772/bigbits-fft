@@ -7,22 +7,15 @@
 
 use super::simd::{ahead, by_arch, cadd, cmul, cmul_conj, cmul_pos_i, csub, Complex, Lanes, MAX_LANES};
 use super::size::{size_parts, FFT_ODD_PARTS};
-use super::twiddles::{stages_with_legs, FftDir, FftTwiddles, MAX_STAGES};
+use super::twiddles::{stages, FftDir, FftTwiddles, MAX_STAGES};
 use super::Tuning;
 
-// -----------------------------------------------------------------------------
-// Compile-time trig constants for small butterflies (full IEEE-754 precision)
-// -----------------------------------------------------------------------------
+// --- Compile-time trig constants (full IEEE-754 precision) ---
 
-// Radix-3: cos(2pi/3) = -1/2 (exact), sin(2pi/3) = sqrt(3)/2.
-pub(crate) const R3_S1: f64 = 0.866_025_403_784_438_6; // sqrt(3) / 2
-
-// Radix-5 (Winograd): c1 = -1/4 (exact), c2 = sqrt(5)/4, s1 = sin(2pi/5), s2 = sin(4pi/5).
+pub(crate) const R3_S1: f64 = 0.866_025_403_784_438_6; // sin(2pi / 3)
 pub(crate) const R5_C2: f64 = 0.559_016_994_374_947_5; // sqrt(5) / 4
 pub(crate) const R5_S1: f64 = 0.951_056_516_295_153_5; // sin(2pi / 5)
 pub(crate) const R5_S2: f64 = 0.587_785_252_292_473_1; // sin(4pi / 5)
-
-// Radix-7: cos(2pi k/7) and sin(2pi k/7) for k = 1, 2, 3.
 pub(crate) const R7_C1: f64 = 0.623_489_801_858_733_5; // cos(2pi / 7)
 pub(crate) const R7_C2: f64 = -0.222_520_933_956_314_4; // cos(4pi / 7)
 pub(crate) const R7_C3: f64 = -0.900_968_867_902_419_1; // cos(6pi / 7)
@@ -65,9 +58,12 @@ pub(crate) const fn fft_radix(n: usize) -> usize {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Public (`dev`) complex transform & reordering tools
-// -----------------------------------------------------------------------------
+// Power-of-two forward zero-padding cutoff: `n / 2` where `core_2` uses a ZP top layer, else `0`.
+pub(crate) const fn pow2_zp_cutoff(n: usize) -> usize {
+    if n >= 64 || (n >= 16 && !n.trailing_zeros().is_multiple_of(2)) { n / 2 } else { 0 }
+}
+
+// --- Public (`dev`) complex transform & reordering tools ---
 
 /// In-place complex FFT of `buf`: forward (`FftForward`) leaves `X[k] = sum x[j] w^(j k)` in
 /// stages' order (`fft_natural_order` puts it in frequency order); backward (`FftBackward`) takes
@@ -75,7 +71,7 @@ pub(crate) const fn fft_radix(n: usize) -> usize {
 pub fn fft<D: FftDir>(buf: &mut [Complex], tw: &impl FftTwiddles, tuning: &Tuning) {
     transform::<D>(buf, tw, tuning);
     if D::INV {
-        scale_complex_slice(buf, buf.len());
+        scale_complex_slice(buf);
     }
 }
 
@@ -89,14 +85,14 @@ pub fn transform<D: FftDir>(buf: &mut [Complex], tw: &impl FftTwiddles, tuning: 
     if n.is_power_of_two() {
         return core_2::<D>(buf, tw.top_rad2(), tw.core_even(), tuning, false);
     }
-    fft_serial::<D>(buf, &StageTables::of(n, tw), tuning, 0);
+    transform_with_tables::<D>(buf, &StageTables::of(n, tw), tuning, false);
 }
 
 #[inline(always)]
-unsafe fn scale_slice_on<V: Lanes>(buf: &mut [Complex], n: usize) {
+unsafe fn scale_slice_on<V: Lanes>(buf: &mut [Complex]) {
     let ptr = buf.as_mut_ptr() as *mut f64;
     let len = buf.len() * 2;
-    let inv_s = 1.0 / n as f64;
+    let inv_s = 1.0 / buf.len() as f64;
     let inv = V::splat(inv_s);
     let step = 2 * V::N;
     let whole2 = len - len % step;
@@ -116,11 +112,9 @@ unsafe fn scale_slice_on<V: Lanes>(buf: &mut [Complex], n: usize) {
     }
 }
 
-by_arch!(pub(crate) fn scale_complex_slice<>(buf: &mut [Complex], n: usize) => scale_slice_on);
+by_arch!(fn scale_complex_slice<>(buf: &mut [Complex]) => scale_slice_on);
 
-// -----------------------------------------------------------------------------
-// Frequency mapping and in-place reordering (`fft_natural_order`, `FftSpectrum`)
-// -----------------------------------------------------------------------------
+// --- Frequency mapping and in-place reordering (`fft_natural_order`, `FftSpectrum`) ---
 
 /// The frequency `k` sitting at `slot` after a forward transform of `n` points.
 pub(crate) const fn frequency(mut n: usize, mut slot: usize) -> usize {
@@ -396,7 +390,7 @@ pub(crate) struct StageTables<'a> {
 impl<'a> StageTables<'a> {
     #[inline(always)]
     pub(crate) fn of(n: usize, tw: &'a impl FftTwiddles) -> Self {
-        let (raw, core) = stages_with_legs(n);
+        let (raw, core) = stages(n);
         let mut outer: [(usize, usize, usize, &[Complex]); MAX_STAGES] = [(0, 0, 0, &[]); MAX_STAGES];
         for (slot, (radix, len, leg)) in outer.iter_mut().zip(raw) {
             if radix != 0 {
@@ -416,30 +410,6 @@ impl<'a> StageTables<'a> {
 }
 
 #[inline(always)]
-pub(crate) fn transform_with_tables<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, tuning: &Tuning) {
-    let n = buf.len();
-    if n < 2 {
-        return;
-    }
-    if n.is_power_of_two() {
-        return core_2::<D>(buf, tables.top_rad2, tables.core_even, tuning, false);
-    }
-    fft_serial::<D>(buf, tables, tuning, 0);
-}
-
-#[inline(always)]
-pub(crate) fn transform_with_tables_fwd_zp(buf: &mut [Complex], tables: &StageTables<'_>, tuning: &Tuning, zp: bool) {
-    debug_assert!(!buf.len().is_power_of_two());
-    if zp {
-        let (radix, _, leg, tw) = tables.outer[0];
-        stage_0_zp(buf, radix, leg, tw, tuning);
-        fft_serial::<super::twiddles::FftForward>(buf, tables, tuning, 1);
-    } else {
-        fft_serial::<super::twiddles::FftForward>(buf, tables, tuning, 0);
-    }
-}
-
-#[inline(always)]
 fn dif2<V: Lanes>(x: (V, V), y: (V, V), w: (V, V)) -> ((V, V), (V, V)) {
     (cadd(x, y), cmul(csub(x, y), w))
 }
@@ -450,54 +420,34 @@ fn dit2<V: Lanes>(x: (V, V), y: (V, V), w: (V, V)) -> ((V, V), (V, V)) {
     (cadd(x, b), csub(x, b))
 }
 
-// Single wide radix-2 layer of half-size `h` (top layer for odd-log2 cores).
+// Top radix-2 layer of half-size `h` for an odd-log2 core (`ZP`: `x[h..2h] == 0`).
 #[inline(always)]
-unsafe fn single_layer<V: Lanes, D: FftDir>(x: *mut Complex, m: usize, h: usize, tw: *const Complex) {
-    debug_assert!(h >= V::N && h.is_multiple_of(V::N));
-    if V::single_layer_fast(x, m, h, tw, D::INV) {
+unsafe fn single_layer<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, h: usize, tw: *const Complex) {
+    debug_assert!(h >= V::N && h.is_multiple_of(V::N) && (!ZP || !D::INV));
+    if V::single_layer_fast::<ZP>(x, h, tw, D::INV) {
         return;
     }
-    let mut k = 0;
-    while k < m {
-        let (a_ptr, b_ptr) = (x.add(k), x.add(k + h));
-        let mut j = 0;
-        while j < h {
-            let a = V::load_complex(a_ptr.add(j));
-            let b = V::load_complex(b_ptr.add(j));
-            let w = V::load_complex(tw.add(j));
-            let (u, v) = if D::INV { dit2(a, b, w) } else { dif2(a, b, w) };
-            V::store_complex(a_ptr.add(j), u.0, u.1);
-            V::store_complex(b_ptr.add(j), v.0, v.1);
-            j += V::N;
-        }
-        k += 2 * h;
-    }
-}
-
-// Zero-padded forward top radix-2 layer (`x[h..2h] == 0`): `a` stays unchanged, `b = a * w`.
-#[inline(always)]
-unsafe fn single_layer_zp<V: Lanes>(x: *mut Complex, h: usize, tw: *const Complex) {
-    debug_assert!(h >= V::N && h.is_multiple_of(V::N));
-    if V::single_layer_zp_fast(x, h, tw) {
-        return;
-    }
-    let (a_ptr, b_ptr) = (x as *const Complex, x.add(h));
+    let (a_ptr, b_ptr) = (x, x.add(h));
     let mut j = 0;
     while j < h {
         let a = V::load_complex(a_ptr.add(j));
         let w = V::load_complex(tw.add(j));
-        let v = cmul(a, w);
-        V::store_complex(b_ptr.add(j), v.0, v.1);
+        if ZP {
+            let v = cmul(a, w);
+            V::store_complex(b_ptr.add(j), v.0, v.1);
+        } else {
+            let b = V::load_complex(b_ptr.add(j));
+            let (u, v) = if D::INV { dit2(a, b, w) } else { dif2(a, b, w) };
+            V::store_complex(a_ptr.add(j), u.0, u.1);
+            V::store_complex(b_ptr.add(j), v.0, v.1);
+        }
         j += V::N;
     }
 }
 
-// Four complex lanes.
-pub(crate) type Quad<V> = ((V, V), (V, V), (V, V), (V, V));
+type Quad<V> = ((V, V), (V, V), (V, V), (V, V));
 
-// The twiddle-free 4-point core of `bfly4` (two add/sub levels and an exact `-+i` rotation):
-// forward it takes `x0..x3` to `(t0 + t1, t0 - t1, t2 + t3, t2 - t3)`, backward it takes the
-// twiddled `(x0, a1, a2, a3)` to `(t0 + t2, t1 + t3, t0 - t2, t1 - t3)`.
+// Twiddle-free 4-point radix-4 core (DIF forward, DIT backward).
 #[inline(always)]
 pub(crate) fn bfly4_core<V: Lanes, D: FftDir>((x0, x1, x2, x3): Quad<V>) -> Quad<V> {
     if !D::INV {
@@ -516,7 +466,6 @@ pub(crate) fn bfly4_core<V: Lanes, D: FftDir>((x0, x1, x2, x3): Quad<V>) -> Quad
     }
 }
 
-// The radix-4 butterfly of `pass_4` on four points and the quarter twiddles `w1, w2, w3`.
 #[inline(always)]
 #[allow(clippy::type_complexity)]
 fn bfly4<V: Lanes, D: FftDir>(xs: Quad<V>, (w1, w2, w3): ((V, V), (V, V), (V, V))) -> Quad<V> {
@@ -529,18 +478,15 @@ fn bfly4<V: Lanes, D: FftDir>(xs: Quad<V>, (w1, w2, w3): ((V, V), (V, V), (V, V)
     }
 }
 
-// True 3-multiply radix-4 pass over four quarters of `q` points (`q >= V::N`).
-// Preserves exact bit-reversed order of two radix-2 layers while saving 25% of twiddle multiplies.
+// 3-multiply radix-4 pass over four quarters of `q` points (`q >= V::N`).
 #[inline(always)]
 unsafe fn pass_4<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex) {
-    debug_assert!(q >= V::N && q.is_multiple_of(V::N));
-    debug_assert!(!ZP || !D::INV);
+    debug_assert!(q >= V::N && q.is_multiple_of(V::N) && (!ZP || !D::INV));
     if V::pass_4_fast::<ZP>(x, q, core_even, D::INV) {
         return;
     }
     let w1_ptr = core_even.add(q - 4);
-    let w2_ptr = w1_ptr.add(q);
-    let w3_ptr = w2_ptr.add(q);
+    let (w2_ptr, w3_ptr) = (w1_ptr.add(q), w1_ptr.add(2 * q));
     let (p0, p1, p2, p3) = (x, x.add(q), x.add(2 * q), x.add(3 * q));
     let mut j = 0;
     while j < q {
@@ -562,9 +508,7 @@ unsafe fn pass_4<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, q: usize,
     }
 }
 
-// An odd-log2 core's radix-2 top layer (half `4 q`, twiddles `top_rad2`) fused with the radix-4
-// pass at quarter `q` of each half, in one trip over the `8 q` points (`q >= V::N`): the same
-// arithmetic and order as `single_layer` then `pass_4` on each half, or their reverse backward.
+// Fused odd-log2 top radix-2 + radix-4 pass over `8 q` points (`q >= V::N`).
 #[inline(always)]
 unsafe fn top_pass_8<V: Lanes, D: FftDir, const ZP: bool>(
     x: *mut Complex,
@@ -632,9 +576,7 @@ unsafe fn narrow_tw<V: Lanes, const H: usize>() -> (V, V) {
         _ => unreachable!(),
     };
     if H == V::N {
-        let mut tw = [Complex::ZERO; MAX_LANES];
-        tw[..H].copy_from_slice(roots);
-        return V::load_complex(tw.as_ptr());
+        return V::load_complex(roots.as_ptr());
     }
     let mut at = [Complex::ZERO; 2 * MAX_LANES];
     for (i, slot) in at[..2 * V::N].iter_mut().enumerate() {
@@ -680,8 +622,7 @@ fn narrow_step<V: Lanes, D: FftDir, const H: usize>(
     }
 }
 
-// Run every narrow layer from half-size `TOP` down to `1` across `n` points (`2 * V::N` points per
-// iteration, held in 4 SIMD registers between a single load and store).
+// Run narrow layers from half-size `TOP` down to `1` (`2 * V::N` points per iter).
 #[inline(always)]
 unsafe fn narrow_run<V: Lanes, D: FftDir, const TOP: usize>(x: *mut Complex, n: usize) {
     debug_assert!(TOP <= V::N && n.is_multiple_of(2 * V::N));
@@ -737,49 +678,35 @@ unsafe fn narrow_tail<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, top: usize
     }
 }
 
-// Scalar 4-point (radix-4 unit, zero multiplies) and 2-point passes.
 #[inline(always)]
 unsafe fn unit_pass_4_scalar<D: FftDir>(x: *mut Complex, m: usize) {
     let mut k = 0;
     while k < m {
-        let (x0, x1, x2, x3) = (*x.add(k), *x.add(k + 1), *x.add(k + 2), *x.add(k + 3));
-        let (y0, y1, y2, y3) = if !D::INV {
-            let t0 = x0 + x2;
-            let t2 = x0 - x2;
-            let t1 = x1 + x3;
-            let d = x1 - x3;
-            let t3 = Complex::new(d.im, -d.re);
-            (t0 + t1, t0 - t1, t2 + t3, t2 - t3)
-        } else {
-            let t0 = x0 + x1;
-            let t1 = x0 - x1;
-            let t2 = x2 + x3;
-            let d = x2 - x3;
-            let t3 = Complex::new(-d.im, d.re);
-            (t0 + t2, t1 + t3, t0 - t2, t1 - t3)
-        };
-        *x.add(k) = y0;
-        *x.add(k + 1) = y1;
-        *x.add(k + 2) = y2;
-        *x.add(k + 3) = y3;
+        let (y0, y1, y2, y3) = bfly4_core::<f64, D>((
+            f64::load_complex(x.add(k)),
+            f64::load_complex(x.add(k + 1)),
+            f64::load_complex(x.add(k + 2)),
+            f64::load_complex(x.add(k + 3)),
+        ));
+        f64::store_complex(x.add(k), y0.0, y0.1);
+        f64::store_complex(x.add(k + 1), y1.0, y1.1);
+        f64::store_complex(x.add(k + 2), y2.0, y2.1);
+        f64::store_complex(x.add(k + 3), y3.0, y3.1);
         k += 4;
     }
 }
 
-// `log2` of the depth-first leaf: `leaf_log` rounded down to even (a leaf is a power of 4).
 #[inline(always)]
 fn leaf_log(t: &Tuning) -> u32 {
     (t.leaf_log & !1).max(4)
 }
 
-// Smallest radix-4 quarter `leaf_even` runs as a pass: the least power of 4 >= `V::N` (4 for
-// NEON/Wasm/AVX2; 16 for AVX-512). Below it the block's layers are one `narrow_run`.
+// Least power of 4 >= `V::N` (4 for NEON/Wasm/AVX2, 16 for AVX-512); below it runs `narrow_run`.
 const fn min_q(lanes: usize) -> usize {
     if lanes <= 4 { 4 } else { 16 }
 }
 
-// Even-log2 power-of-two leaf (`m = 4^p`). `TOP_DONE`: its top radix-4 pass (quarter `m / 4`,
-// at least `min_q`) is run by `top_pass_8` instead.
+// Even-log2 leaf (`m = 4^p`); `TOP_DONE`: top radix-4 pass was run by `top_pass_8`.
 #[inline(always)]
 unsafe fn leaf_even<V: Lanes, D: FftDir, const TOP_DONE: bool>(x: *mut Complex, m: usize, core_even: *const Complex) {
     debug_assert!(m.is_power_of_two() && m.trailing_zeros().is_multiple_of(2));
@@ -808,8 +735,6 @@ unsafe fn leaf_even<V: Lanes, D: FftDir, const TOP_DONE: bool>(x: *mut Complex, 
     if m < 2 * V::N {
         return leaf_even::<f64, D, TOP_DONE>(x, m, core_even);
     }
-    // Below `min_q`, the remaining block size is `min_q` (4 for NEON/Wasm/AVX2 -> top=2; 16 for
-    // AVX-512 -> top=8), all run in one `narrow_run` pass.
     let min_q = min_q(V::N);
     let narrow_top = min_q / 2;
     debug_assert!(!TOP_DONE || m / 4 >= min_q);
@@ -938,9 +863,9 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
     }
     if !D::INV {
         if zp {
-            single_layer_zp::<V>(x, half, top_rad2);
+            single_layer::<V, D, true>(x, half, top_rad2);
         } else {
-            single_layer::<V, D>(x, n, half, top_rad2);
+            single_layer::<V, D, false>(x, half, top_rad2);
         }
     }
     if half >= 2 * V::N || V::N == 1 {
@@ -950,7 +875,7 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
         narrow_tail::<V, D>(x, n, half / 2);
     }
     if D::INV {
-        single_layer::<V, D>(x, n, half, top_rad2);
+        single_layer::<V, D, false>(x, half, top_rad2);
     }
 }
 
@@ -967,9 +892,7 @@ unsafe fn core_2_on<V: Lanes, D: FftDir>(
 
 by_arch!(pub(crate) fn core_2<D: FftDir>(buf: &mut [Complex], top_rad2: &[Complex], core_even: &[Complex], t: &Tuning, zp: bool) => core_2_on);
 
-// Outer odd-radix stages: radix-3, radix-5, radix-7.
-
-// The twiddle-free radix-3 butterfly after its input sums `t1 = x1 + x2`, `t2 = x1 - x2`.
+// Radix-3 butterfly core (`t1 = x1 + x2`, `t2 = x1 - x2`).
 #[inline(always)]
 pub(crate) fn bfly3_core<V: Lanes, D: FftDir>(x0: (V, V), (t1, t2): ((V, V), (V, V))) -> ((V, V), (V, V), (V, V)) {
     let half = V::splat(0.5);
@@ -989,9 +912,8 @@ unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
     tw: *const Complex,
     (from, to): (usize, usize),
 ) {
-    debug_assert!((to - from).is_multiple_of(V::N));
-    debug_assert!(!ZP || (!D::INV && total == len));
-    if from == 0 && V::pass_3_fast::<ZP>(buf, total, len, leg, tw, to, D::INV) {
+    debug_assert!((to - from).is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
+    if from == 0 && V::pass_odd_fast::<3, ZP>(buf, total, len, leg, tw, to, D::INV, None) {
         return;
     }
     let (w1_ptr, w2_ptr) = (tw, tw.add(leg));
@@ -1043,11 +965,9 @@ fn ask_legs(buf: *mut Complex, tw: *const Complex, r: usize, leg: usize, at: usi
     }
 }
 
-// Five complex lanes.
-pub(crate) type Quint<V> = ((V, V), (V, V), (V, V), (V, V), (V, V));
+type Quint<V> = ((V, V), (V, V), (V, V), (V, V), (V, V));
 
-// The twiddle-free radix-5 (Winograd) butterfly after its input sums `t1 = x1 + x4`,
-// `t2 = x2 + x3`, `t3 = x1 - x4`, `t4 = x2 - x3`.
+// Winograd radix-5 butterfly core (`t1..4 = x1+-x4, x2+-x3`).
 #[inline(always)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn bfly5_core<V: Lanes, D: FftDir>(
@@ -1081,10 +1001,9 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
     (from, to): (usize, usize),
     t: &Tuning,
 ) {
-    debug_assert!((to - from).is_multiple_of(V::N));
-    debug_assert!(!ZP || (!D::INV && total == len));
+    debug_assert!((to - from).is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
     let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
-    if from == 0 && V::pass_5_fast::<ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
+    if from == 0 && V::pass_odd_fast::<5, ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
         return;
     }
     let mut block = 0;
@@ -1136,11 +1055,9 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
     }
 }
 
-// Seven complex lanes.
-pub(crate) type Sept<V> = ((V, V), (V, V), (V, V), (V, V), (V, V), (V, V), (V, V));
+type Sept<V> = ((V, V), (V, V), (V, V), (V, V), (V, V), (V, V), (V, V));
 
-// The twiddle-free radix-7 butterfly after its input sums `u_k = x_k + x_(7-k)`,
-// `v_k = x_k - x_(7-k)` (`k = 1, 2, 3`).
+// Radix-7 butterfly core (`u_k = x_k + x_(7-k)`, `v_k = x_k - x_(7-k)`).
 #[inline(always)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn bfly7_core<V: Lanes, D: FftDir>(
@@ -1195,10 +1112,9 @@ unsafe fn pass_7<V: Lanes, D: FftDir, const ZP: bool>(
     (from, to): (usize, usize),
     t: &Tuning,
 ) {
-    debug_assert!((to - from).is_multiple_of(V::N));
-    debug_assert!(!ZP || (!D::INV && total == len));
+    debug_assert!((to - from).is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
     let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
-    if from == 0 && V::pass_7_fast::<ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
+    if from == 0 && V::pass_odd_fast::<7, ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
         return;
     }
     let mut block = 0;
@@ -1330,7 +1246,7 @@ unsafe fn cores_on<V: Lanes, D: FftDir>(
     // Every block has one length, so its parity is chosen once: an even-log2 block's loop then
     // holds no odd-log2 code (whose fused radix-8 pass slows a loop over small blocks).
     let mut at = 0;
-    if core >= 4 && core.trailing_zeros().is_multiple_of(2) {
+    if core.trailing_zeros().is_multiple_of(2) {
         while at < n {
             core_even_block::<V, D>(x.add(at), core, core_even, t, false);
             at += core;
@@ -1344,23 +1260,22 @@ unsafe fn cores_on<V: Lanes, D: FftDir>(
 }
 
 #[inline(always)]
-unsafe fn stage_0_zp_on<V: Lanes>(buf: &mut [Complex], radix: usize, leg: usize, tw: &[Complex], t: &Tuning) {
-    let n = buf.len();
-    stage_on::<V, super::twiddles::FftForward, true>(buf.as_mut_ptr(), n, n, leg, radix, tw.as_ptr(), t);
-}
-
-by_arch!(fn stage_0_zp<>(buf: &mut [Complex], radix: usize, leg: usize, tw: &[Complex], t: &Tuning) => stage_0_zp_on);
-
-#[inline(always)]
-unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, start: usize) {
+unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, zp: bool) {
     let (x, n) = (buf.as_mut_ptr(), buf.len());
     let core = tables.core;
     let (top_rad2, core_even) = (tables.top_rad2.as_ptr(), tables.core_even.as_ptr());
-    debug_assert!(core.is_power_of_two());
+    debug_assert!(core.is_power_of_two() && !n.is_power_of_two());
 
     if D::INV {
         cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
     }
+    let start = if !D::INV && zp {
+        let (radix, len, leg, tw) = tables.outer[0];
+        stage_on::<V, D, true>(x, n, len, leg, radix, tw.as_ptr(), t);
+        1
+    } else {
+        0
+    };
     for step in start..MAX_STAGES {
         let at = if D::INV { MAX_STAGES - 1 - step } else { step };
         let (radix, len, leg, tw) = tables.outer[at];
@@ -1373,4 +1288,4 @@ unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<
     }
 }
 
-by_arch!(fn fft_serial<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, start: usize) => fft_on);
+by_arch!(pub(crate) fn transform_with_tables<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, zp: bool) => fft_on);

@@ -5,30 +5,25 @@ use crate::dev::{
     fft_transform_order, find_fft_size, find_product_digits, product_raw, FftBackward, FftForward,
     FftSpectrum, SliceFftTwiddles, FFT_ODD_PARTS,
 };
-use crate::simd::{cap_lanes, round_ties_even, sin_cos_turn, unit_root, Complex};
+use crate::simd::{cap_lanes, root_dd, round_ties_even, Complex};
 use crate::twiddles::CACHE_FETCHES;
 use crate::{Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-pub(crate) fn limbs(len: usize, seed: u64) -> Vec<u64> {
+fn limbs(len: usize, seed: u64) -> Vec<u64> {
     let mut rng = StdRng::seed_from_u64(seed);
     (0..len).map(|_| rng.gen()).collect()
 }
 
 fn complex_vec(len: usize, seed: u64) -> Vec<Complex> {
     let mut rng = StdRng::seed_from_u64(seed);
-    (0..len)
-        .map(|_| Complex::new(rng.gen_range(-10.0..10.0), rng.gen_range(-10.0..10.0)))
-        .collect()
+    (0..len).map(|_| Complex::new(rng.gen_range(-10.0..10.0), rng.gen_range(-10.0..10.0))).collect()
 }
 
 fn max_diff(a: &[Complex], b: &[Complex]) -> f64 {
     assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| ((x.re - y.re).powi(2) + (x.im - y.im).powi(2)).sqrt())
-        .fold(0.0f64, f64::max)
+    a.iter().zip(b).map(|(x, y)| (x.re - y.re).hypot(x.im - y.im)).fold(0.0f64, f64::max)
 }
 
 fn max_norm(a: &[Complex]) -> f64 {
@@ -49,7 +44,7 @@ pub(crate) fn schoolbook(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
-// (2^(64 l) - 1) * (2^(64 m) - 1) in l + m limbs, for l >= m >= 1.
+// `(2^(64 l) - 1) * (2^(64 m) - 1)` in `l + m` limbs (`l >= m >= 1`).
 fn ones_product(l: usize, m: usize) -> Vec<u64> {
     let mut want = vec![u64::MAX; l + m];
     want[0] = 1;
@@ -58,132 +53,62 @@ fn ones_product(l: usize, m: usize) -> Vec<u64> {
     want
 }
 
-fn naive_dft(x: &[Complex]) -> Vec<Complex> {
-    let n = x.len();
-    let mut out = vec![Complex::ZERO; n];
-    for (k, slot) in out.iter_mut().enumerate() {
-        let mut sum = Complex::ZERO;
-        for (j, &xj) in x.iter().enumerate() {
-            sum += xj * unit_root((j * k) % n, n);
+pub(crate) fn conv_by<T: Copy, O: Copy>(
+    a: &[T],
+    b: &[T],
+    cyclic: Option<usize>,
+    zero: O,
+    mut madd: impl FnMut(&mut O, T, T),
+) -> Vec<O> {
+    let len = cyclic.unwrap_or((a.len() + b.len()).saturating_sub(1));
+    let mut out = vec![zero; len];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            madd(&mut out[cyclic.map_or(i + j, |n| (i + j) % n)], x, y);
         }
-        *slot = sum;
     }
     out
 }
 
 fn naive_conv(a: &[Complex], b: &[Complex], cyclic: Option<usize>) -> Vec<Complex> {
-    let len = cyclic.unwrap_or((a.len() + b.len()).saturating_sub(1));
-    let mut out = vec![Complex::ZERO; len];
-    for (i, &x) in a.iter().enumerate() {
-        for (j, &y) in b.iter().enumerate() {
-            let k = cyclic.map_or(i + j, |n| (i + j) % n);
-            out[k] += x * y;
-        }
-    }
-    out
+    conv_by(a, b, cyclic, Complex::ZERO, |acc, x, y| *acc += x * y)
 }
 
-fn all_test_sizes(max: usize) -> Vec<usize> {
-    let mut sizes = Vec::new();
-    for &odd in &FFT_ODD_PARTS {
-        let mut s = odd;
-        while s <= max {
-            sizes.push(s);
-            match s.checked_mul(2) {
-                Some(next) => s = next,
-                None => break,
-            }
-        }
-    }
+pub(crate) fn test_sizes(max: usize, min_twos: u32) -> Vec<usize> {
+    let mut sizes: Vec<usize> = FFT_ODD_PARTS
+        .iter()
+        .flat_map(|&o| (min_twos..=o.leading_zeros()).map(move |t| o << t).take_while(move |&m| m <= max))
+        .collect();
     sizes.sort_unstable();
     sizes
-}
-
-#[test]
-fn test_sin_cos_turn_accuracy() {
-    // Exactness at multiples of pi/2.
-    for n in [4usize, 8, 12, 20, 28, 36, 64, 1024] {
-        assert_eq!(sin_cos_turn(0, n), (0.0, 1.0));
-        assert_eq!(sin_cos_turn(n / 4, n), (1.0, 0.0));
-        assert_eq!(sin_cos_turn(n / 2, n), (0.0, -1.0));
-        assert_eq!(sin_cos_turn(3 * n / 4, n), (-1.0, 0.0));
-    }
-    // Against std::f64::sin_cos across many sizes and angles:
-    // 1) exact octant-reduced angle matches std to <= 2 ULPs;
-    // 2) unreduced 2*pi*k/n differs by at most ~2e-15 (dominated by std's 2*pi rounding near 2*pi).
-    let mut worst_reduced = 0.0f64;
-    let mut worst_unreduced = 0.0f64;
-    for n in [1usize, 2, 3, 5, 7, 9, 12, 16, 20, 28, 36, 97, 256, 1000, 65536, 1 << 20] {
-        let step = (n / 128).max(1);
-        for k in (0..n).step_by(step) {
-            let (s, c) = sin_cos_turn(k, n);
-            let angle = 2.0 * core::f64::consts::PI * (k as f64) / (n as f64);
-            let (ws, wc) = angle.sin_cos();
-            let err_unreduced = (s - ws).abs().max((c - wc).abs());
-            worst_unreduced = worst_unreduced.max(err_unreduced);
-
-            let t = 8u128 * (k % n) as u128;
-            let oct = (t / n as u128) as u32;
-            let rem = (t % n as u128) as u64;
-            let r = if oct & 1 == 1 { n as u64 - rem } else { rem };
-            let (rs, rc) = ((r as f64 / n as f64) * core::f64::consts::FRAC_PI_4).sin_cos();
-            let (es, ec) = match oct {
-                0 => (rs, rc),
-                1 => (rc, rs),
-                2 => (rc, -rs),
-                3 => (rs, -rc),
-                4 => (-rs, -rc),
-                5 => (-rc, -rs),
-                6 => (-rc, rs),
-                _ => (-rs, rc),
-            };
-            let err_reduced = (s - es).abs().max((c - ec).abs());
-            worst_reduced = worst_reduced.max(err_reduced);
-        }
-    }
-    assert!(worst_reduced < 5e-16, "worst reduced sin_cos_turn error: {worst_reduced}");
-    assert!(worst_unreduced < 2e-15, "worst unreduced sin_cos_turn error: {worst_unreduced}");
 }
 
 #[test]
 fn test_round_ties_even_matches_std() {
     let cases: &[f64] = &[
         0.0,
-        -0.0,
         0.25,
-        -0.25,
         0.5,
-        -0.5,
         0.5000000000000001,
-        -0.5000000000000001,
         0.49999999999999994,
-        -0.49999999999999994,
         1.5,
-        -1.5,
         2.5,
-        -2.5,
         3.5,
-        -3.5,
         4.5,
-        -4.5,
         1e-308,
-        -1e-308,
         f64::from_bits(1),
-        f64::from_bits((1u64 << 63) | 1),
         ((1u64 << 52) - 1) as f64 + 0.5,
-        -(((1u64 << 52) - 1) as f64 + 0.5),
         ((1u64 << 51) - 1) as f64 + 0.5,
         (1u64 << 51) as f64 + 0.5,
         (1u64 << 52) as f64,
-        -((1u64 << 52) as f64),
         (1u64 << 53) as f64,
         1e30,
-        -1e30,
         f64::INFINITY,
-        f64::NEG_INFINITY,
     ];
-    for &x in cases {
-        assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "mismatch at {x:?}");
+    for &c in cases {
+        for x in [c, -c] {
+            assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "mismatch at {x:?}");
+        }
     }
     assert!(round_ties_even(f64::NAN).is_nan());
 
@@ -196,7 +121,7 @@ fn test_round_ties_even_matches_std() {
 
 #[test]
 fn test_shuffle_tables() {
-    use crate::simd::{join_lanes_512, split_lanes_512, AVX512_ORDER};
+    use crate::simd::{lanes_512, AVX512_ORDER};
 
     let mut inp = [0usize; 16];
     for l in 0..8 {
@@ -204,10 +129,9 @@ fn test_shuffle_tables() {
         inp[8 + l] = 8 + AVX512_ORDER[l];
     }
     for h in [1usize, 2] {
-        let sp = split_lanes_512(h);
-        let jn = join_lanes_512(h);
-        let mut first = [0usize; 8];
-        let mut second = [0usize; 8];
+        let sp = lanes_512(h, false);
+        let jn = lanes_512(h, true);
+        let (mut first, mut second) = ([0usize; 8], [0usize; 8]);
         for lane in 0..8 {
             first[lane] = inp[sp[0][lane] as usize];
             second[lane] = inp[sp[1][lane] as usize];
@@ -244,21 +168,20 @@ fn test_the_cpu_is_asked_as_std_asks() {
 #[test]
 fn test_dense_dft_matches_naive() {
     let tunings = [Tuning::default(), Tuning::default().with_leaf_log(4)];
-    for n in all_test_sizes(576) {
+    for n in test_sizes(576, 0) {
         let x = complex_vec(n, 100 + n as u64);
-        let want = naive_dft(&x);
+        let want: Vec<Complex> = (0..n)
+            .map(|k| x.iter().enumerate().fold(Complex::ZERO, |s, (j, &xj)| s + xj * root_dd((j * k) % n, n).round()))
+            .collect();
         let tw = dyn_fft_table(n);
         for tuning in tunings {
             let mut got = x.clone();
             fft::<FftForward>(&mut got, &tw, &tuning);
-            // Check FftSpectrum indexing without reordering.
-            {
-                let spec = FftSpectrum::new(&got);
-                let indexed: Vec<Complex> = (0..n).map(|k| spec[k]).collect();
-                let rel = max_diff(&indexed, &want) / max_norm(&want);
-                assert!(rel < 1e-12, "FftSpectrum mismatch at n={n}, tuning={tuning:?}: rel={rel}");
-            }
-            // Check natural reordering matches naive DFT, and transform reordering restores stages' order.
+            let spec = FftSpectrum::new(&got);
+            let indexed: Vec<Complex> = (0..n).map(|k| spec[k]).collect();
+            let rel = max_diff(&indexed, &want) / max_norm(&want);
+            assert!(rel < 1e-12, "FftSpectrum mismatch at n={n}, tuning={tuning:?}: rel={rel}");
+
             let stages = got.clone();
             fft_natural_order(&mut got, &tuning);
             let rel = max_diff(&got, &want) / max_norm(&want);
@@ -266,7 +189,6 @@ fn test_dense_dft_matches_naive() {
             fft_transform_order(&mut got, &tuning);
             assert_eq!(got, stages, "reorder roundtrip mismatch at n={n}");
 
-            // Inverse restores input.
             fft::<FftBackward>(&mut got, &tw, &tuning);
             let rel = max_diff(&got, &x) / max_norm(&x);
             assert!(rel < 1e-12, "inverse roundtrip mismatch at n={n}, tuning={tuning:?}: rel={rel}");
@@ -305,46 +227,39 @@ fn test_vector_lanes_agree_with_scalar() {
     let native_lanes = fft_lanes();
     let t = Tuning::default().with_leaf_log(6);
 
-    // Complex FFT forward + backward across all odd parts and small/large powers of 2.
-    for n in all_test_sizes(1536) {
+    for n in test_sizes(1536, 0) {
         let x = complex_vec(n, 2000 + n as u64);
         let tw = dyn_fft_table(n);
-
-        cap_lanes(1);
-        let mut scalar_fwd = x.clone();
-        fft::<FftForward>(&mut scalar_fwd, &tw, &t);
-        let mut scalar_bwd = scalar_fwd.clone();
-        fft::<FftBackward>(&mut scalar_bwd, &tw, &t);
-
-        cap_lanes(usize::MAX);
-        let mut simd_fwd = x.clone();
-        fft::<FftForward>(&mut simd_fwd, &tw, &t);
-        let mut simd_bwd = simd_fwd.clone();
-        fft::<FftBackward>(&mut simd_bwd, &tw, &t);
-
+        let run = |cap| {
+            cap_lanes(cap);
+            let mut fwd = x.clone();
+            fft::<FftForward>(&mut fwd, &tw, &t);
+            let mut bwd = fwd.clone();
+            fft::<FftBackward>(&mut bwd, &tw, &t);
+            (fwd, bwd)
+        };
+        let (scalar_fwd, scalar_bwd) = run(1);
+        let (simd_fwd, simd_bwd) = run(usize::MAX);
         let rel_f = max_diff(&simd_fwd, &scalar_fwd) / max_norm(&scalar_fwd);
         let rel_b = max_diff(&simd_bwd, &scalar_bwd) / max_norm(&scalar_bwd);
         assert!(rel_f < 1e-12, "SIMD ({native_lanes} lanes) vs scalar forward mismatch at n={n}: {rel_f}");
         assert!(rel_b < 1e-12, "SIMD ({native_lanes} lanes) vs scalar backward mismatch at n={n}: {rel_b}");
     }
 
-    // Product mul & sqr: integer limbs must match bit-for-bit!
     for &(la, lb) in &[(1, 1), (3, 5), (17, 19), (64, 64), (100, 150), (333, 277), (700, 512)] {
         let (a, b) = (limbs(la, 300 + la as u64), limbs(lb, 400 + lb as u64));
         let prod = Product::new(la, lb, &t).unwrap();
         let sq = Product::new(la, la, &t).unwrap();
         let mut scratch = vec![0u64; prod.scratch_len().max(sq.scratch_len())];
-
-        cap_lanes(1);
-        let (mut s_out, mut s_sq) = (vec![0u64; la + lb], vec![0u64; 2 * la]);
-        prod.mul(&a, &b, &mut s_out, &mut scratch).unwrap();
-        sq.sqr(&a, &mut s_sq, &mut scratch).unwrap();
-
-        cap_lanes(usize::MAX);
-        let (mut v_out, mut v_sq) = (vec![0u64; la + lb], vec![0u64; 2 * la]);
-        prod.mul(&a, &b, &mut v_out, &mut scratch).unwrap();
-        sq.sqr(&a, &mut v_sq, &mut scratch).unwrap();
-
+        let mut run = |cap| {
+            cap_lanes(cap);
+            let (mut out, mut sq_out) = (vec![0u64; la + lb], vec![0u64; 2 * la]);
+            prod.mul(&a, &b, &mut out, &mut scratch).unwrap();
+            sq.sqr(&a, &mut sq_out, &mut scratch).unwrap();
+            (out, sq_out)
+        };
+        let (s_out, s_sq) = run(1);
+        let (v_out, v_sq) = run(usize::MAX);
         assert_eq!(v_out, s_out, "Product mul SIMD vs scalar mismatch at {la}x{lb}");
         assert_eq!(v_sq, s_sq, "Product sqr SIMD vs scalar mismatch at {la}");
     }
@@ -355,20 +270,8 @@ fn test_vector_lanes_agree_with_scalar() {
 fn test_products_match_schoolbook() {
     let t = Tuning::default();
     let shapes = [
-        (1, 1),
-        (1, 7),
-        (2, 3),
-        (4, 4),
-        (7, 9),
-        (15, 16),
-        (31, 33),
-        (64, 64),
-        (100, 37),
-        (256, 256),
-        (333, 300),
-        (512, 700),
-        (1024, 1024),
-        (1500, 900),
+        (1, 1), (1, 7), (2, 3), (4, 4), (7, 9), (15, 16), (31, 33),
+        (64, 64), (100, 37), (256, 256), (333, 300), (512, 700), (1024, 1024), (1500, 900),
     ];
     for (la, lb) in shapes {
         let (a, b) = (limbs(la, 11 + la as u64), limbs(lb, 29 + lb as u64));
@@ -547,11 +450,24 @@ fn test_convolutions_match_naive() {
 fn test_spectra_match_naive() {
     let tunings = [Tuning::default(), Tuning::default().with_twist_run(16), Tuning::default().with_twist_run(1024)];
     for &min_len in &[1usize, 3, 5, 7, 9, 12, 20, 28, 36, 64, 150, 320] {
-        let la = (min_len / 3).max(1);
-        let lb = (min_len / 4).max(1);
-        let x = complex_vec(la, 900 + min_len as u64);
-        let y = complex_vec(lb, 950 + min_len as u64);
+        let (la, lb) = ((min_len / 3).max(1), (min_len / 4).max(1));
+        let (x, y) = (complex_vec(la, 900 + min_len as u64), complex_vec(lb, 950 + min_len as u64));
         let shift = min_len.saturating_sub(2 * lb).min(min_len / 3);
+        let s2 = usize::from(la + lb <= min_len);
+        let mut want_xy = naive_conv(&x, &y, None);
+        let mut want_sq = naive_conv(&y, &y, None);
+        let mut want = vec![Complex::ZERO; min_len];
+        for (k, &c) in want_xy.iter().enumerate() {
+            want[k] += c;
+            if s2 > 0 {
+                want[k + s2] += c.scale(0.5);
+            }
+        }
+        for (k, &c) in want_sq.iter().enumerate() {
+            want[k + shift] -= c.scale(2.5);
+        }
+        want_xy.resize(min_len, Complex::ZERO);
+        want_sq.resize(min_len, Complex::ZERO);
 
         for t in tunings {
             let plan = SpectrumPlan::new(Shape::Span { len: min_len }, &t).unwrap();
@@ -559,81 +475,48 @@ fn test_spectra_match_naive() {
             let w = plan.spectrum_len();
             let mut store = vec![Complex::ZERO; 4 * w];
             let mut parts = store.chunks_exact_mut(w);
-            let (xs, ys, acc, prod_s) = (
-                parts.next().unwrap(),
-                parts.next().unwrap(),
-                parts.next().unwrap(),
-                parts.next().unwrap(),
-            );
-            let sx = plan.forward(&x, xs);
-            let sy = plan.forward(&y, ys);
+            let (xs, ys, acc, prod_s) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+            let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
 
-            // sum = x * y - 2.5 * shift(y^2, shift) + 0.5 * shift(x * y, 1 if fits)
             let mut sum = plan.zeroed(acc);
             sum.mul_add(&sx, &sy);
             sum.sqr_add_shifted(&sy, shift, 2.5, Sign::Minus);
-            let s2 = usize::from(la + lb <= min_len);
             if s2 > 0 {
                 sum.mul_add_shifted(&sx, &sy, s2, 0.5, Sign::Plus);
             }
             let bnd = sum.error_bound();
             let mut out = vec![Complex::ZERO; min_len];
             plan.invert(sum, &mut out);
-
-            let mut want = vec![Complex::ZERO; min_len];
-            for (k, c) in naive_conv(&x, &y, None).into_iter().enumerate() {
-                want[k] += c;
-            }
-            for (k, c) in naive_conv(&y, &y, None).into_iter().enumerate() {
-                want[k + shift] -= c.scale(2.5);
-            }
-            if s2 > 0 {
-                for (k, c) in naive_conv(&x, &y, None).into_iter().enumerate() {
-                    want[k + s2] += c.scale(0.5);
-                }
-            }
             assert!(
                 max_diff(&out, &want) <= bnd + 1e-10 * max_norm(&want) && max_diff(&out, &want) / max_norm(&want) < 1e-11,
                 "spectrum batch mismatch at min_len={min_len}, t={t:?}"
             );
 
-            // mul_assign + invert_band (middle-product wrap test).
             let mut p = plan.forward(&x, prod_s);
             p.mul_assign(&sy);
             let from = (min_len / 3).min(min_len.saturating_sub(1));
-            let band_len = min_len - from;
-            let mut band = vec![Complex::ZERO; band_len];
+            let mut band = vec![Complex::ZERO; min_len - from];
             plan.invert_band(p, from, &mut band);
-            let mut want_xy = naive_conv(&x, &y, None);
-            want_xy.resize(min_len, Complex::ZERO);
-            assert!(
-                max_diff(&band, &want_xy[from..from + band_len]) / max_norm(&want_xy) < 1e-11,
-                "invert_band mismatch at min_len={min_len}"
-            );
+            assert!(max_diff(&band, &want_xy[from..]) / max_norm(&want_xy) < 1e-11, "invert_band mismatch at min_len={min_len}");
 
-            // square
             let mut sq_store = vec![Complex::ZERO; w];
             let mut sq = plan.forward(&y, &mut sq_store);
             sq.square();
             let mut sq_out = vec![Complex::ZERO; min_len];
             plan.invert(sq, &mut sq_out);
-            let mut want_sq = naive_conv(&y, &y, None);
-            want_sq.resize(min_len, Complex::ZERO);
             assert!(max_diff(&sq_out, &want_sq) / max_norm(&want_sq) < 1e-11, "spectrum square at min_len={min_len}");
         }
     }
 
-    // Middle-product wrapping band test: long[2s-1] * short[s] on plan of 2s+1 points, reading [s-2..2s].
+    // Middle-product wrapping band: `long[2s-1] * short[s]` on plan of `2s+1`, reading `[s-2..2s]`.
     let s = 40;
-    let long = complex_vec(2 * s - 1, 1111);
-    let short = complex_vec(s, 2222);
+    let (long, short) = (complex_vec(2 * s - 1, 1111), complex_vec(s, 2222));
     let plan = SpectrumPlan::new(Shape::Span { len: 2 * s + 1 }, &Tuning::default()).unwrap();
     let w = plan.spectrum_len();
     let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
     let mut p = plan.forward(&long, &mut a);
     p.mul_assign(&plan.forward(&short, &mut b));
-    let from = s - 2;
-    let len = s + 2;
+    let (from, len) = (s - 2, s + 2);
     let mut band = vec![Complex::ZERO; len];
     plan.invert_band(p, from, &mut band);
     let full = naive_conv(&long, &short, None);
@@ -645,55 +528,47 @@ fn test_lent_tables_leave_cache_alone() {
     let t = Tuning::default();
     let (a, b) = (limbs(120, 1), limbs(90, 2));
     let (cx, cy) = (complex_vec(90, 3), complex_vec(70, 4));
+    let (c_shape, s_shape) = (Shape::Linear { a: cx.len(), b: cy.len() }, Shape::Span { len: cx.len() + cy.len() });
+    let run_spec = |plan: &SpectrumPlan<'_>| {
+        let mut store = vec![Complex::ZERO; 2 * plan.spectrum_len()];
+        let (s0, s1) = store.split_at_mut(plan.spectrum_len());
+        let mut sp = plan.forward(&cx, s0);
+        sp.mul_assign(&plan.forward(&cy, s1));
+        let mut out = vec![Complex::ZERO; plan.len()];
+        plan.invert(sp, &mut out);
+        out
+    };
 
-    // Warm/check cached plans DO touch cache.
     CACHE_FETCHES.with(|f| f.set(0));
     let p_cached = Product::new(a.len(), b.len(), &t).unwrap();
-    let mut p_out_c = vec![0u64; a.len() + b.len()];
-    let mut p_scr = vec![0u64; p_cached.scratch_len()];
+    let (mut p_out_c, mut p_scr) = (vec![0u64; a.len() + b.len()], vec![0u64; p_cached.scratch_len()]);
     p_cached.mul(&a, &b, &mut p_out_c, &mut p_scr).unwrap();
-    let c_cached = Convolution::new(Shape::Linear { a: cx.len(), b: cy.len() }, &t).unwrap();
-    let mut c_out_c = vec![Complex::ZERO; c_cached.len()];
-    let mut c_scr = vec![Complex::ZERO; c_cached.scratch_len()];
+    let c_cached = Convolution::new(c_shape, &t).unwrap();
+    let (mut c_out_c, mut c_scr) = (vec![Complex::ZERO; c_cached.len()], vec![Complex::ZERO; c_cached.scratch_len()]);
     c_cached.mul(&cx, &cy, &mut c_out_c, &mut c_scr);
-    let s_cached = SpectrumPlan::new(Shape::Span { len: cx.len() + cy.len() }, &t).unwrap();
-    let mut s_store = vec![Complex::ZERO; 2 * s_cached.spectrum_len()];
-    let (s0, s1) = s_store.split_at_mut(s_cached.spectrum_len());
-    let mut sp = s_cached.forward(&cx, s0);
-    sp.mul_assign(&s_cached.forward(&cy, s1));
-    let mut s_out_c = vec![Complex::ZERO; s_cached.len()];
-    s_cached.invert(sp, &mut s_out_c);
+    let s_out_c = run_spec(&SpectrumPlan::new(s_shape, &t).unwrap());
     assert!(CACHE_FETCHES.with(|f| f.get()) >= 4);
 
-    // Lent plans must leave CACHE_FETCHES at 0 and agree bit-for-bit!
     CACHE_FETCHES.with(|f| f.set(0));
     let mut p_tw = vec![0xAAAA_AAAA_AAAA_AAAA; Product::table_len(a.len(), b.len(), &t).unwrap()];
     let p_lent = Product::new_in(a.len(), b.len(), &mut p_tw, &t).unwrap();
     let mut p_out_l = vec![0u64; a.len() + b.len()];
     p_lent.mul(&a, &b, &mut p_out_l, &mut p_scr).unwrap();
 
-    let shape = Shape::Linear { a: cx.len(), b: cy.len() };
-    let mut c_tw = vec![Complex::new(f64::NAN, f64::NAN); Convolution::table_len(shape).unwrap()];
-    let c_lent = Convolution::new_in(shape, &mut c_tw, &t).unwrap();
+    let mut c_tw = vec![Complex::new(f64::NAN, f64::NAN); Convolution::table_len(c_shape).unwrap()];
+    let c_lent = Convolution::new_in(c_shape, &mut c_tw, &t).unwrap();
     let mut c_out_l = vec![Complex::ZERO; c_lent.len()];
     c_lent.mul(&cx, &cy, &mut c_out_l, &mut c_scr);
 
-    let s_shape = Shape::Span { len: cx.len() + cy.len() };
     let mut s_tw = vec![Complex::new(f64::NAN, f64::NAN); SpectrumPlan::table_len(s_shape).unwrap()];
-    let s_lent = SpectrumPlan::new_in(s_shape, &mut s_tw, &t).unwrap();
-    let (s0, s1) = s_store.split_at_mut(s_lent.spectrum_len());
-    let mut sp = s_lent.forward(&cx, s0);
-    sp.mul_assign(&s_lent.forward(&cy, s1));
-    let mut s_out_l = vec![Complex::ZERO; s_lent.len()];
-    s_lent.invert(sp, &mut s_out_l);
+    let s_out_l = run_spec(&SpectrumPlan::new_in(s_shape, &mut s_tw, &t).unwrap());
 
     assert_eq!(CACHE_FETCHES.with(|f| f.get()), 0, "lent plans touched the global cache");
     assert_eq!(p_out_l, p_out_c);
     assert_eq!(c_out_l, c_out_c);
     assert_eq!(s_out_l, s_out_c);
 
-    // Also verify SliceFftTwiddles matches DynFftTwiddles across all sizes.
-    for n in all_test_sizes(256) {
+    for n in test_sizes(256, 0) {
         let mut buf = vec![Complex::ZERO; crate::size::fft_table_points(n)];
         let lent = SliceFftTwiddles::build(n, &mut buf);
         let cached = dyn_fft_table(n);
@@ -705,17 +580,15 @@ fn test_lent_tables_leave_cache_alone() {
     }
 }
 
-// Every sub-table of `tw` (for `n` points) starts on a 64-byte boundary.
 fn assert_tables_aligned(tw: &impl crate::twiddles::Tables, n: usize, what: &str) {
     let (outer, _) = crate::twiddles::stages(n);
-    let stages = outer.into_iter().filter(|&(radix, _)| radix != 0).map(|(radix, len)| tw.stage(radix, len));
+    let stages = outer.into_iter().filter(|&(radix, _, _)| radix != 0).map(|(radix, len, _)| tw.stage(radix, len));
     for table in [tw.top_rad2(), tw.core_even()].into_iter().chain(stages) {
         assert!(table.is_empty() || (table.as_ptr() as usize).is_multiple_of(64), "{what} tables of {n} points off a 64-byte boundary");
     }
 }
 
-// The index of a 64-byte boundary in `v`, from which offsets reach every start a caller can lend.
-fn boundary<T>(v: &[T]) -> usize {
+pub(crate) fn boundary<T>(v: &[T]) -> usize {
     (v.as_ptr() as usize).wrapping_neg() % 64 / core::mem::size_of::<T>()
 }
 
@@ -725,14 +598,12 @@ fn test_buffers_align_wherever_they_start() {
     use crate::twiddles::{dyn_product_tables, ProductLent};
     let t = Tuning::default();
 
-    // Tables, lent from every start (and at 8 bytes off 16, through `u64` words) and cached.
-    for n in all_test_sizes(1 << 12).into_iter().chain([3 << 13, 45 << 10, 1 << 16]) {
+    for n in test_sizes(1 << 12, 0).into_iter().chain([3 << 13, 45 << 10, 1 << 16]) {
         let need = crate::size::fft_table_points(n);
         let mut words = vec![0u64; 2 * need + 16];
         let at = boundary(&words);
         for off in 0..8 {
-            let buf = &mut as_complex_mut(&mut words[at + off..])[..need];
-            let lent = SliceFftTwiddles::build(n, buf);
+            let lent = SliceFftTwiddles::build(n, &mut as_complex_mut(&mut words[at + off..])[..need]);
             if off % 2 == 0 {
                 assert_tables_aligned(&lent, n, "lent");
             }
@@ -754,7 +625,6 @@ fn test_buffers_align_wherever_they_start() {
         assert_eq!(rec.as_ptr() as usize % 64, 0, "cached recombine roots off a 64-byte boundary");
     }
 
-    // Every start of exactly `*_len` buffers computes the same bits.
     let (a, b) = (limbs(300, 1), limbs(301, 2));
     let want = schoolbook(&a, &b);
     let need = (Product::table_len(a.len(), b.len(), &t).unwrap(), Product::new(a.len(), b.len(), &t).unwrap().scratch_len());
@@ -789,38 +659,39 @@ fn test_buffers_align_wherever_they_start() {
 
     let plan = SpectrumPlan::new(Shape::Span { len: cx.len() + cy.len() }, &t).unwrap();
     let w = plan.spectrum_len();
-    let mut want = vec![Complex::ZERO; plan.len()];
-    let (mut s0, mut s1) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
-    let mut sp = plan.forward(&cx, &mut s0);
-    sp.mul_assign(&plan.forward(&cy, &mut s1));
-    plan.invert(sp, &mut want);
-    let mut store = vec![Complex::ZERO; 2 * w + 8];
-    let at = boundary(&store);
-    for off in 0..4 {
-        let (s0, s1) = store[at + off..at + off + 2 * w].split_at_mut(w);
+    let run_sp = |store: &mut [Complex]| {
+        let (s0, s1) = store.split_at_mut(w);
         let mut sp = plan.forward(&cx, s0);
         sp.mul_assign(&plan.forward(&cy, s1));
         let mut out = vec![Complex::ZERO; plan.len()];
         plan.invert(sp, &mut out);
-        assert_eq!(out, want, "spectra at +{off} points");
+        out
+    };
+    let want = run_sp(&mut vec![Complex::ZERO; 2 * w]);
+    let mut store = vec![Complex::ZERO; 2 * w + 8];
+    let at = boundary(&store);
+    for off in 0..4 {
+        assert_eq!(run_sp(&mut store[at + off..at + off + 2 * w]), want, "spectra at +{off} points");
     }
 }
 
 #[test]
 fn test_plans_are_within_their_linear_bounds() {
     let t = Tuning::default();
-    assert_eq!(Product::TABLE_SLOPE % 2, 0);
-    assert_eq!(Product::SCRATCH_SLOPE % 2, 0);
-    assert_eq!(Convolution::TABLE_SLOPE % 2, 0);
-    assert_eq!(Convolution::SCRATCH_SLOPE % 2, 0);
-    assert_eq!(SpectrumPlan::TABLE_SLOPE % 2, 0);
-    assert_eq!(SpectrumPlan::SPECTRUM_SLOPE % 2, 0);
+    for slope in [
+        Product::TABLE_SLOPE,
+        Product::SCRATCH_SLOPE,
+        Convolution::TABLE_SLOPE,
+        Convolution::SCRATCH_SLOPE,
+        SpectrumPlan::TABLE_SLOPE,
+        SpectrumPlan::SPECTRUM_SLOPE,
+    ] {
+        assert_eq!(slope % 2, 0);
+    }
 
-    let mut points = vec![0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-    for s in all_test_sizes(1 << 16) {
-        points.push(s.saturating_sub(1));
-        points.push(s);
-        points.push(s + 1);
+    let mut points: Vec<usize> = (0..=16).collect();
+    for s in test_sizes(1 << 16, 0) {
+        points.extend([s.saturating_sub(1), s, s + 1]);
     }
     for &l in &points {
         // Product with a + b == l (split roughly in half when l >= 2).

@@ -90,29 +90,20 @@ pub enum Shape {
 
 // Validate `shape` and return `(transform_size, output_len)` (both `0` for an empty linear shape).
 pub(crate) fn plan_shape(shape: Shape) -> Result<(usize, usize), FftError> {
-    match shape {
-        Shape::Linear { a, b } => {
-            if a == 0 || b == 0 {
-                return Ok((0, 0));
-            }
-            let len = a.checked_add(b).map(|s| s - 1).ok_or(FftError::TooLarge { len: usize::MAX })?;
-            let size = find_fft_size(len).ok_or(FftError::TooLarge { len })?;
-            Ok((size, len))
-        }
-        Shape::Span { len } => {
-            if len == 0 {
-                return Ok((0, 0));
-            }
-            let size = find_fft_size(len).ok_or(FftError::TooLarge { len })?;
-            Ok((size, len))
-        }
-        Shape::Cyclic { n } => {
-            if size_parts(n).is_some() { Ok((n, n)) } else { Err(FftError::NotASize { n }) }
-        }
+    let len = match shape {
+        Shape::Linear { a, b } if a == 0 || b == 0 => 0,
+        Shape::Linear { a, b } => a.checked_add(b).map(|s| s - 1).ok_or(FftError::TooLarge { len: usize::MAX })?,
+        Shape::Span { len } => len,
+        Shape::Cyclic { n } => return if size_parts(n).is_some() { Ok((n, n)) } else { Err(FftError::NotASize { n }) },
+    };
+    if len == 0 {
+        return Ok((0, 0));
     }
+    Ok((find_fft_size(len).ok_or(FftError::TooLarge { len })?, len))
 }
 
 // Valid transform size's `(odd_part_index, twos)`, or `None`.
+#[inline(always)]
 pub(crate) const fn size_parts(size: usize) -> Option<(usize, usize)> {
     if size == 0 {
         return None;
@@ -129,28 +120,28 @@ pub(crate) const fn size_parts(size: usize) -> Option<(usize, usize)> {
     None
 }
 
+// Least `(odd << twos, twos)` with `odd << twos >= target` (requires `odd >= 1`, `target >= 1`).
+#[inline(always)]
+pub(crate) const fn next_part_size(target: usize, odd: usize) -> Option<(usize, u32)> {
+    let twos = usize::BITS - target.div_ceil(odd).saturating_sub(1).leading_zeros();
+    if twos <= odd.leading_zeros() { Some((odd << twos, twos)) } else { None }
+}
+
 /// The least supported complex transform size `o * 2^k >= min` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}` (1
 /// when `min == 0`). `None` only on `usize` overflow.
 pub const fn find_fft_size(min: usize) -> Option<usize> {
     let target = if min == 0 { 1 } else { min };
-    let mut best: Option<usize> = None;
+    let mut best = usize::MAX;
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
-        let odd = FFT_ODD_PARTS[part];
-        let need = target.div_ceil(odd);
-        let twos = if need <= 1 { 0 } else { usize::BITS - (need - 1).leading_zeros() };
-        let size = match 1usize.checked_shl(twos) {
-            Some(two) => odd.checked_mul(two),
-            None => None,
-        };
-        best = match (best, size) {
-            (Some(held), Some(s)) if s < held => Some(s),
-            (None, s) => s,
-            _ => best,
-        };
+        if let Some((size, _)) = next_part_size(target, FFT_ODD_PARTS[part]) {
+            if size < best {
+                best = size;
+            }
+        }
         part += 1;
     }
-    best
+    if best == usize::MAX { None } else { Some(best) }
 }
 
 /// The least 16-bit digit transform size `4 * o * 2^a >= min_digits` (so its half-length packed
@@ -180,6 +171,9 @@ pub(crate) const fn fft_table_points(n: usize) -> usize {
 // `u64` words of lent twiddle tables for `Product` (`digits = 2 * m`): complex tables for `m`
 // points, then the recombine roots on a boundary of their own, all from an aligned start.
 pub(crate) const fn product_table_words(digits: usize) -> Option<usize> {
+    if digits == 0 {
+        return Some(0);
+    }
     let m = digits / 2;
     let Some(points) = fft_table_points(m).checked_add(ALIGN_POINTS + recombine_tw_len(m)) else {
         return None;
@@ -251,14 +245,11 @@ const _: () = {
     while part < FFT_ODD_PARTS.len() {
         let odd = FFT_ODD_PARTS[part];
         let mut twos = 0u32;
-        while twos < usize::BITS {
-            if let Some(two) = 1usize.checked_shl(twos) {
-                if let Some(size) = odd.checked_mul(two) {
-                    assert!(check_bounds_at(size), "bound broken at size");
-                    if size < usize::MAX {
-                        assert!(check_bounds_at(size + 1), "bound broken past size");
-                    }
-                }
+        while twos <= odd.leading_zeros() {
+            let size = odd << twos;
+            assert!(check_bounds_at(size), "bound broken at size");
+            if size < usize::MAX {
+                assert!(check_bounds_at(size + 1), "bound broken past size");
             }
             twos += 1;
         }

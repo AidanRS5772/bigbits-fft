@@ -1,6 +1,6 @@
 //! Complex linear and cyclic convolutions over `Complex` sequences.
 
-use super::simd::{align_points, by_arch, cmul, csqr, Complex, Lanes};
+use super::simd::{align_slice, by_arch, cmul, csqr, Complex, Lanes};
 use super::size::{
     complex_scratch_points, fft_table_points, find_fft_size, plan_shape, FftError, Shape, COMPLEX_SCRATCH_LINE,
     COMPLEX_TABLE_LINE,
@@ -9,9 +9,9 @@ use super::transform::transform;
 use super::twiddles::{with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
 use super::Tuning;
 
-// Pointwise `a[i] *= b[i]` (`!SQR`) or `a[i] = a[i]^2` (`SQR`), optionally `* scale` (`SCALE`).
+// Pointwise `a[i] = (a[i] * b[i]) * scale` (`!SQR`) or `a[i] = a[i]^2 * scale` (`SQR`).
 #[inline(always)]
-unsafe fn pointwise_on<V: Lanes, const SCALE: bool, const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) {
+unsafe fn pointwise_on<V: Lanes, const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) {
     let len = a.len();
     debug_assert!(SQR || b.len() >= len);
     let whole = len - len % V::N;
@@ -21,8 +21,7 @@ unsafe fn pointwise_on<V: Lanes, const SCALE: bool, const SQR: bool>(a: &mut [Co
     while i < whole {
         let x = V::load_complex(ap.add(i));
         let p = if SQR { csqr(x) } else { cmul(x, V::load_complex(bp.add(i))) };
-        let (re, im) = if SCALE { (p.0.vmul(sv), p.1.vmul(sv)) } else { p };
-        V::store_complex(ap.add(i), re, im);
+        V::store_complex(ap.add(i), p.0.vmul(sv), p.1.vmul(sv));
         i += V::N;
     }
     while i < len {
@@ -33,16 +32,15 @@ unsafe fn pointwise_on<V: Lanes, const SCALE: bool, const SQR: bool>(a: &mut [Co
         } else {
             x * *bp.add(i)
         };
-        *ap.add(i) = if SCALE { p.scale(scale) } else { p };
+        *ap.add(i) = p.scale(scale);
         i += 1;
     }
 }
 
-by_arch!(pub(crate) fn pointwise_run<const SCALE: bool, const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) => pointwise_on);
+by_arch!(fn pointwise_run<const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) => pointwise_on);
 
-// Load `src` into `dst`, zero-padding the tail.
 #[inline(always)]
-pub(crate) fn load_complex_padded(src: &[Complex], dst: &mut [Complex]) {
+fn load_complex_padded(src: &[Complex], dst: &mut [Complex]) {
     debug_assert!(src.len() <= dst.len());
     dst[..src.len()].copy_from_slice(src);
     dst[src.len()..].fill(Complex::ZERO);
@@ -85,9 +83,9 @@ fn convolve_raw(
             let s = &mut scratch[..n];
             load_complex_padded(b, s);
             transform::<FftForward>(s, tw, tuning);
-            pointwise_run::<true, false>(res, s, 1.0 / n as f64);
+            pointwise_run::<false>(res, s, 1.0 / n as f64);
         }
-        None => pointwise_run::<true, true>(res, &[], 1.0 / n as f64),
+        None => pointwise_run::<true>(res, &[], 1.0 / n as f64),
     }
     transform::<FftBackward>(res, tw, tuning);
 }
@@ -222,7 +220,7 @@ impl<'t> Convolution<'t> {
             return;
         }
         let n = self.size;
-        let scratch = align_points(scratch);
+        let scratch = align_slice(scratch);
         with_tables!(self.lent, n, |tw| {
             if self.len == n {
                 convolve_raw(x, y, out, tw, &mut scratch[..n], &self.tuning);

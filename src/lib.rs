@@ -66,10 +66,6 @@ macro_rules! tuning {
     (@set usize, $v:expr) => { $v };
     (@set u32, $v:expr) => { $v.map(|v| v.min(u32::MAX as usize) as u32) };
     (@set Option<usize>, $v:expr) => { Some($v) };
-    (@fmt usize, $v:expr, $f:expr) => {
-        if $v == usize::MAX { $f.write_str("usize::MAX") } else { write!($f, "{}", $v) }
-    };
-    (@fmt u32, $v:expr, $f:expr) => { write!($f, "{}", $v) };
     (@fmt Option<usize>, $v:expr, $f:expr) => {
         match $v {
             Some(usize::MAX) => $f.write_str("Some(usize::MAX)"),
@@ -77,6 +73,7 @@ macro_rules! tuning {
             None => $f.write_str("None"),
         }
     };
+    (@fmt $t:ident, $v:expr, $f:expr) => { write!($f, "{}", $v) };
     (
         pub { $( $(#[$doc:meta])* $field:ident, $with:ident: $ty:ident $(<$arg:ident>)? = |$v:ident| $fix:expr; )* }
         crate { $( $(#[$cdoc:meta])* $cfield:ident, $cwith:ident: $cty:ident $(<$carg:ident>)? = |$cv:ident| $cfix:expr; )* }
@@ -121,6 +118,7 @@ macro_rules! tuning {
             )*
             $(
                 $(#[$cdoc])*
+                #[cfg(all(test, feature = "std"))]
                 #[inline]
                 #[must_use]
                 pub(crate) const fn $cwith(mut self, $cv: $cty $(<$carg>)?) -> Self {
@@ -165,17 +163,8 @@ macro_rules! tuning {
         /// Prints as the Rust calls that construct it: its base preset followed by changed setters.
         impl core::fmt::Debug for Tuning {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                let mut from: Option<(usize, Tuning, usize)> = None;
-                for &(threads, row) in preset::PRESETS {
-                    if true $(&& row.$cfield == self.$cfield)* {
-                        let changes = 0 $(+ (row.$field != self.$field) as usize)*;
-                        if from.is_none_or(|(.., least)| changes < least) {
-                            from = Some((threads, row, changes));
-                        }
-                    }
-                }
-                let (threads, base) = from.map_or((1, Tuning::preset(1)), |(threads, row, _)| (threads, row));
-                write!(f, "Tuning::preset({threads})")?;
+                let base = preset::PRESET;
+                f.write_str("Tuning::preset(1)")?;
                 $(
                     if self.$field != base.$field {
                         write!(f, ".{}(", stringify!($with))?;
@@ -183,14 +172,12 @@ macro_rules! tuning {
                         f.write_str(")")?;
                     }
                 )*
-                if from.is_none() {
-                    $(
-                        if self.$cfield != base.$cfield {
-                            write!(f, " {}=", stringify!($cfield))?;
-                            tuning!(@fmt $cty $(<$carg>)?, self.$cfield, f)?;
-                        }
-                    )*
-                }
+                $(
+                    if self.$cfield != base.$cfield {
+                        write!(f, " {}=", stringify!($cfield))?;
+                        tuning!(@fmt $cty $(<$carg>)?, self.$cfield, f)?;
+                    }
+                )*
                 Ok(())
             }
         }
@@ -212,7 +199,7 @@ tuning! {
     }
     crate {
         /// Points per run in `Spectrum::mul_add_shifted`'s stack twist table (power of two, 16 to 1,024).
-        twist_run, with_twist_run: usize = |v| 1 << (usize::BITS - 1 - within(v, 16, 1024).leading_zeros());
+        twist_run, with_twist_run: usize = |v| 1 << within(v, 16, 1024).ilog2();
         /// Runs ahead prefetched during tiled bit-reversal reordering (0 to 64).
         tile_ahead, with_tile_ahead: usize = |v| within(v, 0, 64);
         /// Buffer size in bytes from which tiled bit-reversal issues prefetch hints. `None`: never.
@@ -231,24 +218,7 @@ impl Tuning {
     /// This target's preset for `threads` threads (mirrors `bigbits-ntt::Tuning::preset`; pass 1 is
     /// single-threaded, so all thread counts currently return the single-thread preset).
     pub const fn preset(threads: usize) -> Tuning {
-        let rows = preset::PRESETS;
-        let (mut best, mut at) = (rows[0].1, 1);
-        while at < rows.len() {
-            if rows[at].0 <= threads {
-                best = rows[at].1;
-            }
-            at += 1;
-        }
-        best
+        let _ = threads;
+        preset::PRESET
     }
-
-    pub(crate) const FLOOR: Tuning = Tuning {
-        leaf_log: 4,
-        prefetch_from: None,
-        prefetch_ahead: 0,
-        line: 8,
-        twist_run: 16,
-        tile_ahead: 0,
-        tile_ask_from: None,
-    };
 }

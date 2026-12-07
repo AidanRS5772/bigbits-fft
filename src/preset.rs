@@ -1,20 +1,15 @@
-//! Target presets for [`Tuning`](crate::Tuning): `(threads, tuning)` rows.
+//! Target preset for [`Tuning`](crate::Tuning).
 
 use crate::Tuning;
 
-const BASE: Tuning = Tuning::FLOOR
-    .with_leaf_log(if cfg!(target_arch = "aarch64") { 11 } else { 10 })
-    .with_line(if cfg!(target_arch = "aarch64") { 128 } else { 64 })
-    .with_twist_run(256);
+const HAS_PREFETCH: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 
-pub(crate) const PRESETS: &[(usize, Tuning)] = &[(
-    1,
-    if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
-        BASE.with_prefetch_from(Some(1 << 16))
-            .with_prefetch_ahead(64)
-            .with_tile_ahead(8)
-            .with_tile_ask_from(Some(8 << 20))
-    } else {
-        BASE
-    },
-)];
+pub(crate) const PRESET: Tuning = Tuning {
+    leaf_log: if cfg!(target_arch = "aarch64") { 11 } else { 10 },
+    prefetch_from: if HAS_PREFETCH { Some(1 << 16) } else { None },
+    prefetch_ahead: if HAS_PREFETCH { 64 } else { 0 },
+    line: if cfg!(target_arch = "aarch64") { 128 } else { 64 },
+    twist_run: 256,
+    tile_ahead: if HAS_PREFETCH { 8 } else { 0 },
+    tile_ask_from: if HAS_PREFETCH { Some(8 << 20) } else { None },
+};

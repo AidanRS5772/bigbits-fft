@@ -2,10 +2,11 @@
 //! tables, plus the bit-reversed recombine roots for `Product`. Backward is forward's conjugate
 //! transpose on the same roots, so there is no inverse table.
 
-use super::simd::{align_points, align_words, as_complex_mut, by_arch, root_dd, two_sum_v, Complex, Dd, DdC, Lanes, ALIGN};
-use super::size::{fft_table_points, product_table_words, recombine_tw_len, FFT_ODD_PARTS};
-#[cfg(feature = "std")]
-use super::size::size_parts;
+use core::f64::consts::FRAC_1_SQRT_2;
+use core::mem::MaybeUninit;
+
+use super::simd::{align_slice, as_complex_mut, by_arch, root_dd_on, two_sum_v, Complex, Dd, DdC, Lanes, ALIGN};
+use super::size::{fft_table_points, product_table_words, recombine_tw_len, size_parts, FFT_ODD_PARTS};
 use super::transform::{fft_radix, turned_bits};
 #[cfg(feature = "std")]
 use std::sync::{Arc, RwLock};
@@ -81,72 +82,80 @@ const ODD_STAGES: [[(usize, usize, usize); MAX_STAGES]; FFT_ODD_PARTS.len()] = {
 
 // Extract outer odd stages `(radix, len, leg)` (outermost first) and power-of-two core length.
 #[inline(always)]
-pub(crate) fn stages_with_legs(n: usize) -> ([(usize, usize, usize); MAX_STAGES], usize) {
+pub(crate) fn stages(n: usize) -> ([(usize, usize, usize); MAX_STAGES], usize) {
     if n <= 1 {
         return ([(0, 0, 0); MAX_STAGES], n);
     }
-    let twos = n.trailing_zeros();
-    let core = 1usize << twos;
-    let odd = n >> twos;
-    let mut part = 0;
-    while part < FFT_ODD_PARTS.len() {
-        if FFT_ODD_PARTS[part] == odd {
-            let row = ODD_STAGES[part];
-            let mut outer = [(0, 0, 0); MAX_STAGES];
-            let mut i = 0;
-            while i < MAX_STAGES {
-                let (r, lm, gm) = row[i];
-                outer[i] = (r, lm << twos, gm << twos);
-                i += 1;
-            }
-            return (outer, core);
-        }
-        part += 1;
-    }
-    unreachable!("a transform size is an odd part in `FFT_ODD_PARTS` times a power of two")
-}
-
-// Extract outer odd stages `(radix, len)` (outermost first) and power-of-two core length.
-#[inline(always)]
-pub(crate) fn stages(n: usize) -> ([(usize, usize); MAX_STAGES], usize) {
-    let (raw, core) = stages_with_legs(n);
-    let mut outer = [(0, 0); MAX_STAGES];
+    let Some((part, twos)) = size_parts(n) else {
+        unreachable!("a transform size is an odd part in `FFT_ODD_PARTS` times a power of two")
+    };
+    let row = ODD_STAGES[part];
+    let mut outer = [(0, 0, 0); MAX_STAGES];
     let mut i = 0;
     while i < MAX_STAGES {
-        outer[i] = (raw[i].0, raw[i].1);
+        let (r, lm, gm) = row[i];
+        outer[i] = (r, lm << twos, gm << twos);
         i += 1;
     }
-    (outer, core)
+    (outer, 1usize << twos)
 }
 
-#[inline(always)]
-fn stage_tw_len(radix: usize, len: usize) -> usize {
-    (radix - 1) * (len / radix)
-}
-
-// Near-correctly-rounded root tables.
-//
-// Every entry is `round(anchor * base)`: the compensated complex product of two double-double roots,
-// each a product of oracle roots (`fill_blocks_on`: at most 13 in all), rounded once to `Complex`.
-// The double-double value is within `13 (2^-90 + 2^-101) + 2^-103 < 2^-86` of the exact root, so
-// each part is within 1/2 ulp (at most `2^-54`) plus `2^-86`. `bound.rs` charges every table
-// twiddle `beta`, with `2^-83`.
-// All arithmetic is IEEE-754 `+ - * /` or error-free (`Lanes::two_prod`), so every backend builds
-// the same bits.
+// Near-correctly-rounded root tables: compensated DD products (<= 13 oracle roots -> < 2^-86
+// error; `bound.rs` charges `beta` with `2^-83`). Error-free transforms keep bits identical across backends.
 pub(crate) const ANCHOR_BLOCK: usize = 64;
 const ORACLE_LEVELS: usize = 6;
 
-/// Double-double `w_n^e` for every `e < n < 64^6` from base-64 digit tables: `digits[l][d] =
-/// w_n^(d 64^l)` (one `root_dd` and 63 double-double products a level, absolute error below
-/// `2^-93`), multiplied over at most six digits (below `2^-90`).
-pub(crate) struct RootOracle {
+// Base-64 DD digit tables for `w_n^e` (`e < n < 64^6`; error < 2^-90).
+struct RootOracle {
     n: usize,
     levels: usize,
-    digits: [[DdC; ANCHOR_BLOCK]; ORACLE_LEVELS],
+    digits: [[MaybeUninit<DdC>; ANCHOR_BLOCK]; ORACLE_LEVELS],
 }
 
+// Fill `dst[k] = seed * g^k` (`k < dst.len()`) by binary doubling.
+#[inline(always)]
+pub(crate) unsafe fn fill_dd_powers_on<V: Lanes>(dst: &mut [MaybeUninit<DdC>], seed: DdC, mut g: DdC) {
+    let need = dst.len();
+    dst[0].write(seed);
+    let mut s = 1;
+    while s < need {
+        let lim = s.min(need - s);
+        let mut i = 0;
+        while i < lim {
+            dst[s + i].write(dst[i].assume_init().mul_on::<V>(g));
+            i += 1;
+        }
+        s *= 2;
+        if s < need {
+            g = g.mul_on::<V>(g);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn fill_oracle_digits_on<V: Lanes>(
+    n: usize,
+    levels: usize,
+    digits: &mut [[MaybeUninit<DdC>; ANCHOR_BLOCK]; ORACLE_LEVELS],
+) {
+    let mut weight = 1usize;
+    for row in digits.iter_mut().take(levels) {
+        let need = n.div_ceil(weight).min(ANCHOR_BLOCK);
+        if need > 1 {
+            fill_dd_powers_on::<V>(&mut row[..need], DdC::ONE, root_dd_on::<V>(weight, n));
+        } else {
+            row[0].write(DdC::ONE);
+        }
+        weight = weight.saturating_mul(ANCHOR_BLOCK);
+    }
+}
+
+by_arch!(
+    fn fill_oracle_digits<>(n: usize, levels: usize, digits: &mut [[MaybeUninit<DdC>; ANCHOR_BLOCK]; ORACLE_LEVELS]) => fill_oracle_digits_on
+);
+
 impl RootOracle {
-    pub(crate) fn new(n: usize) -> Self {
+    fn init(slot: &mut MaybeUninit<Self>, n: usize) -> &Self {
         assert!(n >= 1);
         let (mut levels, mut span) = (1usize, ANCHOR_BLOCK as u128);
         while span < n as u128 {
@@ -154,62 +163,46 @@ impl RootOracle {
             span *= ANCHOR_BLOCK as u128;
         }
         assert!(levels <= ORACLE_LEVELS, "no table has {n} points");
-        // Row `j` holds `w_n^(d 64^j)` for the digits `d` that `e < n` uses. By doubling,
-        // `row[s + i] = row[i] g_s` with `g_s = w^s` squared up from `g_1 = root_dd`: `row[d]` is
-        // within `d (eps_w + eps_mul) + 6 eps_mul` (`eps_w = 2^-100`, `eps_mul = 2^-101`), as a
-        // chain of `d` products would be, with independent products in each round.
-        let mut digits = [[DdC::ONE; ANCHOR_BLOCK]; ORACLE_LEVELS];
-        let mut weight = 1usize;
-        for row in digits.iter_mut().take(levels) {
-            let need = n.div_ceil(weight).min(ANCHOR_BLOCK);
-            let (mut s, mut g) = (1, root_dd(weight, n));
-            while s < need {
-                for i in 0..s.min(need - s) {
-                    row[s + i] = row[i].mul(g);
-                }
-                (s, g) = (2 * s, g.mul(g));
-            }
-            weight = weight.saturating_mul(ANCHOR_BLOCK);
+        // SAFETY: `n`, `levels`, and `digits[..levels][..need]` are initialized before returning `&Self`.
+        unsafe {
+            let p = slot.as_mut_ptr();
+            (&raw mut (*p).n).write(n);
+            (&raw mut (*p).levels).write(levels);
+            fill_oracle_digits(n, levels, &mut (*p).digits);
+            slot.assume_init_ref()
         }
-        RootOracle { n, levels, digits }
     }
 
-    // `w_n^e` for `e < n`.
-    fn root(&self, mut e: usize) -> DdC {
-        debug_assert!(e < self.n);
+    // `w_order^e` for `order | self.n`.
+    #[inline(always)]
+    unsafe fn root_of_on<V: Lanes>(&self, e: usize, order: usize) -> DdC {
+        debug_assert!(order > 0 && self.n.is_multiple_of(order));
+        let mut idx = (e % order) * (self.n / order);
         let mut acc: Option<DdC> = None;
         for row in &self.digits[..self.levels] {
-            let d = e % ANCHOR_BLOCK;
-            e /= ANCHOR_BLOCK;
+            let d = idx % ANCHOR_BLOCK;
+            idx /= ANCHOR_BLOCK;
             if d != 0 {
-                acc = Some(acc.map_or(row[d], |a| a.mul(row[d])));
+                let rd = row[d].assume_init();
+                acc = Some(match acc {
+                    None => rd,
+                    Some(a) => a.mul_on::<V>(rd),
+                });
             }
         }
         acc.unwrap_or(DdC::ONE)
     }
-
-    // `w_order^e` for an `order` dividing `n`.
-    pub(crate) fn root_of(&self, e: usize, order: usize) -> DdC {
-        debug_assert!(order > 0 && self.n.is_multiple_of(order));
-        self.root((e % order) * (self.n / order))
-    }
 }
 
-// `a * (hi[i] + lo[i])` for `V::N` points, as main parts and tails `((re, re_tail), (im, im_tail))`:
-// the main parts are `fl` of exact `two_prod` sums (`two_sum`), the tails carry those sums' errors
-// and the rounded cross terms (all but `lo * lo`).
+// `a * (b_hi + b_lo)` for `V::N` deinterleaved lanes -> `((re, re_tail), (im, im_tail))`.
 #[inline(always)]
-unsafe fn dd_product_parts<V: Lanes>(hi: *const Complex, lo: *const Complex, a: DdC) -> ((V, V), (V, V)) {
-    let (bhr, bhi) = V::load_complex(hi);
-    let (blr, bli) = V::load_complex(lo);
+unsafe fn dd_product_parts_v<V: Lanes>(bhr: V, bhi: V, blr: V, bli: V, a: DdC) -> ((V, V), (V, V)) {
     let (ahr, alr, ahi, ali) = (V::splat(a.re.hi), V::splat(a.re.lo), V::splat(a.im.hi), V::splat(a.im.lo));
-    // re = b.re a.re - b.im a.im
     let (p1, e1) = V::two_prod(bhr, ahr);
     let (p2, e2) = V::two_prod(bhi, ahi);
     let (s, es) = two_sum_v(p1, p2.vneg());
     let cross = bhr.vmul(alr).vadd(blr.vmul(ahr)).vsub(bhi.vmul(ali).vadd(bli.vmul(ahi)));
     let re_tail = es.vadd(e1.vsub(e2)).vadd(cross);
-    // im = b.re a.im + b.im a.re
     let (p3, e3) = V::two_prod(bhr, ahi);
     let (p4, e4) = V::two_prod(bhi, ahr);
     let (t, et) = two_sum_v(p3, p4);
@@ -218,113 +211,205 @@ unsafe fn dd_product_parts<V: Lanes>(hi: *const Complex, lo: *const Complex, a: 
     ((s, re_tail), (t, im_tail))
 }
 
-// `dst[i] = round(a * (hi[i] + lo[i]))` for `V::N` points: a compensated complex product of
-// double-doubles, rounded once.
 #[inline(always)]
-unsafe fn round_products_lanes<V: Lanes>(hi: *const Complex, lo: *const Complex, a: DdC, dst: *mut Complex) {
-    let ((s, re_tail), (t, im_tail)) = dd_product_parts::<V>(hi, lo, a);
-    V::store_complex(dst, s.vadd(re_tail), t.vadd(im_tail));
+unsafe fn mul_dd_lanes<V: Lanes, const KEEP_LO: bool>(
+    hi: *const Complex,
+    lo: *const Complex,
+    a: DdC,
+    dst_hi: *mut Complex,
+    dst_lo: *mut Complex,
+) {
+    let (bhr, bhi) = V::load_complex(hi);
+    let (blr, bli) = V::load_complex(lo);
+    let ((s, re_tail), (t, im_tail)) = dd_product_parts_v(bhr, bhi, blr, bli, a);
+    if KEEP_LO {
+        let (re, re_lo) = two_sum_v(s, re_tail);
+        let (im, im_lo) = two_sum_v(t, im_tail);
+        V::store_complex(dst_hi, re, im);
+        V::store_complex(dst_lo, re_lo, im_lo);
+    } else {
+        V::store_complex(dst_hi, s.vadd(re_tail), t.vadd(im_tail));
+    }
 }
 
-// `(dst_hi, dst_lo)[i] = a * (hi[i] + lo[i])` for `V::N` points, as double-doubles.
-#[inline(always)]
-unsafe fn dd_products_lanes<V: Lanes>(hi: *const Complex, lo: *const Complex, a: DdC, dst_hi: *mut Complex, dst_lo: *mut Complex) {
-    let ((s, re_tail), (t, im_tail)) = dd_product_parts::<V>(hi, lo, a);
-    let (re, re_lo) = two_sum_v(s, re_tail);
-    let (im, im_lo) = two_sum_v(t, im_tail);
-    V::store_complex(dst_hi, re, im);
-    V::store_complex(dst_lo, re_lo, im_lo);
-}
-
-// `(dst_hi, dst_lo)[i] = a * (hi[i] + lo[i])` for `i < n`, as double-doubles.
 #[inline(always)]
 pub(crate) unsafe fn dd_products_on<V: Lanes>(n: usize, (hi, lo): (*const Complex, *const Complex), a: DdC, (dh, dl): (*mut Complex, *mut Complex)) {
     let whole = n - n % V::N;
     let mut i = 0;
     while i < whole {
-        dd_products_lanes::<V>(hi.add(i), lo.add(i), a, dh.add(i), dl.add(i));
+        mul_dd_lanes::<V, true>(hi.add(i), lo.add(i), a, dh.add(i), dl.add(i));
         i += V::N;
     }
     while i < n {
-        dd_products_lanes::<f64>(hi.add(i), lo.add(i), a, dh.add(i), dl.add(i));
+        mul_dd_lanes::<f64, true>(hi.add(i), lo.add(i), a, dh.add(i), dl.add(i));
         i += 1;
     }
 }
 
-// Double-double roots `(hi, lo)[..head]` by doubling from `1`: `[s, 2s)` is `[0, s)` times
-// `root(s)`, so entry `i` is a product of one oracle root per set bit of `i` (at most 6).
 #[inline(always)]
-unsafe fn double_roots_on<V: Lanes>(head: usize, (hi, lo): (&mut [Complex; ANCHOR_BLOCK], &mut [Complex; ANCHOR_BLOCK]), root: impl Fn(usize) -> DdC) {
-    debug_assert!(head <= ANCHOR_BLOCK);
-    (hi[0], lo[0]) = (Complex::ONE, Complex::ZERO);
+pub(crate) unsafe fn round_products_raw_on<V: Lanes>(
+    hi: *const Complex,
+    lo: *const Complex,
+    a: DdC,
+    dst: *mut Complex,
+    len: usize,
+) {
+    let whole = len - len % V::N;
+    let mut i = 0;
+    while i < whole {
+        mul_dd_lanes::<V, false>(hi.add(i), lo.add(i), a, dst.add(i), dst.add(i));
+        i += V::N;
+    }
+    while i < len {
+        mul_dd_lanes::<f64, false>(hi.add(i), lo.add(i), a, dst.add(i), dst.add(i));
+        i += 1;
+    }
+}
+
+// Fill DD roots `(hi, lo)[..head]` by doubling from `1` (`!TURNED`: `step = param`; `TURNED`: bit-reversed `s << param`).
+#[inline(always)]
+unsafe fn double_roots_ptr_on<V: Lanes, const TURNED: bool>(
+    head: usize,
+    hi: *mut Complex,
+    lo: *mut Complex,
+    oracle: &RootOracle,
+    order: usize,
+    param: u128,
+) {
+    debug_assert!((1..=ANCHOR_BLOCK).contains(&head));
+    *hi = Complex::ONE;
+    *lo = Complex::ZERO;
     let mut s = 1;
     while s < head {
-        let (h0, h1) = hi.split_at_mut(s);
-        let (l0, l1) = lo.split_at_mut(s);
-        dd_products_on::<V>(s.min(head - s), (h0.as_ptr(), l0.as_ptr()), root(s), (h1.as_mut_ptr(), l1.as_mut_ptr()));
+        let e = if TURNED {
+            turned_bits(s << param as u32, order.trailing_zeros())
+        } else {
+            ((param * s as u128) % order as u128) as usize
+        };
+        dd_products_on::<V>(s.min(head - s), (hi, lo), oracle.root_of_on::<V>(e, order), (hi.add(s), lo.add(s)));
         s *= 2;
     }
 }
 
-// `dst[64 (64 b + c) + r] = round(anchor(b) * steps[c] * bases[r])`: each block of `64^2` points
-// forms its 64 chunk anchors `anchor(b) * steps[c]` as double-doubles, then rounds their products
-// with the bases. Every entry is a product of at most 13 oracle roots.
-#[inline(always)]
-unsafe fn fill_blocks_on<V: Lanes>(bases: &DdRoots, steps: &DdRoots, anchor: impl Fn(usize) -> DdC, dst: &mut [Complex]) {
-    let (mut ahi, mut alo) = ([Complex::ZERO; ANCHOR_BLOCK], [Complex::ZERO; ANCHOR_BLOCK]);
-    for (b, block) in dst.chunks_mut(ANCHOR_BLOCK * ANCHOR_BLOCK).enumerate() {
-        let chunks = block.len().div_ceil(ANCHOR_BLOCK);
-        dd_products_on::<V>(chunks, (steps.0.as_ptr(), steps.1.as_ptr()), anchor(b), (ahi.as_mut_ptr(), alo.as_mut_ptr()));
-        for (c, chunk) in block.chunks_mut(ANCHOR_BLOCK).enumerate() {
-            let a = DdC { re: Dd { hi: ahi[c].re, lo: alo[c].re }, im: Dd { hi: ahi[c].im, lo: alo[c].im } };
-            round_products_on::<V>(&bases.0, &bases.1, a, chunk);
+// Pre-deinterleaved `bases` in each backend's `load_complex` lane order.
+struct SoaBases {
+    hr: [MaybeUninit<f64>; ANCHOR_BLOCK],
+    hi: [MaybeUninit<f64>; ANCHOR_BLOCK],
+    lr: [MaybeUninit<f64>; ANCHOR_BLOCK],
+    li: [MaybeUninit<f64>; ANCHOR_BLOCK],
+}
+
+impl SoaBases {
+    #[inline(always)]
+    unsafe fn init<V: Lanes>(
+        out: &mut MaybeUninit<Self>,
+        bases_hi: *const Complex,
+        bases_lo: *const Complex,
+        len: usize,
+    ) -> &Self {
+        let p = out.as_mut_ptr();
+        let hr = (&raw mut (*p).hr) as *mut f64;
+        let hi = (&raw mut (*p).hi) as *mut f64;
+        let lr = (&raw mut (*p).lr) as *mut f64;
+        let li = (&raw mut (*p).li) as *mut f64;
+        let whole = len - len % V::N;
+        let mut i = 0;
+        while i < whole {
+            let (bhr, bhi) = V::load_complex(bases_hi.add(i));
+            let (blr, bli) = V::load_complex(bases_lo.add(i));
+            bhr.store(hr.add(i));
+            bhi.store(hi.add(i));
+            blr.store(lr.add(i));
+            bli.store(li.add(i));
+            i += V::N;
+        }
+        out.assume_init_ref()
+    }
+
+    #[inline(always)]
+    unsafe fn round_products<V: Lanes>(
+        &self,
+        bases_hi: *const Complex,
+        bases_lo: *const Complex,
+        a: DdC,
+        dst: *mut Complex,
+        len: usize,
+    ) {
+        let hr = self.hr.as_ptr() as *const f64;
+        let hi = self.hi.as_ptr() as *const f64;
+        let lr = self.lr.as_ptr() as *const f64;
+        let li = self.li.as_ptr() as *const f64;
+        let whole = len - len % V::N;
+        let mut i = 0;
+        while i < whole {
+            let ((s, re_tail), (t, im_tail)) = dd_product_parts_v(
+                V::load(hr.add(i)),
+                V::load(hi.add(i)),
+                V::load(lr.add(i)),
+                V::load(li.add(i)),
+                a,
+            );
+            V::store_complex(dst.add(i), s.vadd(re_tail), t.vadd(im_tail));
+            i += V::N;
+        }
+        while i < len {
+            mul_dd_lanes::<f64, false>(bases_hi.add(i), bases_lo.add(i), a, dst.add(i), dst.add(i));
+            i += 1;
         }
     }
 }
 
-// 64 double-double roots as `hi` and `lo` parts.
-pub(crate) type DdRoots = ([Complex; ANCHOR_BLOCK], [Complex; ANCHOR_BLOCK]);
-
 #[inline(always)]
-pub(crate) unsafe fn doubled_roots<V: Lanes>(head: usize, root: impl Fn(usize) -> DdC) -> DdRoots {
-    let (mut hi, mut lo) = ([Complex::ZERO; ANCHOR_BLOCK], [Complex::ZERO; ANCHOR_BLOCK]);
-    double_roots_on::<V>(head, (&mut hi, &mut lo), root);
-    (hi, lo)
+pub(crate) unsafe fn dd_at_ptr(hi: *const Complex, lo: *const Complex, idx: usize) -> DdC {
+    let (h, l) = (*hi.add(idx), *lo.add(idx));
+    DdC { re: Dd { hi: h.re, lo: l.re }, im: Dd { hi: h.im, lo: l.im } }
 }
 
+// `dst[j] = w_order^(step * j)` (`order | oracle.n`), 64^2-blocked via oracle + doubled steps/bases.
 #[inline(always)]
-pub(crate) unsafe fn round_products_on<V: Lanes>(hi: &[Complex], lo: &[Complex], a: DdC, dst: &mut [Complex]) {
-    let len = dst.len();
-    debug_assert!(hi.len() >= len && lo.len() >= len);
-    let whole = len - len % V::N;
-    let (hp, lp, dp) = (hi.as_ptr(), lo.as_ptr(), dst.as_mut_ptr());
-    let mut i = 0;
-    while i < whole {
-        round_products_lanes::<V>(hp.add(i), lp.add(i), a, dp.add(i));
-        i += V::N;
-    }
-    while i < len {
-        round_products_lanes::<f64>(hp.add(i), lp.add(i), a, dp.add(i));
-        i += 1;
-    }
-}
-
-// `dst[j] = w_order^(start + step j)` for an `order` dividing `oracle`'s: `w^(start + step 64^2 b)`
-// from the oracle, times `w^(step 64 c)` and `w^(step r)` by doubling (`fill_blocks_on`).
-#[inline(always)]
-pub(crate) unsafe fn fill_roots_on<V: Lanes>(oracle: &RootOracle, order: usize, start: usize, step: usize, dst: &mut [Complex]) {
+unsafe fn fill_roots_on<V: Lanes>(oracle: &RootOracle, order: usize, step: usize, dst: &mut [Complex]) {
     let len = dst.len();
     if len == 0 {
         return;
     }
-    let power = |e: u128| oracle.root_of((e % order as u128) as usize, order);
-    let (step, block) = (step as u128, ANCHOR_BLOCK as u128);
-    let bases = doubled_roots::<V>(len.min(ANCHOR_BLOCK), |s| power(step * s as u128));
-    let steps = doubled_roots::<V>(len.div_ceil(ANCHOR_BLOCK).min(ANCHOR_BLOCK), |s| power(step * block * s as u128));
-    fill_blocks_on::<V>(&bases, &steps, |b| power(start as u128 + step * block * block * b as u128), dst);
+    let (step_u, block) = (step as u128, ANCHOR_BLOCK as u128);
+    if len <= ANCHOR_BLOCK {
+        let mut blo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+        double_roots_ptr_on::<V, false>(len, dst.as_mut_ptr(), blo.as_mut_ptr() as *mut Complex, oracle, order, step_u);
+        return;
+    }
+    let mut bhi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut blo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut shi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut slo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let (bhp, blp) = (bhi.as_mut_ptr() as *mut Complex, blo.as_mut_ptr() as *mut Complex);
+    let (shp, slp) = (shi.as_mut_ptr() as *mut Complex, slo.as_mut_ptr() as *mut Complex);
+    double_roots_ptr_on::<V, false>(ANCHOR_BLOCK, bhp, blp, oracle, order, step_u);
+    double_roots_ptr_on::<V, false>(len.div_ceil(ANCHOR_BLOCK).min(ANCHOR_BLOCK), shp, slp, oracle, order, step_u * block);
+    let mut soa_slot = MaybeUninit::<SoaBases>::uninit();
+    let soa = SoaBases::init::<V>(&mut soa_slot, bhp, blp, ANCHOR_BLOCK);
+    let mut ahi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut alo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let (ahp, alp) = (ahi.as_mut_ptr() as *mut Complex, alo.as_mut_ptr() as *mut Complex);
+    let anchor_step = step_u * block * block;
+    for (b, block_dst) in dst.chunks_mut(ANCHOR_BLOCK * ANCHOR_BLOCK).enumerate() {
+        let chunks = block_dst.len().div_ceil(ANCHOR_BLOCK);
+        let (ch_hi, ch_lo) = if b == 0 {
+            (shp as *const Complex, slp as *const Complex)
+        } else {
+            let a_b = oracle.root_of_on::<V>(((anchor_step * b as u128) % order as u128) as usize, order);
+            dd_products_on::<V>(chunks, (shp, slp), a_b, (ahp, alp));
+            (ahp as *const Complex, alp as *const Complex)
+        };
+        for (c, chunk) in block_dst.chunks_mut(ANCHOR_BLOCK).enumerate() {
+            if b == 0 && c == 0 {
+                core::ptr::copy_nonoverlapping(bhp, chunk.as_mut_ptr(), chunk.len());
+            } else {
+                soa.round_products::<V>(bhp, blp, dd_at_ptr(ch_hi, ch_lo, c), chunk.as_mut_ptr(), chunk.len());
+            }
+        }
+    }
 }
-
-by_arch!(fn fill_roots<>(oracle: &RootOracle, order: usize, start: usize, step: usize, dst: &mut [Complex]) => fill_roots_on);
 
 // The head of `n`'s first outer stage table (`w_n^j` for `j < ANCHOR_BLOCK`). Empty for pow2.
 pub(crate) fn exact_roots(tw: &impl Tables, n: usize) -> &[Complex] {
@@ -334,74 +419,291 @@ pub(crate) fn exact_roots(tw: &impl Tables, n: usize) -> &[Complex] {
     }
 }
 
-// A power-of-two core's split: whether its `log2` is odd (a radix-2 top layer over `core / 2`
-// points) and the even-log2 size its radix-4 layers cover.
+// `(odd_log2, even_size)` split of a power-of-two core.
 const fn core_split(core: usize) -> (bool, usize) {
     let odd_log = !core.trailing_zeros().is_multiple_of(2);
     (odd_log, if odd_log { core / 2 } else { core })
 }
 
-// Fill outer stage `(radix, len)`: leg `k` (`1..radix`) holds `w_len^(k j)` for `j < len / radix`.
+// Fill first quadrant `dst[0..q]` with `w_{4q}^0 .. w_{4q}^{q-1}` using octant reflection when `q` is even.
+#[inline(always)]
+unsafe fn fill_quadrant_on<V: Lanes>(oracle: &RootOracle, order: usize, dst: &mut [Complex]) {
+    let q = dst.len();
+    debug_assert!(order == 4 * q && q >= 1);
+    let even = q.is_multiple_of(2);
+    let gen = if even { q / 2 } else { q };
+    fill_roots_on::<V>(oracle, order, 1, &mut dst[..gen]);
+    if even {
+        let dp = dst.as_mut_ptr();
+        *dp.add(gen) = Complex { re: FRAC_1_SQRT_2, im: -FRAC_1_SQRT_2 };
+        let mut j = 1;
+        while j < gen {
+            let z = *dp.add(gen - j);
+            *dp.add(gen + j) = Complex { re: -z.im, im: -z.re };
+            j += 1;
+        }
+    }
+}
+
+// Fill outer stage `(radix, len)` using first-quadrant rotation when `4 | len`.
 #[inline(always)]
 unsafe fn fill_stage_on<V: Lanes>(oracle: &RootOracle, radix: usize, len: usize, dst: &mut [Complex]) {
     let m = len / radix;
     debug_assert!(dst.len() == (radix - 1) * m);
-    for (k, leg) in dst.chunks_exact_mut(m).enumerate() {
-        fill_roots_on::<V>(oracle, len, 0, k + 1, leg);
+    if !len.is_multiple_of(4) {
+        for (k, leg) in dst.chunks_exact_mut(m).enumerate() {
+            fill_roots_on::<V>(oracle, len, k + 1, leg);
+        }
+        return;
+    }
+    let q = len / 4;
+    fill_quadrant_on::<V>(oracle, len, &mut dst[..q]);
+    let dp = dst.as_mut_ptr();
+    // Legs `k = radix - 1 ..= 3` live at `(k - 1) * m >= 2m > 7m/4 >= q`, disjoint from `dst[0..q]`.
+    let mut k = radix - 1;
+    while k >= 3 {
+        let leg = dp.add((k - 1) * m);
+        let (mut j, mut rem) = (0usize, 0usize);
+        for quad in 0..4u8 {
+            let end = j + (q - rem).div_ceil(k).min(m - j);
+            match quad {
+                0 => while j < end { *leg.add(j) = *dp.add(rem); rem += k; j += 1; },
+                1 => while j < end { let z = *dp.add(rem); *leg.add(j) = Complex { re: z.im, im: -z.re }; rem += k; j += 1; },
+                2 => while j < end { let z = *dp.add(rem); *leg.add(j) = Complex { re: -z.re, im: -z.im }; rem += k; j += 1; },
+                _ => while j < end { let z = *dp.add(rem); *leg.add(j) = Complex { re: -z.im, im: z.re }; rem += k; j += 1; },
+            }
+            if j == m {
+                break;
+            }
+            rem -= q;
+        }
+        k -= 1;
+    }
+    // Leg `k = 2` (`dst[m..2m]`): backward walk never overwrites unread `dst[0..q]` (`quad <= 2`).
+    let leg2 = dp.add(m);
+    let e0 = 2 * (m - 1);
+    let (mut quad, mut rem) = ((e0 / q) as u8, e0 % q);
+    let mut j = m;
+    while j > 0 {
+        let start = j - (rem / 2 + 1).min(j);
+        match quad {
+            0 => while j > start { j -= 1; *leg2.add(j) = *dp.add(rem); rem = rem.wrapping_sub(2); },
+            1 => while j > start { j -= 1; let z = *dp.add(rem); *leg2.add(j) = Complex { re: z.im, im: -z.re }; rem = rem.wrapping_sub(2); },
+            _ => while j > start { j -= 1; let z = *dp.add(rem); *leg2.add(j) = Complex { re: -z.re, im: -z.im }; rem = rem.wrapping_sub(2); },
+        }
+        if j == 0 {
+            break;
+        }
+        rem = rem.wrapping_add(q);
+        quad -= 1;
+    }
+    if m > q {
+        let tail = m - q;
+        let mut j = 0;
+        while j < tail {
+            let z = *dp.add(j);
+            *dp.add(q + j) = Complex { re: z.im, im: -z.re };
+            j += 1;
+        }
     }
 }
 
 by_arch!(fn fill_stage<>(oracle: &RootOracle, radix: usize, len: usize, dst: &mut [Complex]) => fill_stage_on);
 
-// Fill radix-4 core layers from `have_size` up to `target_size` (both powers of 4 >= 4): quarter
-// `q`'s `w1, w2, w3` hold `w_4q^j, w_4q^2j, w_4q^3j`.
+// Fill top radix-2 layer (`w_{core}^0 .. w_{core}^{core/2 - 1}`) using octant + quadrant symmetry.
+#[inline(always)]
+unsafe fn fill_top_rad2_on<V: Lanes>(oracle: &RootOracle, core: usize, dst: &mut [Complex]) {
+    let h = core / 2;
+    debug_assert!(core >= 2 && core.is_power_of_two() && dst.len() == h);
+    if h == 1 {
+        dst[0] = Complex::ONE;
+        return;
+    }
+    let q = h / 2;
+    fill_quadrant_on::<V>(oracle, core, &mut dst[..q]);
+    let dp = dst.as_mut_ptr();
+    let mut j = 0;
+    while j < q {
+        let z = *dp.add(j);
+        *dp.add(q + j) = Complex { re: z.im, im: -z.re };
+        j += 1;
+    }
+}
+
+by_arch!(fn fill_top_rad2<>(oracle: &RootOracle, core: usize, dst: &mut [Complex]) => fill_top_rad2_on);
+
+// Derive `w2, w3` and subsampled lower radix-4 levels from `q_top` (whose `w1` is populated) down to `have_size`.
+fn finish_core_even_down(have_size: usize, q_top: usize, dst: &mut [Complex]) {
+    let mut q = q_top;
+    loop {
+        let (w1, rest) = dst[q - 4..4 * q - 4].split_at_mut(q);
+        let (w2, w3) = rest.split_at_mut(q);
+        let (h, p1, p2, p3) = (q / 2, w1.as_ptr(), w2.as_mut_ptr(), w3.as_mut_ptr());
+        unsafe {
+            let mut j = 0;
+            while j < h {
+                let z = *p1.add(2 * j);
+                *p2.add(j) = z;
+                *p2.add(h + j) = Complex { re: z.im, im: -z.re };
+                j += 1;
+            }
+            let (s1, s2) = (q.div_ceil(3), (2 * q).div_ceil(3));
+            let mut j = 0;
+            while j < s1 {
+                *p3.add(j) = *p1.add(3 * j);
+                j += 1;
+            }
+            while j < s2 {
+                let z = *p1.add(3 * j - q);
+                *p3.add(j) = Complex { re: z.im, im: -z.re };
+                j += 1;
+            }
+            while j < q {
+                let z = *p1.add(3 * j - 2 * q);
+                *p3.add(j) = Complex { re: -z.re, im: -z.im };
+                j += 1;
+            }
+        }
+        if q <= have_size {
+            break;
+        }
+        let prev = q / 4;
+        let (lo, hi) = dst.split_at_mut(q - 4);
+        let w1_hi = &hi[..q];
+        for (j, slot) in lo[prev - 4..2 * prev - 4].iter_mut().enumerate() {
+            *slot = w1_hi[4 * j];
+        }
+        q = prev;
+    }
+}
+
+// Fill radix-4 core layers from `have_size` up to `target_size` (powers of 4 >= 4).
 #[inline(always)]
 unsafe fn fill_core_even_on<V: Lanes>(oracle: &RootOracle, have_size: usize, target_size: usize, dst: &mut [Complex]) {
     debug_assert!(have_size >= 4 && target_size >= 4 && dst.len() == target_size - 4);
-    let mut q = have_size;
-    while 4 * q <= target_size {
-        let (w1, rest) = dst[q - 4..4 * q - 4].split_at_mut(q);
-        let (w2, w3) = rest.split_at_mut(q);
-        fill_roots_on::<V>(oracle, 4 * q, 0, 1, w1);
-        fill_roots_on::<V>(oracle, 4 * q, 0, 2, w2);
-        fill_roots_on::<V>(oracle, 4 * q, 0, 3, w3);
-        q *= 4;
+    if target_size <= have_size {
+        return;
     }
+    let q_top = target_size / 4;
+    fill_quadrant_on::<V>(oracle, target_size, &mut dst[q_top - 4..2 * q_top - 4]);
+    finish_core_even_down(have_size, q_top, dst);
 }
 
 by_arch!(fn fill_core_even<>(oracle: &RootOracle, have_size: usize, target_size: usize, dst: &mut [Complex]) => fill_core_even_on);
 
-// Fill bit-reversed core roots for `Product` recombination (`m = o * 2^t`, `t >= 1`): slot `s`
-// holds `w_core^rev(s)` (`rev` over `log2(core)` bits), shifted down by `h` in the pure power-of-two
-// layout (`dst[h + i] = w_core^rev(2h + i)`).
+// Expand `groups` base roots into bit-reversed 4-point quadrants `[z, -z, -i*z, +i*z]` in `dst[0..4*groups]`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn fill_blocks_quad_on<V: Lanes>(
+    bases_hi: *const Complex,
+    bases_lo: *const Complex,
+    soa: &SoaBases,
+    steps_hi: *const Complex,
+    steps_lo: *const Complex,
+    oracle: &RootOracle,
+    core: usize,
+    base: usize,
+    dst: &mut [Complex],
+    groups: usize,
+) {
+    debug_assert!(dst.len() == 4 * groups);
+    let (dp, bits) = (dst.as_mut_ptr(), core.trailing_zeros());
+    let write_quad = |out: *mut Complex, z: Complex| {
+        *out = z;
+        *out.add(1) = Complex { re: -z.re, im: -z.im };
+        *out.add(2) = Complex { re: z.im, im: -z.re };
+        *out.add(3) = Complex { re: -z.im, im: z.re };
+    };
+    if groups == 1 {
+        write_quad(dp, oracle.root_of_on::<V>(turned_bits(base, bits), core).round());
+        return;
+    }
+    let mut ahi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut alo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut tmp = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let (ahp, alp) = (ahi.as_mut_ptr() as *mut Complex, alo.as_mut_ptr() as *mut Complex);
+    let tp = tmp.as_mut_ptr() as *mut Complex;
+    let block_groups = ANCHOR_BLOCK * ANCHOR_BLOCK;
+    let (mut b, mut done) = (0, 0);
+    while done < groups {
+        let b_groups = (groups - done).min(block_groups);
+        let chunks = b_groups.div_ceil(ANCHOR_BLOCK);
+        let a_b = oracle.root_of_on::<V>(turned_bits(base + (b << 14), bits), core);
+        if chunks > 1 {
+            dd_products_on::<V>(chunks, (steps_hi, steps_lo), a_b, (ahp, alp));
+        }
+        let (mut c, mut c_off) = (0, 0);
+        while c < chunks {
+            let clen = (b_groups - c_off).min(ANCHOR_BLOCK);
+            let a = if chunks == 1 { a_b } else { dd_at_ptr(ahp, alp, c) };
+            soa.round_products::<V>(bases_hi, bases_lo, a, tp, clen);
+            let out = dp.add(4 * (done + c_off));
+            let mut k = 0;
+            while k < clen {
+                write_quad(out.add(4 * k), *tp.add(k));
+                k += 1;
+            }
+            c += 1;
+            c_off += clen;
+        }
+        b += 1;
+        done += b_groups;
+    }
+}
+
+// Bit-reversed core roots for `Product` recombination using 4-point quadrant symmetry `[z, -z, -i*z, +i*z]`.
 #[inline(always)]
 unsafe fn fill_recombine_tw_on<V: Lanes>(oracle: &RootOracle, m: usize, dst: &mut [Complex]) {
     debug_assert!(m >= 2 && m.is_multiple_of(2) && dst.len() == recombine_tw_len(m));
-    let bits = m.trailing_zeros();
-    let core = 1usize << bits;
-    let root = |e: usize| oracle.root_of(turned_bits(e, bits), core);
-    let bases = doubled_roots::<V>(core.min(ANCHOR_BLOCK), root);
-    let steps = doubled_roots::<V>((core / ANCHOR_BLOCK).clamp(1, ANCHOR_BLOCK), |s| root(ANCHOR_BLOCK * s));
-    // `from`, `64^2 b`, `64 c` and `r < 64` occupy disjoint bits, so `rev` of their sum is the sum
-    // of their `rev`s.
-    let block = ANCHOR_BLOCK * ANCHOR_BLOCK;
-    if m != core {
-        fill_blocks_on::<V>(&bases, &steps, |b| root(block * b), dst);
-        return;
+    let core = 1usize << m.trailing_zeros();
+    let max_groups = if m != core {
+        if core == 2 {
+            dst[0] = Complex::ONE;
+            dst[1] = Complex { re: -1.0, im: 0.0 };
+            return;
+        }
+        core / 4
+    } else {
+        dst[0] = Complex::ONE;
+        if core >= 4 {
+            dst[1] = Complex { re: 0.0, im: -1.0 };
+        }
+        if core >= 8 {
+            dst[2] = Complex { re: FRAC_1_SQRT_2, im: -FRAC_1_SQRT_2 };
+            dst[3] = Complex { re: -FRAC_1_SQRT_2, im: FRAC_1_SQRT_2 };
+        }
+        if core < 16 {
+            return;
+        }
+        core / 16
+    };
+    let mut bhi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut blo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut shi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let mut slo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+    let (bhp, blp) = (bhi.as_mut_ptr() as *mut Complex, blo.as_mut_ptr() as *mut Complex);
+    let (shp, slp) = (shi.as_mut_ptr() as *mut Complex, slo.as_mut_ptr() as *mut Complex);
+    let blen = max_groups.min(ANCHOR_BLOCK);
+    double_roots_ptr_on::<V, true>(blen, bhp, blp, oracle, core, 2);
+    if max_groups > ANCHOR_BLOCK {
+        double_roots_ptr_on::<V, true>(max_groups.div_ceil(ANCHOR_BLOCK).min(ANCHOR_BLOCK), shp, slp, oracle, core, 8);
     }
-    dst[0] = Complex::ONE;
-    let mut h = 1;
-    while h < core / 2 {
-        fill_blocks_on::<V>(&bases, &steps, |b| root(2 * h + block * b), &mut dst[h..2 * h]);
-        h *= 2;
+    let mut soa_slot = MaybeUninit::<SoaBases>::uninit();
+    let soa = SoaBases::init::<V>(&mut soa_slot, bhp, blp, blen);
+    if m != core {
+        fill_blocks_quad_on::<V>(bhp, blp, soa, shp, slp, oracle, core, 0, dst, max_groups);
+    } else {
+        let mut h = 4;
+        while h < core / 2 {
+            fill_blocks_quad_on::<V>(bhp, blp, soa, shp, slp, oracle, core, 2 * h, &mut dst[h..2 * h], h / 4);
+            h *= 2;
+        }
     }
 }
 
 by_arch!(fn fill_recombine_tw<>(oracle: &RootOracle, m: usize, dst: &mut [Complex]) => fill_recombine_tw_on);
 
-// -----------------------------------------------------------------------------
-// Lent twiddle tables (zero allocation, `no_std` and `std` `*_in` constructors)
-// -----------------------------------------------------------------------------
+// --- Lent twiddle tables (zero allocation, `no_std` and `std` `*_in` constructors) ---
 
 /// Twiddle tables for one complex transform built in caller-lent memory: its `n - 1` roots, each
 /// sub-table starting on a 64-byte boundary.
@@ -427,25 +729,24 @@ impl<'t> SliceFftTwiddles<'t> {
         if n <= 1 {
             return SliceFftTwiddles { tw: &[], outer: [(0, 0, 0); MAX_STAGES], top_rad2: (0, 0), core_even: (0, 0) };
         }
-        Self::build_with(&RootOracle::new(n), n, buf)
+        let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
+        let oracle = RootOracle::init(&mut oracle_slot, n);
+        Self::build_with(oracle, n, buf)
     }
 
-    // `build` on an oracle whose order `n` divides.
-    pub(crate) fn build_with(oracle: &RootOracle, n: usize, buf: &'t mut [Complex]) -> Self {
+    fn build_with(oracle: &RootOracle, n: usize, buf: &'t mut [Complex]) -> Self {
         let need = fft_table_points(n);
         assert!(buf.len() >= need, "a transform of {n} points takes {need} table points and was lent {}", buf.len());
-        if n <= 1 {
-            return SliceFftTwiddles { tw: &[], outer: [(0, 0, 0); MAX_STAGES], top_rad2: (0, 0), core_even: (0, 0) };
-        }
-        let buf = align_points(&mut buf[..need]);
+        debug_assert!(n >= 2);
+        let buf = align_slice(&mut buf[..need]);
         // Each sub-table starts on a boundary of its own (`FFT_TABLE_PAD` covers the gaps).
         let next = |at: usize| at.next_multiple_of(ALIGN / 16);
         let (stage_list, core) = stages(n);
         let mut outer = [(0, 0, 0); MAX_STAGES];
         let mut at = 0;
-        for (slot, (radix, len)) in outer.iter_mut().zip(stage_list) {
+        for (slot, (radix, len, leg)) in outer.iter_mut().zip(stage_list) {
             if radix != 0 {
-                let sz = stage_tw_len(radix, len);
+                let sz = (radix - 1) * leg;
                 at = next(at);
                 fill_stage(oracle, radix, len, &mut buf[at..at + sz]);
                 *slot = (radix, len, at);
@@ -456,7 +757,7 @@ impl<'t> SliceFftTwiddles<'t> {
         let top_rad2 = if odd_log {
             let h = core / 2;
             at = next(at);
-            fill_roots(oracle, core, 0, 1, &mut buf[at..at + h]);
+            fill_top_rad2(oracle, core, &mut buf[at..at + h]);
             let span = (at, h);
             at += h;
             span
@@ -467,7 +768,17 @@ impl<'t> SliceFftTwiddles<'t> {
         at = next(at);
         debug_assert!(at + even_len <= buf.len());
         if even_len > 0 {
-            fill_core_even(oracle, 4, even_size, &mut buf[at..at + even_len]);
+            if odd_log {
+                let (head, tail) = buf.split_at_mut(at);
+                let top = &head[top_rad2.0..top_rad2.0 + top_rad2.1];
+                let q_top = even_size / 4;
+                for (j, slot) in tail[q_top - 4..2 * q_top - 4].iter_mut().enumerate() {
+                    *slot = top[2 * j];
+                }
+                finish_core_even_down(4, q_top, &mut tail[..even_len]);
+            } else {
+                fill_core_even(oracle, 4, even_size, &mut buf[at..at + even_len]);
+            }
         }
         let buf = &buf[..at + even_len];
         SliceFftTwiddles { tw: buf, outer, top_rad2, core_even: (at, even_len) }
@@ -480,7 +791,7 @@ impl Tables for SliceFftTwiddles<'_> {
     fn stage(&self, radix: usize, len: usize) -> &[Complex] {
         for (r, l, at) in self.outer {
             if (r, l) == (radix, len) {
-                return &self.tw[at..at + stage_tw_len(r, l)];
+                return &self.tw[at..at + (r - 1) * (l / r)];
             }
         }
         unreachable!("the table has no radix-{radix} stage of {len} points")
@@ -509,20 +820,19 @@ impl<'t> ProductLent<'t> {
         let need_words = product_table_words(digits).expect("checked at plan time");
         assert!(words.len() >= need_words, "a product's tables take {need_words} words and were lent {}", words.len());
         let m = digits / 2;
-        let points = as_complex_mut(align_words(&mut words[..need_words]));
+        let points = as_complex_mut(align_slice(&mut words[..need_words]));
         let (c_buf, r_buf) = points.split_at_mut(fft_table_points(m));
-        let oracle = RootOracle::new(m);
-        let complex = SliceFftTwiddles::build_with(&oracle, m, c_buf);
+        let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
+        let oracle = RootOracle::init(&mut oracle_slot, m);
+        let complex = SliceFftTwiddles::build_with(oracle, m, c_buf);
         let r_len = recombine_tw_len(m);
-        let r_buf = &mut align_points(r_buf)[..r_len];
-        fill_recombine_tw(&oracle, m, r_buf);
+        let r_buf = &mut align_slice(r_buf)[..r_len];
+        fill_recombine_tw(oracle, m, r_buf);
         ProductLent { complex, recombine: r_buf }
     }
 }
 
-// -----------------------------------------------------------------------------
-// Process-global cached twiddle tables (`std` feature only)
-// -----------------------------------------------------------------------------
+// --- Process-global cached twiddle tables (`std` feature only) ---
 
 #[cfg(all(test, feature = "std"))]
 thread_local! {
@@ -537,7 +847,6 @@ const MAX_TWOS: usize = 32;
 #[derive(Clone, Copy)]
 struct AlignedBlock([Complex; 4]);
 
-// A cached table of `len` points starting on a 64-byte boundary.
 #[cfg(feature = "std")]
 pub(crate) struct AlignedTable {
     blocks: Vec<AlignedBlock>,
@@ -566,7 +875,7 @@ impl core::ops::Deref for AlignedTable {
 
 #[cfg(feature = "std")]
 struct DynFftTables {
-    core_even: Option<Arc<Vec<AlignedBlock>>>,
+    core_even: Option<Arc<AlignedTable>>,
     top_rad2: [Option<Arc<AlignedTable>>; MAX_TWOS / 2],
     stages: [[Option<Arc<AlignedTable>>; MAX_TWOS]; FFT_ODD_PARTS.len() - 1],
     recombine: [[Option<Arc<AlignedTable>>; MAX_TWOS]; 2],
@@ -591,10 +900,10 @@ impl DynFftTables {
         }
     }
 
-    fn handles(&self, outer: [(usize, usize); MAX_STAGES], core: usize) -> Option<DynFftTwiddles> {
+    fn handles(&self, outer: [(usize, usize, usize); MAX_STAGES], core: usize) -> Option<DynFftTwiddles> {
         let (odd_log, even_size) = core_split(core);
         let core_even = if even_size > 4 {
-            Some(Arc::clone(self.core_even.as_ref().filter(|t| t.len() * 4 >= even_size - 4)?))
+            Some(Arc::clone(self.core_even.as_ref().filter(|t| t.len >= even_size - 4)?))
         } else {
             None
         };
@@ -604,7 +913,7 @@ impl DynFftTables {
             None
         };
         let mut found = [const { None }; MAX_STAGES];
-        for (slot, (radix, len)) in found.iter_mut().zip(outer) {
+        for (slot, (radix, len, _)) in found.iter_mut().zip(outer) {
             if radix != 0 {
                 let (kind, twos) = stage_slot(len);
                 *slot = Some(((radix, len), Arc::clone(self.stages[kind][twos].as_ref()?)));
@@ -613,31 +922,29 @@ impl DynFftTables {
         Some(DynFftTwiddles { core_even, top_rad2, outer: found })
     }
 
-    // `oracle`'s order is the transform's `n`, which every table order divides.
-    fn ensure_fft(&mut self, oracle: &RootOracle, outer: [(usize, usize); MAX_STAGES], core: usize) {
+    fn ensure_fft(&mut self, oracle: &RootOracle, outer: [(usize, usize, usize); MAX_STAGES], core: usize) {
         let (odd_log, even_size) = core_split(core);
         if even_size > 4 {
-            let have_size = self.core_even.as_ref().map_or(4, |t| t.len() * 4 + 4);
+            let have_size = self.core_even.as_ref().map_or(4, |t| t.len + 4);
             if even_size > have_size {
-                let mut grown = vec![AlignedBlock([Complex::ZERO; 4]); (even_size - 4) / 4];
-                if let Some(old) = &self.core_even {
-                    grown[..old.len()].copy_from_slice(old);
-                }
-                // SAFETY: `AlignedBlock` is `#[repr(C, align(64))]` over `[Complex; 4]`.
-                let dst = unsafe { core::slice::from_raw_parts_mut(grown.as_mut_ptr() as *mut Complex, grown.len() * 4) };
-                fill_core_even(oracle, have_size, even_size, dst);
-                self.core_even = Some(Arc::new(grown));
+                let old = self.core_even.as_deref();
+                self.core_even = Some(AlignedTable::filled(even_size - 4, |dst| {
+                    if let Some(old) = old {
+                        dst[..old.len()].copy_from_slice(old);
+                    }
+                    fill_core_even(oracle, have_size, even_size, dst);
+                }));
             }
         }
         if odd_log {
             let slot = (core.trailing_zeros() as usize) / 2;
-            self.top_rad2[slot].get_or_insert_with(|| AlignedTable::filled(core / 2, |tbl| fill_roots(oracle, core, 0, 1, tbl)));
+            self.top_rad2[slot].get_or_insert_with(|| AlignedTable::filled(core / 2, |tbl| fill_top_rad2(oracle, core, tbl)));
         }
-        for (radix, len) in outer {
+        for (radix, len, leg) in outer {
             if radix != 0 {
                 let (kind, twos) = stage_slot(len);
                 self.stages[kind][twos]
-                    .get_or_insert_with(|| AlignedTable::filled(stage_tw_len(radix, len), |tbl| fill_stage(oracle, radix, len, tbl)));
+                    .get_or_insert_with(|| AlignedTable::filled((radix - 1) * leg, |tbl| fill_stage(oracle, radix, len, tbl)));
             }
         }
     }
@@ -650,7 +957,7 @@ type OuterTable = Option<((usize, usize), Arc<AlignedTable>)>;
 #[cfg(feature = "std")]
 #[derive(Clone)]
 pub struct DynFftTwiddles {
-    core_even: Option<Arc<Vec<AlignedBlock>>>,
+    core_even: Option<Arc<AlignedTable>>,
     top_rad2: Option<Arc<AlignedTable>>,
     outer: [OuterTable; MAX_STAGES],
 }
@@ -674,10 +981,7 @@ impl Tables for DynFftTwiddles {
     }
 
     fn core_even(&self) -> &[Complex] {
-        self.core_even.as_deref().map_or(&[], |v| {
-            // SAFETY: `AlignedBlock` is `#[repr(C, align(64))]` over `[Complex; 4]`.
-            unsafe { core::slice::from_raw_parts(v.as_ptr() as *const Complex, v.len() * 4) }
-        })
+        self.core_even.as_deref().map_or(&[], |t| t)
     }
 }
 
@@ -696,9 +1000,10 @@ pub fn dyn_fft_table(n: usize) -> DynFftTwiddles {
     if let Some(tw) = DYN_FFT_CACHE.read().unwrap_or_else(|e| e.into_inner()).handles(outer, core) {
         return tw;
     }
-    let oracle = RootOracle::new(n);
+    let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
+    let oracle = RootOracle::init(&mut oracle_slot, n);
     let mut cache = DYN_FFT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    cache.ensure_fft(&oracle, outer, core);
+    cache.ensure_fft(oracle, outer, core);
     cache.handles(outer, core).unwrap()
 }
 
@@ -708,18 +1013,19 @@ pub(crate) fn dyn_product_tables(m: usize) -> (DynFftTwiddles, Arc<AlignedTable>
     CACHE_FETCHES.with(|f| f.set(f.get() + 1));
     let (outer, core) = stages(m);
     let twos = m.trailing_zeros() as usize;
-    let kind = usize::from(m != (1usize << twos));
+    let kind = usize::from(m != core);
     {
         let cache = DYN_FFT_CACHE.read().unwrap_or_else(|e| e.into_inner());
         if let (Some(tw), Some(rec)) = (cache.handles(outer, core), cache.recombine[kind][twos].as_ref()) {
             return (tw, Arc::clone(rec));
         }
     }
-    let oracle = RootOracle::new(m);
+    let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
+    let oracle = RootOracle::init(&mut oracle_slot, m);
     let mut cache = DYN_FFT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    cache.ensure_fft(&oracle, outer, core);
+    cache.ensure_fft(oracle, outer, core);
     let rec = Arc::clone(
-        cache.recombine[kind][twos].get_or_insert_with(|| AlignedTable::filled(recombine_tw_len(m), |tbl| fill_recombine_tw(&oracle, m, tbl))),
+        cache.recombine[kind][twos].get_or_insert_with(|| AlignedTable::filled(recombine_tw_len(m), |tbl| fill_recombine_tw(oracle, m, tbl))),
     );
     (cache.handles(outer, core).unwrap(), rec)
 }
