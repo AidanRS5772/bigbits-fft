@@ -107,9 +107,7 @@ pub(crate) fn abs_f64(x: f64) -> f64 {
 }
 
 // The larger of `a` and `b`, NaN if either is NaN (`f64::max` drops a NaN operand, which would let a
-// poisoned error bound look finite). Unused until the COR-H1 fixes (units U2/U3) route bound and norm
-// maxima through it.
-#[allow(dead_code)]
+// poisoned error bound look finite).
 #[inline(always)]
 pub(crate) fn max_nan(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
@@ -1068,7 +1066,11 @@ impl Lanes for Wasm {
         Wasm(core::arch::wasm32::f64x2_abs(self.0))
     }
     // `pmax(a, b) = a < b ? b : a` keeps a NaN `self`; OR-ing the all-ones `rhs != rhs` mask (a
-    // NaN pattern) carries a NaN `rhs`. Three single-instruction ops, cheaper than `f64x2_max`.
+    // NaN pattern) carries a NaN `rhs`. `f64x2_max` propagates NaN too (by the spec), so both are
+    // correct; the trade-off is the host. On x64 runtimes these three ops are three instructions while
+    // `f64x2_max` lowers to a longer NaN/zero-fixing sequence; on arm64 runtimes `f64x2_max` is one
+    // FMAX and this form costs a few more. The extra op is off the accumulator chain (only the OR is
+    // on it), so the arm64 cost is small; x64 is the common wasm deployment host.
     #[inline(always)]
     fn vmax(self, rhs: Self) -> Self {
         use core::arch::wasm32::*;

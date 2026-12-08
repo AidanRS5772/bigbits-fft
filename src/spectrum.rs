@@ -207,7 +207,10 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Transform signed integer sequence `x` (`self.takes(x.len())`) into `storage`.
-    /// Values with `|v| <= 2^53` load exactly and keep `is_exact_int() == true`.
+    /// Values that convert to `f64` exactly (every `|v| <= 2^53`, and larger multiples of their ulp
+    /// such as `2^54` or `i64::MIN`) load exactly and keep `is_exact_int() == true`, as with
+    /// [`forward_real`](Self::forward_real) on the same values. Others are rounded to the nearest
+    /// `f64` and clear it; the rounding is counted in `error_bound()`.
     pub fn forward_i64<'a>(&'a self, x: &[i64], storage: impl SpectrumStorage<'a>) -> Spectrum<'a> {
         let mut s = self.zeroed(storage);
         self.forward_i64_into(x, &mut s);
