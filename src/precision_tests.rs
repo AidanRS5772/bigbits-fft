@@ -1997,3 +1997,44 @@ fn test_accumulating_recombination_is_one_add() {
         });
     }
 }
+
+// The shifted recombination's scale on every backend: by `s = ±2^rho` alone (`SCALED`) it is the
+// unshifted recombination times `s` bit for bit, endpoints included (an exact scale), and a twist
+// of `s` at every point (`TWIST`, `cmul` by `(s, 0)`) is that again; accumulating, each component
+// is one IEEE add of it. Its odd-digit swap and twists are held to an exact oracle in `limb.rs`.
+#[test]
+fn test_shifted_recombination_scales_exactly() {
+    use crate::product::{recombine_acc, recombine_shift};
+    let mut rng = StdRng::seed_from_u64(71);
+    for m in test_sizes(if RELEASE { 1 << 12 } else { 1 << 8 }, 1) {
+        let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
+        let lent = ProductLent::build(2 * m, &mut words);
+        let roots = exact_roots(&lent.complex, m);
+        let points = |rng: &mut StdRng| -> Vec<Complex> {
+            (0..m).map(|_| Complex::new(rng.gen_range(-1e6..1e6), rng.gen_range(-1e6..1e6))).collect()
+        };
+        let (za, zb, acc) = (points(&mut rng), points(&mut rng), points(&mut rng));
+        let bits = |z: &[Complex]| z.iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect::<Vec<_>>();
+        let s = if m % 3 == 0 { -8.0 } else { 32_768.0 };
+        let tau = vec![Complex::new(s, 0.0); m];
+        each_backend(|_, on| {
+            let mut plain = acc.clone();
+            recombine_acc::<false, true>(&mut plain, &za, &zb, lent.recombine, &roots);
+            let want: Vec<Complex> = plain.iter().map(|p| Complex::new(p.re * s, p.im * s)).collect();
+            let summed: Vec<Complex> = acc.iter().zip(&want).map(|(a, t)| Complex::new(a.re + t.re, a.im + t.im)).collect();
+            let (mut scaled, mut twisted) = (acc.clone(), acc.clone());
+            recombine_shift::<false, true, false, true, false>(&mut scaled, &za, &zb, lent.recombine, &roots, &[], (s, s));
+            recombine_shift::<false, true, false, false, true>(&mut twisted, &za, &zb, lent.recombine, &roots, &tau, (s, s));
+            assert!(bits(&scaled) == bits(&want), "m={m} ({on}): a scaled recombination is not the scale of it");
+            assert!(bits(&twisted) == bits(&want), "m={m} ({on}): a twist by the scale is not the scale");
+            let mut added = acc.clone();
+            recombine_shift::<false, false, false, true, false>(&mut added, &za, &zb, lent.recombine, &roots, &[], (s, s));
+            assert!(bits(&added) == bits(&summed), "m={m} ({on}): a scaled accumulation is not one add");
+            let (mut sq, mut sq_scaled) = (acc.clone(), acc.clone());
+            recombine_acc::<true, true>(&mut sq, &za, &[], lent.recombine, &roots);
+            recombine_shift::<true, true, false, false, true>(&mut sq_scaled, &za, &[], lent.recombine, &roots, &tau, (s, s));
+            let want: Vec<Complex> = sq.iter().map(|p| Complex::new(p.re * s, p.im * s)).collect();
+            assert!(bits(&sq_scaled) == bits(&want), "m={m} ({on}): a twisted square by the scale is not the scale");
+        });
+    }
+}

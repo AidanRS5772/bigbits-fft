@@ -1,7 +1,8 @@
 //! Spectra over big integers' `u64` limbs, mirroring `bigbits-ntt`'s `SpectrumPlan`: an operand's
 //! half-length real-packed transform (`Product`'s, on balanced 16-bit digits) kept between calls,
-//! products and sums of products made in the spectrum, and one carried way back that proves its
-//! result exact or says it cannot ([`FftError::Unproven`]).
+//! products and sums of products made in the spectrum, and one way back that proves its result
+//! exact or says it cannot ([`FftError::Unproven`]): carried into limbs, or laid out as
+//! `bigbits-ntt`'s `(lo, mid, hi)` columns.
 //!
 //! ```
 //! use bigbits_fft::limb::SpectrumPlan;
@@ -30,7 +31,9 @@ use super::bound::{
     error_k, find_product_plan_for, norm_product, norm_within, CHECKED_NORM_LIMIT, EXACT_NORM_LIMIT, LIMB_CHECKED_S,
     LIMB_EXACT_S, LIMB_K_ACC,
 };
-use super::product::{decompose_packed, digit_len, forward_packed, recombine, recombine_acc, scale_and_carry, trim, Packed};
+use super::product::{
+    decompose_packed, digit_len, forward_packed, recombine, recombine_acc, scale_and_carry, scaled_value, trim, Packed,
+};
 use super::simd::{align_slice, as_complex_mut, Complex, ALIGN, ALIGN_WORDS};
 use super::size::{
     find_product_digits, product_table_words, size_parts, FftError, FFT_ODD_PARTS, PRODUCT_SCRATCH_LINE,
@@ -70,7 +73,9 @@ macro_rules! on_tables {
 /// Spectra of big integers kept for a batch of products: each operand's limbs transformed once
 /// ([`forward`](Self::forward)), products and sums of products made in the spectrum
 /// ([`Spectrum::mul_assign`], [`Spectrum::square`], [`Spectrum::mul_add`]), and each result brought
-/// back once, carried into limbs ([`invert_carried`](Self::invert_carried)).
+/// back once: carried into limbs ([`invert_carried`](Self::invert_carried)), or as `bigbits-ntt`'s
+/// columns, limbs under a signed 192-bit top entry ([`invert`](Self::invert),
+/// [`invert_band`](Self::invert_band)).
 ///
 /// The transforms are [`Product`](crate::Product)'s: balanced 16-bit digits, half-length real
 /// packing in stages' order, the same kernels and so the same bits. A plan is made for the limbs
@@ -415,6 +420,107 @@ impl<'t> SpectrumPlan<'t> {
         Spectrum { plan: self, points, cached: None, deg: 0, reach: 0, limbs: 0, norm: 0, s: 0, pi: 0, prior: false, heavy: (0, 0, 0) }
     }
 
+    /// The limbs `s` stands for, from the first, as many as `lo` holds (at most
+    /// [`len`](Self::len)): [`invert_band`](Self::invert_band) from 0. With all `len` of a linear
+    /// plan, `sum_j (lo[j] + mid[j] B + hi[j] B^2) B^j` is exactly the product (or sum of products),
+    /// its top entry holding all of it from limb `len - 1` on.
+    ///
+    /// ```
+    /// use bigbits_fft::limb::SpectrumPlan;
+    /// use bigbits_fft::Tuning;
+    ///
+    /// // x y for x = 3 + 2^64 and y = 5: limbs 15 and 5.
+    /// let plan = SpectrumPlan::new(2, SpectrumPlan::term_weight(2, 1), &Tuning::default())?;
+    /// let mut store = vec![0u64; 3 * plan.spectrum_len()];
+    /// let (xs, rest) = store.split_at_mut(plan.spectrum_len());
+    /// let (ys, acc) = rest.split_at_mut(plan.spectrum_len());
+    /// let (sx, sy) = (plan.forward(&[3, 1], xs), plan.forward(&[5], ys));
+    /// let mut sum = plan.zeroed(acc);
+    /// sum.mul_add(&sx, &sy);
+    /// let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+    /// plan.invert(sum, &mut lo, &mut mid, &mut hi)?;
+    /// assert_eq!((lo, mid, hi), ([15, 5], [0; 2], [0; 2]));
+    /// # Ok::<(), bigbits_fft::FftError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`invert_band`](Self::invert_band).
+    ///
+    /// # Panics
+    ///
+    /// As [`invert_band`](Self::invert_band)'s.
+    pub fn invert(&self, s: Spectrum<'_>, lo: &mut [u64], mid: &mut [u64], hi: &mut [u64]) -> Result<(), FftError> {
+        self.invert_band(s, 0, lo, mid, hi)
+    }
+
+    /// The limbs of `s` from `from` on, as many as `lo` holds (`mid` and `hi` as long), laid out as
+    /// `bigbits-ntt`'s columns: with `V` the value of `s`'s 16-bit digits `4 from` to
+    /// `4 (from + len + 1) - 1` at their places from `B^from` (`B = 2^64`, `len = lo.len()`; on a
+    /// cyclic plan up to its last digit), `lo[j]` is limb `j` of `V` and `mid[j] = hi[j] = 0` below
+    /// the top entry, and the top entry `(lo, mid, hi)[len - 1]` is `floor(V / B^(len - 1))` in
+    /// 192-bit two's complement, so that `sum_j (lo[j] + mid[j] B + hi[j] B^2) B^j = V` exactly.
+    ///
+    /// On a linear plan `V` is that window of the product (or sum of products) `s` stands for, less
+    /// what spills out of the digits below `4 from` (under `2^34` units of `B^from`); a band to the
+    /// plan's top (`from + len = len()`) holds all of it from `from` on, so [`invert`](Self::invert)
+    /// of [`len`](Self::len) limbs gives the whole value. On a cyclic plan the window is of its
+    /// residue's digits modulo `B^m - 1`.
+    ///
+    /// # Errors
+    ///
+    /// [`FftError::Unproven`], with the operand lengths of `s`'s heaviest term, when its error bound
+    /// cannot prove the band exact: before any transform from the bound alone (the limbs
+    /// untouched), or after them from the measured rounding (the limbs unspecified). Never for a
+    /// single product the plan [`guaranteed`](Self::guaranteed).
+    ///
+    /// # Panics
+    ///
+    /// If `lo`, `mid` and `hi` differ in length; if `s` is another plan's, or an operand's bare
+    /// forward transform (multiply it first); if `from + lo.len()` is past [`len`](Self::len); or,
+    /// on a linear plan, if a term of `s` reaches past digit `4 (from + len + 1)`, where what wraps
+    /// would land in the band.
+    pub fn invert_band(&self, s: Spectrum<'_>, from: usize, lo: &mut [u64], mid: &mut [u64], hi: &mut [u64]) -> Result<(), FftError> {
+        let len = lo.len();
+        assert!(mid.len() == len && hi.len() == len, "a band's limbs differ in length: {}, {}, {}", len, mid.len(), hi.len());
+        let end = from.saturating_add(len);
+        assert!(s.plan.same(self), "a limb spectrum inverted by another plan than its own");
+        assert!(end <= self.len, "coefficients {from} to {end} are past the plan's {}", self.len);
+        self.check_band(&s, from);
+        let Some((points, check, bound, unproven)) = self.backward(s, len)? else {
+            for limbs in [lo, mid, hi] {
+                limbs.fill(0);
+            }
+            return Ok(());
+        };
+        let scale = 4 * points.len();
+        let band = &points[2 * from..];
+        let below = len - 1;
+        let mut dist = 0.0;
+        // The band's limbs below its top, carried, then the top entry from the carry and the band's
+        // last limb and the one past it (where the transform has it), exactly in `i128`.
+        let carry = if check {
+            scale_and_carry::<true>(band, scale, &mut lo[..below], &mut dist)
+        } else {
+            scale_and_carry::<false>(band, scale, &mut lo[..below], &mut dist)
+        };
+        let limbs = band.len() / 2;
+        let value = |idx: usize, dist: &mut f64| match (idx < limbs, check) {
+            (false, _) => 0,
+            (true, true) => scaled_value::<true>(band, idx, scale, dist),
+            (true, false) => scaled_value::<false>(band, idx, scale, dist),
+        };
+        let low = carry as i128 + value(below, &mut dist);
+        let rest = (low >> 64) + value(below + 1, &mut dist);
+        if check && bound + dist >= 1.0 {
+            return Err(unproven);
+        }
+        mid[..below].fill(0);
+        hi[..below].fill(0);
+        (lo[below], mid[below], hi[below]) = (low as u64, rest as u64, (rest >> 64) as u64);
+        Ok(())
+    }
+
     /// The limbs of `s` from `from` on, carried: `out` holds the band's value modulo `B^len`
     /// (`len = out.len()`, `B = 2^64`) and the return is the rest, `floor(V / B^len)` (in
     /// magnitude below `2^35`), where `V` sums the coefficients of `s`'s 16-bit digits `4 from` to
@@ -439,19 +545,52 @@ impl<'t> SpectrumPlan<'t> {
     /// would land in the band.
     pub fn invert_carried(&self, s: Spectrum<'_>, from: usize, out: &mut [u64]) -> Result<i64, FftError> {
         let len = out.len();
-        assert!(s.plan.same(self), "a limb spectrum inverted by another plan than its own");
         let end = from.saturating_add(len);
+        assert!(s.plan.same(self), "a limb spectrum inverted by another plan than its own");
         if self.cyclic {
             assert!(end <= self.len, "limbs {from} to {end} are past the cyclic plan's {}", self.len);
         } else {
             assert!(end <= self.len + 1, "limbs {from} to {end} are past the plan's {} and its carry limb", self.len);
-            let clean = from.saturating_add(self.len + 1).saturating_mul(4);
-            assert!(s.deg == 0 || s.reach <= clean, "limbs from {from} take what wraps from digit {clean} on, and a term reaches digit {}", s.reach);
         }
-        assert!(s.deg != 1, "a bare forward transform is not inverted: multiply it first (`mul_assign`, `square` or `mul_add`)");
-        if s.deg == 0 || len == 0 {
+        self.check_band(&s, from);
+        let Some((points, check, bound, unproven)) = self.backward(s, len)? else {
             out.fill(0);
             return Ok(0);
+        };
+        let scale = 4 * points.len();
+        let band = &points[2 * from..];
+        let mut dist = 0.0;
+        if !check {
+            Ok(scale_and_carry::<false>(band, scale, out, &mut dist))
+        } else {
+            let carry = scale_and_carry::<true>(band, scale, out, &mut dist);
+            if bound + dist < 1.0 { Ok(carry) } else { Err(unproven) }
+        }
+    }
+
+    // The asserts every inversion makes after its plan and range checks (`bigbits-ntt`'s): on a
+    // linear plan no term of `s` reaches digit `4 (from + len + 1)`, so what wraps lands below the
+    // band; and `s` is not a bare forward.
+    fn check_band(&self, s: &Spectrum<'_>, from: usize) {
+        if !self.cyclic {
+            let clean = from.saturating_add(self.len + 1).saturating_mul(4);
+            assert!(
+                s.deg == 0 || s.reach <= clean,
+                "coefficients from {from} take what wraps from digit {clean} on, and a term reaches digit {}",
+                s.reach
+            );
+        }
+        assert!(s.deg != 1, "a bare forward transform is not inverted: multiply it first (`mul_assign`, `square` or `mul_add`)");
+    }
+
+    // `s` brought back for a band of `len` limbs: `None` for nothing to invert (zero, or no limbs);
+    // else its points after the backward transform, whether their rounding must be checked against
+    // the bound `B`, and the error to return if it fails. A spectrum its bound refuses is
+    // `Unproven` before any transform.
+    #[allow(clippy::type_complexity)]
+    fn backward<'s>(&self, s: Spectrum<'s>, len: usize) -> Result<Option<(&'s mut [Complex], bool, f64, FftError)>, FftError> {
+        if s.deg == 0 || len == 0 {
+            return Ok(None);
         }
         let unproven = FftError::Unproven { len_a: s.heavy.0, len_b: s.heavy.1 };
         let (check, bound) = match s.class() {
@@ -460,16 +599,9 @@ impl<'t> SpectrumPlan<'t> {
             Class::Refused => return Err(unproven),
         };
         let m = self.digits / 2;
-        let points = s.points;
-        on_tables!(self, s.cached, |tw, _rec| Packed::new(m, tw).backward(points, &self.tuning));
-        let band = &points[2 * from..];
-        let mut dist = 0.0;
-        if !check {
-            Ok(scale_and_carry::<false>(band, 4 * m, out, &mut dist))
-        } else {
-            let carry = scale_and_carry::<true>(band, 4 * m, out, &mut dist);
-            if bound + dist < 1.0 { Ok(carry) } else { Err(unproven) }
-        }
+        let Spectrum { points, cached, .. } = s;
+        on_tables!(self, cached, |tw, _rec| Packed::new(m, tw).backward(points, &self.tuning));
+        Ok(Some((points, check, bound, unproven)))
     }
 
     // Plans whose spectra combine: the same transform, cyclic or not, and length.
@@ -762,12 +894,18 @@ mod tests {
         x
     }
 
-    // Operands of `n` limbs: random (0), or every digit `-2^15` (1) or `2^15 - 1` (2).
+    // Operands of `n` limbs: random (0), every digit `-2^15` (1) or `2^15 - 1` (2), or random digits
+    // under `2^7` (3).
     fn operand(rng: &mut StdRng, n: usize, kind: usize) -> Vec<u64> {
         match kind {
             0 => random_limbs(rng, n),
             1 => vec![LOW; n],
-            _ => vec![HIGH; n],
+            2 => vec![HIGH; n],
+            _ => {
+                let mut x: Vec<u64> = (0..n).map(|_| rng.gen::<u64>() & 0x007F_007F_007F_007F).collect();
+                x[n - 1] |= 1;
+                x
+            }
         }
     }
 
@@ -1137,6 +1275,27 @@ mod tests {
         let mut out = vec![u64::MAX; 2 * n];
         assert_eq!(plan.invert_carried(x, 0, &mut out), Err(FftError::Unproven { len_a: n, len_b: n }));
         assert!(out.iter().all(|&w| w == u64::MAX), "an early refusal wrote the band");
+        let mut x = plan.forward(&worst, &mut store);
+        x.square();
+        let (mut lo, mut mid, mut hi) = (vec![7u64; 2 * n - 1], vec![7u64; 2 * n - 1], vec![7u64; 2 * n - 1]);
+        assert_eq!(plan.invert(x, &mut lo, &mut mid, &mut hi), Err(FftError::Unproven { len_a: n, len_b: n }));
+        assert!(lo.iter().chain(&mid).chain(&hi).all(|&w| w == 7), "an early refusal wrote the columns");
+        // Random digits of 14,000 limbs pass the per-call check (`B` past 1/2), as `Product`'s square.
+        let n = 14_000;
+        let plan = SpectrumPlan::new(2 * n - 1, SpectrumPlan::term_weight(n, n), &t).unwrap();
+        let mut store = vec![0u64; plan.spectrum_len()];
+        let mut rng = StdRng::seed_from_u64(73);
+        let a = random_limbs(&mut rng, n);
+        let prod = Product::new(n, n, &t).unwrap();
+        let mut want = vec![0u64; 2 * n];
+        prod.sqr(&a, &mut want, &mut vec![0u64; prod.scratch_len()]).unwrap();
+        let mut x = plan.forward(&a, &mut store);
+        x.square();
+        assert!(x.error_bound() > 0.5 && x.error_bound() < 1.0, "{}", x.error_bound());
+        let (mut lo, mut mid, mut hi) = (vec![7u64; 2 * n - 1], vec![7u64; 2 * n - 1], vec![7u64; 2 * n - 1]);
+        plan.invert(x, &mut lo, &mut mid, &mut hi).unwrap();
+        assert!(lo[..2 * n - 2] == want[..2 * n - 2] && mid[..2 * n - 2].iter().chain(&hi[..2 * n - 2]).all(|&w| w == 0));
+        assert_eq!((lo[2 * n - 2], mid[2 * n - 2], hi[2 * n - 2]), (want[2 * n - 2], want[2 * n - 1], 0));
 
         let small = SpectrumPlan::new(64, SpectrumPlan::term_weight(32, 32), &t).unwrap();
         assert!(small.guaranteed());
@@ -1210,6 +1369,395 @@ mod tests {
         let plan = SpectrumPlan::new(4, 30, &Tuning::default()).unwrap();
         let mut store = vec![0u64; plan.spectrum_len() - 1];
         let _ = plan.zeroed(&mut store);
+    }
+
+    // `acc += sign 2^shift x y`, a shifted term through `recombine_shift` on twists read from the
+    // complex spectrum's own (`twist_factors_for_test`): the kernel and its endpoints before the
+    // positional twists and the shifted constants that make it public. Its bound is not a proof: it
+    // counts the term as unshifted (a guaranteed plan's length norms would refuse `2^rho` times it),
+    // so the tests hold every result to an exact oracle.
+    fn mul_add_shifted(acc: &mut Spectrum<'_>, x: &Spectrum<'_>, y: &Spectrum<'_>, shift: u64, sign: Sign) {
+        use crate::product::recombine_shift;
+        use crate::spectrum::twist_factors_for_test;
+        acc.same(x);
+        acc.same(y);
+        assert!(x.deg < 2 && y.deg < 2 && acc.deg != 1);
+        if x.deg == 0 || y.deg == 0 {
+            return;
+        }
+        let n = acc.plan.digits;
+        let d = usize::try_from(shift / 16).unwrap();
+        let rho = (shift % 16) as i32;
+        let (e, odd) = ((d % n) / 2, d % 2 == 1);
+        let s = if sign == Sign::Plus { 1.0 } else { -1.0 } * 2f64.powi(rho);
+        let s1 = if e % 2 == 1 { -s } else { s };
+        let sqr = core::ptr::eq(x.points.as_ptr(), y.points.as_ptr());
+        let fresh = acc.deg == 0;
+        let mut term = acc.term(x, y);
+        (term.prior, term.reach) = (false, term.reach + d);
+        acc.account(term, fresh);
+        assert!(!acc.refused());
+        acc.cached = acc.cached.or(x.cached);
+        let tau = if e != 0 { twist_factors_for_test(n / 2, e, s, 64) } else { vec![] };
+        let mode = if e != 0 { 2 } else if s != 1.0 { 1 } else { 0 };
+        let (plan, points) = (acc.plan, &mut *acc.points);
+        let zb = if sqr { &[][..] } else { &*y.points };
+        on_tables!(plan, acc.cached, |tw, rec| {
+            let roots = exact_roots(tw, points.len());
+            macro_rules! by_mode {
+                ($sqr:literal, $fresh:literal, $odd:literal) => {
+                    match mode {
+                        0 => recombine_shift::<$sqr, $fresh, $odd, false, false>(points, x.points, zb, rec, &roots, &tau, (s, s1)),
+                        1 => recombine_shift::<$sqr, $fresh, $odd, true, false>(points, x.points, zb, rec, &roots, &tau, (s, s1)),
+                        _ => recombine_shift::<$sqr, $fresh, $odd, false, true>(points, x.points, zb, rec, &roots, &tau, (s, s1)),
+                    }
+                };
+            }
+            match (sqr, fresh, odd) {
+                (true, true, true) => by_mode!(true, true, true),
+                (true, true, false) => by_mode!(true, true, false),
+                (true, false, true) => by_mode!(true, false, true),
+                (true, false, false) => by_mode!(true, false, false),
+                (false, true, true) => by_mode!(false, true, true),
+                (false, true, false) => by_mode!(false, true, false),
+                (false, false, true) => by_mode!(false, false, true),
+                (false, false, false) => by_mode!(false, false, false),
+            }
+        });
+    }
+
+    // The digit coefficients of `sum_j sign_j 2^shift_j x_j y_j`: linear (as long as `c`), or cyclic
+    // modulo `n` digits.
+    fn shifted_coefficients(terms: &[(&[u64], &[u64], u64, Sign)], c: &mut [i128], cyclic: bool) {
+        let n = c.len();
+        for &(x, y, shift, sign) in terms {
+            let (dx, dy) = (balanced_digits(x), balanced_digits(y));
+            let (d, rho) = (usize::try_from(shift / 16).unwrap(), shift % 16);
+            let k = if sign == Sign::Plus { 1i128 << rho } else { -(1i128 << rho) };
+            for (i, &a) in dx.iter().enumerate() {
+                for (j, &b) in dy.iter().enumerate() {
+                    let at = if cyclic { (i + j + d) % n } else { i + j + d };
+                    c[at] += k * a as i128 * b as i128;
+                }
+            }
+        }
+    }
+
+    // `invert_band`'s layout of the digits of `c` from `4 from`, `len` limbs: limbs below the top
+    // carried, then the top entry from the band's last limb and the one past it, in 192 bits.
+    fn band_columns(c: &[i128], from: usize, len: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+        let (mut lo, carry) = carried_band(c, from, len - 1);
+        let limb = |l: usize| (0..4).fold(0i128, |v, k| v + (c.get(4 * l + k).copied().unwrap_or(0) << (16 * k)));
+        let low = carry as i128 + limb(from + len - 1);
+        let rest = (low >> 64) + limb(from + len);
+        let (mut mid, mut hi) = (vec![0u64; len - 1], vec![0u64; len - 1]);
+        lo.push(low as u64);
+        mid.push(rest as u64);
+        hi.push((rest >> 64) as u64);
+        (lo, mid, hi)
+    }
+
+    // Under every backend: shifted, scaled and signed sums of products (squares among them) on
+    // linear plans, against the exact digit oracle, through `invert_band` and `invert_carried` at
+    // every band start; and on small cyclic plans every digit shift `d < 4 m` (both parities, so
+    // both endpoint fix-ups and every twist) with every `rho`.
+    #[test]
+    fn test_shifted_terms_match_an_exact_oracle() {
+        use crate::simd::{backends, cap_lanes};
+        let t = Tuning::default();
+        let mut rng = StdRng::seed_from_u64(59);
+        for (cap, name) in backends() {
+            cap_lanes(cap);
+            // Linear plans: shifts that keep every term within the plan's `len + 1` limbs.
+            for trial in 0..if RELEASE { 60 } else { 16 } {
+                let len: usize = rng.gen_range(2..70);
+                let count = rng.gen_range(1..5);
+                let ops: Vec<(Vec<u64>, Vec<u64>, u64, Sign)> = (0..count)
+                    .map(|j| {
+                        let la = rng.gen_range(1..=len.div_ceil(2));
+                        let lb = if j % 3 == 1 { la } else { rng.gen_range(1..=len + 1 - la) };
+                        let room = 64 * (len + 1 - la - lb) as u64;
+                        let shift = if j == 0 && trial % 2 == 0 { 0 } else { rng.gen_range(0..=room) };
+                        let sign = if rng.gen() { Sign::Plus } else { Sign::Minus };
+                        // Full digits (random, or the largest) where `2^rho` leaves room to prove them.
+                        let kind = if shift % 16 > 2 { 3 } else if trial % 4 == 3 { 2 } else { 0 };
+                        (operand(&mut rng, la, kind), operand(&mut rng, lb, kind), shift, sign)
+                    })
+                    .collect();
+                let terms: Vec<(&[u64], &[u64], u64, Sign)> = ops
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (x, y, sh, sg))| if j % 3 == 1 { (&x[..], &x[..], *sh, *sg) } else { (&x[..], &y[..], *sh, *sg) })
+                    .collect();
+                let weight: u64 = terms.iter().map(|(x, y, _, _)| SpectrumPlan::term_weight(x.len(), y.len())).sum();
+                let plan = SpectrumPlan::new(len, weight, &t).unwrap();
+                let mut c = vec![0i128; 4 * (len + 2)];
+                shifted_coefficients(&terms, &mut c, false);
+                for from in (0..len).step_by(if RELEASE { 1 } else { 3 }) {
+                    for l in [len - from, 1, (len - from).div_ceil(2), len + 1 - from] {
+                        let mut store = vec![0u64; (2 * count + 1) * plan.spectrum_len()];
+                        let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+                        let mut acc = plan.zeroed(parts.next().unwrap());
+                        let spectra: Vec<(Spectrum<'_>, Spectrum<'_>)> = ops
+                            .iter()
+                            .map(|(x, y, _, _)| (plan.forward(x, parts.next().unwrap()), plan.forward(y, parts.next().unwrap())))
+                            .collect();
+                        for (j, ((x, y), &(_, _, shift, sign))) in spectra.iter().zip(&terms).enumerate() {
+                            mul_add_shifted(&mut acc, x, if j % 3 == 1 { x } else { y }, shift, sign);
+                        }
+                        let what = format!("{name}: trial {trial} ({len} limbs), band {from} + {l}");
+                        if l + from <= len {
+                            let (mut lo, mut mid, mut hi) = (vec![1; l], vec![2; l], vec![3; l]);
+                            plan.invert_band(acc, from, &mut lo, &mut mid, &mut hi).unwrap();
+                            assert_eq!((lo, mid, hi), band_columns(&c, from, l), "{what}: invert_band");
+                        } else {
+                            let mut out = vec![0u64; l];
+                            let carry = plan.invert_carried(acc, from, &mut out).unwrap();
+                            assert_eq!((out, carry), carried_band(&c, from, l), "{what}: invert_carried");
+                        }
+                    }
+                }
+            }
+            // Cyclic plans: every digit shift and every `rho`, on one square and one product.
+            for m in [1, 2, 3, 5, 6, 9, 12] {
+                let plan = SpectrumPlan::cyclic(m, 2 * SpectrumPlan::term_weight(m, m), &t).unwrap();
+                let n = plan.transform_len();
+                let (a, b) = (operand(&mut rng, m, 3), operand(&mut rng, m, 3));
+                for d in 0..n as u64 {
+                    for rho in [0, 1, 7, 15].into_iter().chain([rng.gen_range(0..16)]) {
+                        let sign = if (d + rho) % 3 == 0 { Sign::Minus } else { Sign::Plus };
+                        let (sh1, sh2) = (16 * d + rho, 16 * (n as u64 - d) + 3 * d + rng.gen_range(0..16));
+                        let terms = [(&a[..], &a[..], sh1, sign), (&a[..], &b[..], sh2, Sign::Plus)];
+                        let mut c = vec![0i128; n];
+                        shifted_coefficients(&terms, &mut c, true);
+                        let mut store = vec![0u64; 3 * plan.spectrum_len()];
+                        let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+                        let mut acc = plan.zeroed(parts.next().unwrap());
+                        let (x, y) = (plan.forward(&a, parts.next().unwrap()), plan.forward(&b, parts.next().unwrap()));
+                        mul_add_shifted(&mut acc, &x, &x, sh1, sign);
+                        mul_add_shifted(&mut acc, &x, &y, sh2, Sign::Plus);
+                        let (mut lo, mut mid, mut hi) = (vec![0; m], vec![0; m], vec![0; m]);
+                        plan.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
+                        assert_eq!((lo, mid, hi), band_columns(&c, 0, m), "{name}: m {m}, d {d}, rho {rho}");
+                    }
+                }
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+
+    // Every legal band of small plans, linear and cyclic, through both inversions: a sum of a
+    // product, a shifted square and a shifted, negated product against the exact digit oracle.
+    #[test]
+    fn test_every_band_at_small_sizes() {
+        let t = Tuning::default();
+        let mut rng = StdRng::seed_from_u64(67);
+        let sizes = (1..=12usize).map(|len| (len, false)).chain([1, 2, 3, 5, 6, 9, 12].map(|m| (m, true)));
+        for (len, cyclic) in sizes {
+            let kind = if len % 2 == 0 { 0 } else { 3 };
+            let la = if cyclic { len } else { len.div_ceil(2) };
+            let (a, b) = (operand(&mut rng, la, kind), operand(&mut rng, len + 1 - la.min(len), kind));
+            let b = if cyclic { operand(&mut rng, len, kind) } else { b };
+            let sq = if cyclic { 64 * len as u64 + 16 * rng.gen_range(0..len as u64) + 1 } else { 64 * (len + 1 - 2 * la) as u64 };
+            let ab = if cyclic { rng.gen_range(0..128 * len as u64) & !12 } else { 0 };
+            let terms = [(&a[..], &b[..], 0, Sign::Plus), (&a[..], &a[..], sq & !14, Sign::Plus), (&b[..], &a[..], ab, Sign::Minus)];
+            let weight = 3 * SpectrumPlan::term_weight(len, len);
+            let plan = if cyclic { SpectrumPlan::cyclic(len, weight, &t) } else { SpectrumPlan::new(len, weight, &t) }.unwrap();
+            let mut c = vec![0i128; if cyclic { plan.transform_len() } else { 4 * (len + 2) }];
+            shifted_coefficients(&terms, &mut c, cyclic);
+            fn sum<'a>(plan: &'a SpectrumPlan<'a>, store: &'a mut [u64], a: &[u64], b: &[u64], terms: &[(&[u64], &[u64], u64, Sign)]) -> Spectrum<'a> {
+                let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+                let mut acc = plan.zeroed(parts.next().unwrap());
+                let (x, y) = (plan.forward(a, parts.next().unwrap()), plan.forward(b, parts.next().unwrap()));
+                for (j, &(_, _, shift, sign)) in terms.iter().enumerate() {
+                    let (p, q) = [(&x, &y), (&x, &x), (&y, &x)][j];
+                    mul_add_shifted(&mut acc, p, q, shift, sign);
+                }
+                acc
+            }
+            let mut store = vec![0u64; 3 * plan.spectrum_len()];
+            let most = if cyclic { len } else { len + 1 };
+            for from in 0..most {
+                for l in 1..=most - from {
+                    let what = format!("{len} limbs (cyclic {cyclic}), band {from} + {l}");
+                    let mut out = vec![0u64; l];
+                    let carry = plan.invert_carried(sum(&plan, &mut store, &a, &b, &terms), from, &mut out).unwrap();
+                    assert_eq!((out, carry), carried_band(&c, from, l), "{what}: invert_carried");
+                    if from + l <= len {
+                        let (mut lo, mut mid, mut hi) = (vec![1; l], vec![2; l], vec![3; l]);
+                        plan.invert_band(sum(&plan, &mut store, &a, &b, &terms), from, &mut lo, &mut mid, &mut hi).unwrap();
+                        assert_eq!((lo, mid, hi), band_columns(&c, from, l), "{what}: invert_band");
+                    }
+                }
+            }
+        }
+    }
+
+    // `bigbits-ntt`'s doctests, ported: the same `(lo, mid, hi)`.
+    #[test]
+    fn test_ntt_doctests_give_the_same_columns() {
+        let t = Tuning::default();
+        // x y - 2^64 y^2, for x = 3 + 2^64 and y = 5: coefficients 15 and 5 - 25 = -20.
+        let (x, y) = ([3u64, 1], [5u64]);
+        let weight = SpectrumPlan::term_weight(2, 1) + SpectrumPlan::term_weight(1, 1);
+        let plan = SpectrumPlan::new(3, weight, &t).unwrap();
+        let mut store = vec![0u64; 3 * plan.spectrum_len()];
+        let (xs, rest) = store.split_at_mut(plan.spectrum_len());
+        let (ys, accs) = rest.split_at_mut(plan.spectrum_len());
+        let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
+        let mut sum = plan.zeroed(&mut *accs);
+        sum.mul_add(&sx, &sy);
+        mul_add_shifted(&mut sum, &sy, &sy, 64, Sign::Minus);
+        let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+        plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
+        assert_eq!((lo, mid, hi), ([15, (-20i64) as u64], [0, u64::MAX], [0, u64::MAX]));
+        // `mul_add_terms`'s: `(lo, mid, hi)[0] = (15, 0, 0)`, `[1] = (-20, MAX, MAX)`.
+        assert_eq!((lo[0], mid[0], hi[0]), (15, 0, 0));
+        assert_eq!((lo[1], mid[1], hi[1]), (20u64.wrapping_neg(), u64::MAX, u64::MAX));
+        // The device doctest's `x y`: limbs 15 and 5.
+        let mut sum = plan.zeroed(&mut *accs);
+        sum.mul_add(&sx, &sy);
+        let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+        plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
+        assert_eq!((lo, mid, hi), ([15, 5], [0; 2], [0; 2]));
+        // The top entry holds the rest of the window, past 64 bits and signed: `(2^128 - 1)^2 =
+        // 1 - 2^129 + 2^256`, whose balanced digits are `1`, `-2 B^2` and `B^3`.
+        let big = [u64::MAX; 2];
+        let mut store = vec![0u64; 3 * plan.spectrum_len()];
+        let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+        let sb = plan.forward(&big, parts.next().unwrap());
+        for (len, want) in [(3, ([1, 0, u64::MAX - 1], [0, 0, u64::MAX], [0, 0, 0])), (2, ([1, 0, 0], [0, u64::MAX - 1, 0], [0, u64::MAX, 0]))] {
+            let mut sum = plan.zeroed(parts.next().unwrap());
+            sum.mul_add(&sb, &sb);
+            let (mut lo, mut mid, mut hi) = ([9u64; 3], [9u64; 3], [9u64; 3]);
+            plan.invert(sum, &mut lo[..len], &mut mid[..len], &mut hi[..len]).unwrap();
+            let (wlo, wmid, whi) = want;
+            assert_eq!((&lo[..len], &mid[..len], &hi[..len]), (&wlo[..len], &wmid[..len], &whi[..len]), "{len} limbs");
+        }
+    }
+
+    // A cyclic square shifted by any number of bits is `a^2 2^shift` modulo `B^m - 1`.
+    #[test]
+    fn test_shifted_cyclic_squares_fold_to_the_residue() {
+        let t = Tuning::default();
+        let mut rng = StdRng::seed_from_u64(61);
+        for m in [1, 3, 5, 12, 27, 45, 96] {
+            let plan = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
+            for i in 0..6 {
+                let a = operand(&mut rng, m, if i % 2 == 0 { 3 } else { 0 });
+                // Full digits only where `2^rho` leaves room to prove them.
+                let shift = rng.gen_range(0..2 * 64 * m as u64) & if i % 2 == 0 { !0 } else { !15 };
+                let mut store = vec![0u64; 2 * plan.spectrum_len()];
+                let (xs, accs) = store.split_at_mut(plan.spectrum_len());
+                let x = plan.forward(&a, xs);
+                let mut acc = plan.zeroed(accs);
+                mul_add_shifted(&mut acc, &x, &x, shift, Sign::Plus);
+                let (mut lo, mut mid, mut hi) = (vec![0; m], vec![0; m], vec![0; m]);
+                plan.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
+                // `sum_j (lo + mid B + hi B^2) B^j`, the top entry signed: fold it modulo `B^m - 1`.
+                let mut v = lo.clone();
+                v.extend([0, 0, 0]);
+                let negative = (hi[m - 1] as i64) < 0;
+                let top = [0u64, mid[m - 1], hi[m - 1]];
+                let mut with_top = v.clone();
+                add_into(&mut with_top[m - 1..], &top);
+                let folded = if negative {
+                    // Two's complement past limb `m + 1`: add `B^(m + 2) - B^(m + 2) mod (B^m - 1)`,
+                    // that is, drop the sign and subtract `B^2` (`B^(m + 2) = B^2` modulo `B^m - 1`).
+                    let mut r = residue(&with_top[..m + 2], m);
+                    let b2 = residue(&[0, 0, 1], m);
+                    sub_mod(&mut r, &b2);
+                    r
+                } else {
+                    residue(&with_top, m)
+                };
+                let mut want = residue(&schoolbook(&a, &a), m);
+                for _ in 0..shift {
+                    want = residue(&shl1(&want), m);
+                }
+                assert_eq!(folded, want, "m {m}, shift {shift}");
+            }
+        }
+    }
+
+    // `v << 1`, one limb longer.
+    fn shl1(v: &[u64]) -> Vec<u64> {
+        let mut out: Vec<u64> = v.iter().enumerate().map(|(i, &l)| (l << 1) | if i > 0 { v[i - 1] >> 63 } else { 0 }).collect();
+        out.push(v[v.len() - 1] >> 63);
+        out
+    }
+
+    // `r -= x` modulo `B^m - 1`, both reduced.
+    fn sub_mod(r: &mut [u64], x: &[u64]) {
+        let m = r.len();
+        let mut neg: Vec<u64> = x.iter().map(|&l| !l).collect();
+        neg.resize(m, u64::MAX);
+        let mut sum = r.to_vec();
+        sum.push(0);
+        add_into(&mut sum, &neg);
+        r.copy_from_slice(&residue(&sum, m));
+    }
+
+    // Each assert `invert_band` and `invert_carried` copy from `bigbits-ntt`, at its limit (which
+    // passes) and one past it (which panics).
+    fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> Option<String> {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let got = std::panic::catch_unwind(f);
+        std::panic::set_hook(hook);
+        got.err().map(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())
+    }
+
+    #[test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "it catches panics, which abort here")]
+    fn test_band_asserts_at_the_limit_and_one_past() {
+        let t = Tuning::default();
+        // The square of `[1, 2, 3]` (9 digits), which reaches digit 17.
+        let run = |len: usize, cyclic: bool, f: &dyn Fn(&SpectrumPlan<'_>, Spectrum<'_>)| {
+            let plan = if cyclic { SpectrumPlan::cyclic(len, 1000, &t) } else { SpectrumPlan::new(len, 1000, &t) }.unwrap();
+            let mut store = vec![0u64; plan.spectrum_len()];
+            let mut x = plan.forward(&[1, 2, 3], &mut store);
+            x.square();
+            f(&plan, x);
+        };
+        let band = |len: usize, cyclic: bool, from: usize, l: [usize; 3]| {
+            panics(move || {
+                run(len, cyclic, &|plan, x| {
+                    let (mut lo, mut mid, mut hi) = (vec![0; l[0]], vec![0; l[1]], vec![0; l[2]]);
+                    let _ = plan.invert_band(x, from, &mut lo, &mut mid, &mut hi);
+                })
+            })
+        };
+        let carried = |len: usize, cyclic: bool, from: usize, l: usize| {
+            panics(move || {
+                run(len, cyclic, &|plan, x| {
+                    let _ = plan.invert_carried(x, from, &mut vec![0; l]);
+                })
+            })
+        };
+        let says = |got: Option<String>, what: &str| assert!(got.as_deref().is_some_and(|m| m.contains(what)), "{got:?} for {what:?}");
+        // Equal lengths.
+        assert_eq!(band(5, false, 0, [2, 2, 2]), None);
+        says(band(5, false, 0, [2, 3, 2]), "a band's limbs differ in length: 2, 3, 2");
+        says(band(5, false, 0, [2, 2, 1]), "a band's limbs differ in length: 2, 2, 1");
+        // `from + len <= len()` (`invert_band`), `<= len() + 1` (`invert_carried`), `<= m` (cyclic).
+        assert_eq!(band(5, false, 1, [4; 3]), None);
+        says(band(5, false, 1, [5; 3]), "coefficients 1 to 6 are past the plan's 5");
+        assert_eq!(carried(5, false, 1, 5), None);
+        says(carried(5, false, 1, 6), "limbs 1 to 7 are past the plan's 5 and its carry limb");
+        assert_eq!(band(3, true, 1, [2; 3]), None);
+        says(band(3, true, 1, [3; 3]), "coefficients 1 to 4 are past the plan's 3");
+        assert_eq!(carried(3, true, 0, 3), None);
+        says(carried(3, true, 1, 3), "limbs 1 to 4 are past the cyclic plan's 3");
+        // The reach: `R <= 4 (from + len() + 1)`. The square reaches digit 17: `len() = 4` (20) holds
+        // it, `len() = 3` (16) does not, from 0; from 1 it does (20).
+        assert_eq!(band(4, false, 0, [1; 3]), None);
+        says(band(3, false, 0, [1; 3]), "coefficients from 0 take what wraps from digit 16 on, and a term reaches digit 17");
+        assert_eq!(band(3, false, 1, [1; 3]), None);
+        assert_eq!(carried(4, false, 0, 5), None);
+        says(carried(3, false, 0, 4), "a term reaches digit 17");
+        // Cyclic plans wrap by design: no reach to check.
+        assert_eq!(band(3, true, 0, [3; 3]), None);
     }
 
     #[test]

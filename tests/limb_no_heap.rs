@@ -128,6 +128,35 @@ fn cyclic_limb_spectra_on_lent_tables_take_no_heap() {
     }
 }
 
+// `invert` and `invert_band` write their columns without the heap either.
+#[test]
+fn limb_columns_on_lent_tables_take_no_heap() {
+    let t = Tuning::default();
+    let (a, b) = (limbs(70, 6), limbs(90, 7));
+    let len = a.len() + b.len() - 1;
+    let terms = SpectrumPlan::term_weight(a.len(), b.len());
+    let want = schoolbook(&a, &b);
+    let mut tables = vec![0u64; SpectrumPlan::table_len(len, terms).unwrap()];
+    let need = SpectrumPlan::new(len, terms, &t).unwrap().spectrum_len();
+    let mut store = vec![0u64; 2 * need];
+    let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+    let got = allocations(|| {
+        let plan = SpectrumPlan::new_in(len, terms, &mut tables, &t).unwrap();
+        let (xs, ys) = store.split_at_mut(need);
+        let mut x = plan.forward(&a, &mut *xs);
+        x.mul_assign(&plan.forward(&b, &mut *ys));
+        plan.invert(x, &mut lo, &mut mid, &mut hi).unwrap();
+        let mut x = plan.forward(&a, xs);
+        x.mul_assign(&plan.forward(&b, ys));
+        let (mut l, mut m, mut h) = ([0u64; 4], [0u64; 4], [0u64; 4]);
+        plan.invert_band(x, 0, &mut l, &mut m, &mut h).unwrap();
+        assert!(l[..3] == want[..3] && m[..3] == [0; 3] && h[..3] == [0; 3]);
+    });
+    assert_eq!(got, 0);
+    assert_eq!(lo[..len - 1], want[..len - 1]);
+    assert_eq!((lo[len - 1], mid[len - 1], hi[len - 1]), (want[len - 1], want[len], 0));
+}
+
 // Stack storage sized by the published lines: `SPECTRUM_SLOPE * len / 2 + SPECTRUM_EXTRA` words.
 #[test]
 fn limb_spectra_on_the_stack_take_no_heap() {

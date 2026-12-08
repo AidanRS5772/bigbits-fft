@@ -328,7 +328,32 @@ fn limb_spectra() -> Result<(), FftError> {
     }
     let canonical = |v: Vec<u64>| if v.iter().all(|&l| l == u64::MAX) { vec![0; v.len()] } else { v };
     assert_eq!(canonical(lhs), canonical(rhs));
-    println!("limb: a b + c d in one carried inversion; a square modulo B^{m} - 1");
+
+    // `bigbits-ntt`'s columns: `invert` (and `invert_band` from limb 3, where `x`'s three zero
+    // limbs leave nothing below to spill) give limbs below a signed 192-bit top entry that holds the
+    // rest, so that `sum_j (lo + mid B + hi B^2) B^j` is the band's value.
+    let x: Vec<u64> = [0, 0, 0].into_iter().chain(limbs(47, 19)).collect();
+    let y = limbs(40, 20);
+    let len = x.len() + y.len() - 1;
+    let plan = limb::SpectrumPlan::new(len, limb::SpectrumPlan::term_weight(x.len(), y.len()), &t)?;
+    let want = schoolbook(&x, &y);
+    for from in [0, 3] {
+        let w = plan.spectrum_len();
+        let (xs, ys) = store[..2 * w].split_at_mut(w);
+        let mut sx = plan.forward(&x, xs);
+        sx.mul_assign(&plan.forward(&y, ys));
+        let n = len - from;
+        let (mut lo, mut mid, mut hi) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
+        if from == 0 {
+            plan.invert(sx, &mut lo, &mut mid, &mut hi)?;
+        } else {
+            plan.invert_band(sx, from, &mut lo, &mut mid, &mut hi)?;
+        }
+        assert_eq!(lo[..n - 1], want[from..len - 1]);
+        assert!(mid[..n - 1].iter().chain(&hi[..n - 1]).all(|&l| l == 0));
+        assert_eq!((lo[n - 1], mid[n - 1], hi[n - 1]), (want[len - 1], want[len], 0));
+    }
+    println!("limb: a b + c d in one carried inversion; a square modulo B^{m} - 1; ntt-style columns");
     Ok(())
 }
 

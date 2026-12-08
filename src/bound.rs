@@ -42,9 +42,11 @@
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core`.
 //!
-//! Recombination (`recombine_pair`, every `recombine_range`): `MU`. Its out-of-place `ACC` variant
-//! (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an accumulator, one rounding
-//! a component (`LIMB_K_ACC`, "Limb spectra" below).
+//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`): `MU`. Its
+//! out-of-place `ACC` variant (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an
+//! accumulator, one rounding a component (`LIMB_K_ACC`, "Limb spectra" below). Its shifted variant
+//! (`recombine_shift`: `shift_halves` between the two) is not yet behind any public call, and has
+//! no constant here until it is.
 //!
 //! A `2^t` core runs: untwiddled radix-2 (`t = 1`); top twiddled radix-2 (`t >= 3` odd);
 //! `floor(t/2) - 1` twiddled radix-4 + untwiddled radix-4 (`t >= 2`). AVX-512 (`t >= 4`) replaces
@@ -852,7 +854,7 @@ pub(crate) fn operand_bound(m: usize, norm_a_sq: u128, norm_b_sq: u128) -> f64 {
 // --- Limb spectra (`limb.rs`): the exact sum `S` ---
 //
 // A degree-2 `limb::Spectrum` is a sum of terms `T_j = x_j y_j`, each recombined from two forward
-// transforms with `Product`'s op graph (`recombine_pair`, so `MU`) and stored into a fresh
+// transforms with `Product`'s op graph (`recombine_halves`, `mirror_pair`, so `MU`) and stored into a fresh
 // accumulator (`mul_assign`, `square`, a first `mul_add`) or added to it with one rounding per
 // component (`recombine_acc::<_, false>`). After the backward transform and the `1 / 4m` scale its
 // error is at most `B = S 2^-69`, with `S` exact in `u128` (saturating):

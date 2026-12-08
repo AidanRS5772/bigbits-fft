@@ -203,34 +203,71 @@ pub(crate) fn decompose_packed<const NORM: bool>(buf: &[u64], dst: &mut [Complex
 }
 
 // One mirror pair of the stages'-order real-FFT recombination: `za[k], za[m-k]` (and `zb`'s, unless
-// `SQR`) with root `w` -> `4 Zc` at `k` and at `m-k`. Every recombination kernel runs this op graph
-// (`MU` in `bound.rs` audits it).
+// `SQR`) with root `w` -> the product's even and odd halves `(ec, oc)` at `k`, `4 Ec_k` and `4 Oc_k`.
+// Every recombination kernel runs this op graph (`MU` in `bound.rs` audits it).
 #[inline(always)]
 #[allow(clippy::type_complexity)]
-fn recombine_pair<V: Lanes, const SQR: bool>(
+fn recombine_halves<V: Lanes, const SQR: bool>(
     (zak, zam): ((V, V), (V, V)),
     (zbk, zbm): ((V, V), (V, V)),
     w: (V, V),
 ) -> ((V, V), (V, V)) {
     let ea = (zak.0.vadd(zam.0), zak.1.vsub(zam.1));
     let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
-    let (ec, oc) = if !SQR {
+    if !SQR {
         let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
         let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
         (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
     } else {
         let eo = cmul(ea, oa);
         (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
-    };
+    }
+}
+
+// The halves back to `4 Zc` at `k` (`ec + i oc`) and at `m - k` (`conj(ec) + i conj(oc)`).
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+fn mirror_pair<V: Lanes>((ec, oc): ((V, V), (V, V))) -> ((V, V), (V, V)) {
     ((ec.0.vsub(oc.1), ec.1.vadd(oc.0)), (ec.0.vadd(oc.1), oc.0.vsub(ec.1)))
+}
+
+// A shifted term's halves (`limb::Spectrum`, shifts of `d = 2 e + ODD` digits and a scale `s = ±2^rho`):
+// one digit (`ODD`) maps the halves `(E, O)` at `k` to `(w O, E)`, `w = w_m^k` the pair's root, wrap
+// included; `e` digits more twist both by `tau_k = w_m^(e k)` (`TWIST`: `tau`, `s` folded in, one
+// `cmul` each), or else `s` scales them (`SCALED`, exact). The mirror slot `m - k` follows by
+// `mirror_pair`'s conjugates.
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+fn shift_halves<V: Lanes, const ODD: bool, const SCALED: bool, const TWIST: bool>(
+    (ec, oc): ((V, V), (V, V)),
+    w: (V, V),
+    tau: (V, V),
+    s: V,
+) -> ((V, V), (V, V)) {
+    let (ec, oc) = if ODD { (cmul(oc, w), ec) } else { (ec, oc) };
+    if TWIST {
+        (cmul(ec, tau), cmul(oc, tau))
+    } else if SCALED {
+        ((ec.0.vmul(s), ec.1.vmul(s)), (oc.0.vmul(s), oc.1.vmul(s)))
+    } else {
+        (ec, oc)
+    }
 }
 
 // Stages'-order real-FFT recombination: `za[k], za[m-k]` (+ `zb` if `!SQR`) -> `4 Zc` in `dst`,
 // stored (`!ACC`; `dst` may be `za`, in place) or added to `dst` by `cadd` (`ACC`: one rounding a
-// component, `bound::LIMB_K_ACC`).
+// component, `bound::LIMB_K_ACC`); shifted as `shift_halves` (`tau` at absolute positions, `s`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool, const ACC: bool>(
+unsafe fn recombine_range<
+    V: Lanes,
+    const SQR: bool,
+    const TW: bool,
+    const ACC: bool,
+    const ODD: bool,
+    const SCALED: bool,
+    const TWIST: bool,
+>(
     dst: *mut Complex,
     za: *const Complex,
     zb: *const Complex,
@@ -240,13 +277,17 @@ unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool, const ACC: 
     tw_off: usize,
     len: usize,
     block_tw: Complex,
+    tau: *const Complex,
+    s: f64,
 ) {
     debug_assert!(len.is_multiple_of(V::N));
     let (za_f, za_r) = (za.add(fwd_off), za.add(rev_off));
     let (zb_f, zb_r) = if SQR { (zb, zb) } else { (zb.add(fwd_off), zb.add(rev_off)) };
     let (dst_f, dst_r) = (dst.add(fwd_off), dst.add(rev_off));
+    let tau_f = if TWIST { tau.add(fwd_off) } else { tau };
     let tw_p = tw.add(tw_off);
     let bt = (V::splat(block_tw.re), V::splat(block_tw.im));
+    let sv = V::splat(s);
     let mut r = 0;
     while r < len {
         let za_pair = (V::load_complex(za_f.add(r)), V::load_complex_rev(za_r.sub(r)));
@@ -255,7 +296,13 @@ unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool, const ACC: 
             w = cmul(w, bt);
         }
         let zb_pair = if SQR { za_pair } else { (V::load_complex(zb_f.add(r)), V::load_complex_rev(zb_r.sub(r))) };
-        let (at_k, at_mk) = recombine_pair::<V, SQR>(za_pair, zb_pair, w);
+        let halves = recombine_halves::<V, SQR>(za_pair, zb_pair, w);
+        let (at_k, at_mk) = if ODD || SCALED || TWIST {
+            let t = if TWIST { V::load_complex(tau_f.add(r)) } else { bt };
+            mirror_pair(shift_halves::<V, ODD, SCALED, TWIST>(halves, w, t, sv))
+        } else {
+            mirror_pair(halves)
+        };
         if ACC {
             let (acc_k, acc_mk) = (V::load_complex(dst_f.add(r)), V::load_complex_rev(dst_r.sub(r)));
             let (sum_k, sum_mk) = (cadd(acc_k, at_k), cadd(acc_mk, at_mk));
@@ -269,15 +316,19 @@ unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool, const ACC: 
     }
 }
 
-// The whole recombination of `m` points of `za` (and `zb`) into `dst`, which may be `za`.
+// The whole recombination of `m` points of `za` (and `zb`) into `dst`, which may be `za`; shifted as
+// `shift_halves`, where `s1 = (-1)^e s` is `tau` at slot 1 (`k = m / 2`), exactly.
 #[inline(always)]
-unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool>(
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool, const ODD: bool, const SCALED: bool, const TWIST: bool>(
     dst: *mut Complex,
     za: *const Complex,
     zb: *const Complex,
     m: usize,
     rec_tw: &[Complex],
     roots: &[Complex],
+    tau: *const Complex,
+    (s, s1): (f64, f64),
 ) {
     debug_assert!(m >= 2 && m.is_multiple_of(2));
     let (part, twos) = size_parts(m).expect("valid packed complex size");
@@ -286,11 +337,21 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool>(
     let pure_pow2 = odd == 1;
     debug_assert!(roots.len() > (odd - 1) / 2, "recombination of {m} points lent {} block roots", roots.len());
 
-    // Self-conjugate endpoints in block 0: slot 0 (`w = +1`) and slot 1 (`w = -1`).
+    // Self-conjugate endpoints in block 0: slot 0 (`w = +1`) and slot 1 (`w = -1`). Their halves are
+    // real, `(Ec, Oc)` as `(re, im)`: a digit's shift maps slot 0's to `(Oc, Ec)` and slot 1's to
+    // `(-Oc, Ec)`, and the twist there is `1` and `(-1)^e`, all exact.
     let (a0, a1) = (*za, *za.add(1));
     let (b0, b1) = if SQR { (a0, a1) } else { (*zb, *zb.add(1)) };
-    let e0 = Complex::new(4.0 * (a0.re * b0.re + a0.im * b0.im), 4.0 * (a0.re * b0.im + a0.im * b0.re));
-    let e1 = Complex::new(4.0 * (a1.re * b1.re - a1.im * b1.im), 4.0 * (a1.re * b1.im + a1.im * b1.re));
+    let mut e0 = Complex::new(4.0 * (a0.re * b0.re + a0.im * b0.im), 4.0 * (a0.re * b0.im + a0.im * b0.re));
+    let mut e1 = Complex::new(4.0 * (a1.re * b1.re - a1.im * b1.im), 4.0 * (a1.re * b1.im + a1.im * b1.re));
+    if ODD {
+        e0 = Complex::new(e0.im, e0.re);
+        e1 = Complex::new(-e1.im, e1.re);
+    }
+    if SCALED || TWIST {
+        e0 = Complex::new(e0.re * s, e0.im * s);
+        e1 = Complex::new(e1.re * s1, e1.im * s1);
+    }
     if ACC {
         let (d0, d1) = ((*dst).re, (*dst).im);
         let (d2, d3) = ((*dst.add(1)).re, (*dst.add(1)).im);
@@ -307,9 +368,9 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool>(
     while half < core / 2 {
         let (fwd_off, rev_off, tw_off) = (2 * half, 4 * half - 1, if pure_pow2 { half } else { 2 * half });
         if half >= V::N {
-            recombine_range::<V, SQR, false, ACC>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE);
+            recombine_range::<V, SQR, false, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE, tau, s);
         } else {
-            recombine_range::<f64, SQR, false, ACC>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE);
+            recombine_range::<f64, SQR, false, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE, tau, s);
         }
         half *= 2;
     }
@@ -319,9 +380,9 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool>(
         let rev_off = RESIDUE_BLOCKS[part][odd - r] as usize * core + core - 1;
         let bt = roots[r];
         if core >= V::N {
-            recombine_range::<V, SQR, true, ACC>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt);
+            recombine_range::<V, SQR, true, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt, tau, s);
         } else {
-            recombine_range::<f64, SQR, true, ACC>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt);
+            recombine_range::<f64, SQR, true, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt, tau, s);
         }
     }
 }
@@ -330,7 +391,7 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool>(
 unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) {
     debug_assert!(SQR || zb.len() >= za.len());
     let (m, p) = (za.len(), za.as_mut_ptr());
-    recombine_to::<V, SQR, false>(p, p, zb.as_ptr(), m, rec_tw, roots);
+    recombine_to::<V, SQR, false, false, false, false>(p, p, zb.as_ptr(), m, rec_tw, roots, core::ptr::null(), (1.0, 1.0));
 }
 
 // Out of place into `acc`: stores the recombination when `FRESH`, else adds it to `acc`.
@@ -342,18 +403,48 @@ unsafe fn recombine_acc_on<V: Lanes, const SQR: bool, const FRESH: bool>(
     rec_tw: &[Complex],
     roots: &[Complex],
 ) {
+    recombine_shift_on::<V, SQR, FRESH, false, false, false>(acc, za, zb, rec_tw, roots, &[], (1.0, 1.0));
+}
+
+// `recombine_acc_on` of a shifted term (`shift_halves`): `tau[p]` the twist at every forward position
+// `p` (read only when `TWIST`), `(s, s1)` the scale and the exact twist at slot 1.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_shift_on<V: Lanes, const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool, const TWIST: bool>(
+    acc: &mut [Complex],
+    za: &[Complex],
+    zb: &[Complex],
+    rec_tw: &[Complex],
+    roots: &[Complex],
+    tau: &[Complex],
+    scales: (f64, f64),
+) {
     let m = acc.len();
     assert!(za.len() == m && (SQR || zb.len() == m), "a recombination into {m} points was given {} and {}", za.len(), zb.len());
+    assert!(!TWIST || tau.len() == m, "a twist of {} points for a recombination into {m}", tau.len());
+    let (dst, tau) = (acc.as_mut_ptr(), tau.as_ptr());
     if FRESH {
-        recombine_to::<V, SQR, false>(acc.as_mut_ptr(), za.as_ptr(), zb.as_ptr(), m, rec_tw, roots);
+        recombine_to::<V, SQR, false, ODD, SCALED, TWIST>(dst, za.as_ptr(), zb.as_ptr(), m, rec_tw, roots, tau, scales);
     } else {
-        recombine_to::<V, SQR, true>(acc.as_mut_ptr(), za.as_ptr(), zb.as_ptr(), m, rec_tw, roots);
+        recombine_to::<V, SQR, true, ODD, SCALED, TWIST>(dst, za.as_ptr(), zb.as_ptr(), m, rec_tw, roots, tau, scales);
     }
 }
 
 // `roots`: `w_m^r` for every `r <= (odd - 1) / 2` (`exact_roots`), so block twiddles are read, not computed.
 by_arch!(pub(crate) fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
 by_arch!(pub(crate) fn recombine_acc<const SQR: bool, const FRESH: bool>(acc: &mut [Complex], za: &[Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_acc_on);
+by_arch!(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn recombine_shift<const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool, const TWIST: bool>(
+        acc: &mut [Complex],
+        za: &[Complex],
+        zb: &[Complex],
+        rec_tw: &[Complex],
+        roots: &[Complex],
+        tau: &[Complex],
+        scales: (f64, f64),
+    ) => recombine_shift_on
+);
 
 // Diagnostic `ERR == true` path (`dev::product_raw`): exact scale-and-round + carry, tracking max rounding error.
 // `proven`: the lengths are guaranteed a priori, so the carries are an exact product's. This path checks
@@ -501,6 +592,15 @@ unsafe fn scale_and_carry_on<V: Lanes, const CHECK: bool>(x: &[Complex], scale: 
 }
 
 by_arch!(pub(crate) fn scale_and_carry<const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> i64 => scale_and_carry_on);
+
+// The value of limb `idx` of `x` (its four digits scaled by `1 / scale` and rounded, `CHECK`: raising
+// `dist` as `scale_limbs`), exactly: `|value| < 2^99` while every coefficient is under `2^50`.
+pub(crate) fn scaled_value<const CHECK: bool>(x: &[Complex], idx: usize, scale: usize, dist: &mut f64) -> i128 {
+    assert!(2 * idx + 2 <= x.len(), "limb {idx} of {} points", x.len());
+    // SAFETY: the limb's four digits are the points `2 idx` and `2 idx + 1` of `x`.
+    let (lo, hi) = unsafe { scaled_limb::<CHECK>(x.as_ptr() as *const f64, idx, 1.0 / scale as f64, dist) };
+    lo as i128 + ((hi as i128) << 64)
+}
 
 // The exact sum of squares of `x`'s balanced digits (integers of magnitude at most `2^16`): f64
 // sums over blocks of `2^20` digits, where every partial sum is an integer below `2^53` and so
