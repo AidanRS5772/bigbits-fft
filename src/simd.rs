@@ -1,10 +1,15 @@
 //! Complex `f64` type, pure-`core` trigonometry and rounding, vector SIMD backends (`Lanes`),
 //! runtime x86-64 CPU detection in `core`, and compile-time/runtime dispatch macros.
 
-use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// A complex number in double-precision floating point (`re + i * im`), laid out as two
 /// consecutive `f64` values (`#[repr(C)]`, matching `[f64; 2]` and `num_complex::Complex<f64>`).
+///
+/// It converts from a real `f64` (imaginary part `+0.0`), from `(re, im)` and `[re, im]`, and back
+/// into either pair. Besides complex `+`, `-`, `*` (and their assigning forms) and unary `-`, a real
+/// `f64` multiplies it from either side and divides it, rounding each part once: `c / s` divides
+/// both parts by `s`; it does not multiply by `1 / s`. `Display` prints `re±imi`, such as `1.5-2i`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex {
@@ -17,6 +22,8 @@ impl Complex {
     pub const ZERO: Complex = Complex { re: 0.0, im: 0.0 };
     /// `1 + 0i`.
     pub const ONE: Complex = Complex { re: 1.0, im: 0.0 };
+    /// The imaginary unit `0 + 1i`.
+    pub const I: Complex = Complex { re: 0.0, im: 1.0 };
 
     /// `re + i * im`.
     #[inline(always)]
@@ -24,14 +31,17 @@ impl Complex {
         Complex { re, im }
     }
 
-    /// Complex conjugate `re - i * im`.
+    /// Complex conjugate `re - i * im`, as a new value; `self` is unchanged.
     #[inline(always)]
+    #[must_use]
     pub const fn conj(self) -> Self {
         Complex { re: self.re, im: -self.im }
     }
 
-    /// Real scalar multiple `(re * s) + i * (im * s)`.
+    /// Real scalar multiple `(re * s) + i * (im * s)`, as a new value (the same as `self * s`);
+    /// `self` is unchanged.
     #[inline(always)]
+    #[must_use]
     pub const fn scale(self, s: f64) -> Self {
         Complex { re: self.re * s, im: self.im * s }
     }
@@ -98,6 +108,105 @@ impl MulAssign for Complex {
     #[inline(always)]
     fn mul_assign(&mut self, rhs: Self) {
         *self = *self * rhs;
+    }
+}
+
+/// `(re * s) + i * (im * s)`, the same as [`Complex::scale`].
+impl Mul<f64> for Complex {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: f64) -> Self {
+        self.scale(rhs)
+    }
+}
+
+/// `(s * re) + i * (s * im)`.
+impl Mul<Complex> for f64 {
+    type Output = Complex;
+    #[inline(always)]
+    fn mul(self, rhs: Complex) -> Complex {
+        Complex { re: self * rhs.re, im: self * rhs.im }
+    }
+}
+
+impl MulAssign<f64> for Complex {
+    #[inline(always)]
+    fn mul_assign(&mut self, rhs: f64) {
+        *self = self.scale(rhs);
+    }
+}
+
+/// `(re / s) + i * (im / s)`: each part divided by `s` and rounded once.
+impl Div<f64> for Complex {
+    type Output = Self;
+    #[inline(always)]
+    fn div(self, rhs: f64) -> Self {
+        Complex { re: self.re / rhs, im: self.im / rhs }
+    }
+}
+
+impl DivAssign<f64> for Complex {
+    #[inline(always)]
+    fn div_assign(&mut self, rhs: f64) {
+        *self = *self / rhs;
+    }
+}
+
+/// `re + 0i`.
+impl From<f64> for Complex {
+    #[inline(always)]
+    fn from(re: f64) -> Self {
+        Complex { re, im: 0.0 }
+    }
+}
+
+/// `(re, im)`.
+impl From<(f64, f64)> for Complex {
+    #[inline(always)]
+    fn from((re, im): (f64, f64)) -> Self {
+        Complex { re, im }
+    }
+}
+
+/// `[re, im]`, the same layout as `Complex`.
+impl From<[f64; 2]> for Complex {
+    #[inline(always)]
+    fn from([re, im]: [f64; 2]) -> Self {
+        Complex { re, im }
+    }
+}
+
+/// `(re, im)`.
+impl From<Complex> for (f64, f64) {
+    #[inline(always)]
+    fn from(c: Complex) -> Self {
+        (c.re, c.im)
+    }
+}
+
+/// `[re, im]`, the same layout as `Complex`.
+impl From<Complex> for [f64; 2] {
+    #[inline(always)]
+    fn from(c: Complex) -> Self {
+        [c.re, c.im]
+    }
+}
+
+/// Prints `re`, the sign of `im`, `|im|` and `i`: `1.5+2i`, `1.5-2i`, `0-0i`, `inf-infi`,
+/// `NaN+NaNi`. Each part prints as its `f64` does (shortest round-trip digits, never an exponent).
+/// A precision (`{:.3}`) applies to both parts and `+` (`{:+}`) to the real part; width, fill and
+/// alignment are ignored.
+impl core::fmt::Display for Complex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The sign bit picks the separator, so a `-0.0` part prints as `-0i`; NaN prints `+NaNi`.
+        let (sep, im) = if self.im.is_sign_negative() && !self.im.is_nan() { ('-', -self.im) } else { ('+', self.im) };
+        let re = self.re;
+        match (f.precision(), f.sign_plus()) {
+            (Some(p), true) => write!(f, "{re:+.p$}{sep}{im:.p$}i"),
+            (Some(p), false) => write!(f, "{re:.p$}{sep}{im:.p$}i"),
+            (None, true) => write!(f, "{re:+}{sep}{im}i"),
+            (None, false) => write!(f, "{re}{sep}{im}i"),
+        }
     }
 }
 
