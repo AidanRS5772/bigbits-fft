@@ -236,8 +236,9 @@ pub(crate) fn transform_rhos(n: usize) -> (f64, f64) {
 //   floor `|s| F + F` bilinear, `F` linear). Otherwise the twist keeps unit modulus and `s` multiplies
 //   `cmul(p, w)` (`SHIFT_POST_*`; floor `|s| k F + F`, `k` from `PRE_SCALE_FLOORS_*`).
 // - A spectrum's measured `max_k fl(|Z~_k|^2)` may come from the operation that wrote its points
-//   (`Spectrum`'s cache) instead of a re-measure: both evaluate `re^2 + im^2` with two roundings
-//   (fused or not), which `meas_inf`'s `4u` covers.
+//   (`Spectrum`'s cache) instead of a re-measure: both evaluate `re^2 + im^2` either fused (two
+//   roundings) or not (three: `fl(fl(re^2) + fl(im^2))`), so the exact value is at most
+//   `m / (1 - u)^2 <= m (1 + 4u)`, which `meas_inf`'s `4u` covers (underflow: `SUBNORMAL_SQ_FLOOR`).
 
 pub(crate) const NORM_BLOCK: usize = 1024;
 pub(crate) const NORM_FACTOR: f64 = 1.0 + ((NORM_BLOCK + 16) as f64) * U_F64;

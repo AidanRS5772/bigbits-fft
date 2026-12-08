@@ -1110,7 +1110,9 @@ impl Spectrum<'_> {
 }
 
 // The kernel of `bilinear_add`: `(max_sq_x, max_sq_y, sum_sq, max_sq)`, the operands' maxima only
-// under `TRACK`.
+// under `TRACK`. The shifted `TRACK = false` copies cost code size (about 70 KB per x86 backend) but
+// were measured faster: skipping the operands' measure saves 3-16% of a shifted product on the M1
+// from 256 points up.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn bilinear_kernel<const SQR: bool, const CONJ: bool, const TRACK: bool>(
@@ -2861,6 +2863,8 @@ mod loader_tests {
                                 );
                             }
                         }
+                        // Without 64-bit atomics `MaxSq` never caches.
+                        #[cfg(target_has_atomic = "64")]
                         assert!(acc_a.max_sq.get().is_some() || name == "neg", "{what}: the output is measured");
                     }
                     // Keep the magnitudes moderate for the next round.
