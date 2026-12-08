@@ -89,10 +89,11 @@ macro_rules! tuning {
         /// ```
         /// use bigbits_fft::Tuning;
         ///
-        /// let tuning = Tuning::preset(1).with_leaf_log(11).with_prefetch_from(None);
-        /// assert_eq!((tuning.leaf_log(), tuning.prefetch_from()), (11, None));
+        /// let tuning = Tuning::preset(1).with_line(256);
+        /// assert_eq!(tuning.line(), 256);
         /// let tuning = tuning.with_named("line", Some(128)).unwrap();
         /// assert_eq!(tuning.named("line"), Some(Some(128)));
+        /// assert_eq!(Tuning::NAMES, ["line"]);
         /// ```
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub struct Tuning {
@@ -186,6 +187,12 @@ macro_rules! tuning {
 
 tuning! {
     pub {
+        /// The bytes of a cache line, how far apart a spectrum's reordering into natural order asks
+        /// for its runs ahead: 8 to 4,096. Only the crate's own tools reorder a spectrum; no plan
+        /// reads this.
+        line, with_line: usize = |v| within(v, 8, 1 << 12);
+    }
+    crate {
         /// The power-of-two core's depth-first cache leaf, as `log2(points)`: 4 to 30. Blocks
         /// larger than `2^leaf_log` run top radix-4 layers depth-first so each leaf stays in cache.
         leaf_log, with_leaf_log: u32 = |v| within(v as usize, 4, 30) as u32;
@@ -194,10 +201,6 @@ tuning! {
         prefetch_from, with_prefetch_from: Option<usize> = |v| v;
         /// Points ahead prefetched by outer radix-5 and radix-7 stages (0 to 2^20).
         prefetch_ahead, with_prefetch_ahead: usize = |v| within(v, 0, 1 << 20);
-        /// Cache line size in bytes for spectrum reordering prefetch (8 to 4,096).
-        line, with_line: usize = |v| within(v, 8, 1 << 12);
-    }
-    crate {
         /// Points per run in `Spectrum::mul_add_shifted`'s stack twist table (power of two, 16 to 1,024).
         twist_run, with_twist_run: usize = |v| 1 << within(v, 16, 1024).ilog2();
         /// Runs ahead prefetched during tiled bit-reversal reordering (0 to 64).

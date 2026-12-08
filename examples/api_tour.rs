@@ -30,14 +30,11 @@ fn main() -> Result<(), FftError> {
 
 fn tunings() {
     assert_eq!(Tuning::default(), Tuning::preset(1));
-    let mine = Tuning::default()
-        .with_leaf_log(11)
-        .with_prefetch_from(Some(1 << 16))
-        .with_named("line", Some(128))
-        .unwrap();
-    assert_eq!((mine.leaf_log(), mine.prefetch_from(), mine.line()), (11, Some(1 << 16), 128));
-    assert!(mine.with_named("prefetch_from", None).unwrap().named("prefetch_from") == Some(None));
-    assert!(mine.with_named("leaf_log", None).is_none());
+    let mine = Tuning::default().with_line(256);
+    assert_eq!(mine.line(), 256);
+    let mine = mine.with_named("line", Some(128)).unwrap();
+    assert_eq!(mine.named("line"), Some(Some(128)));
+    assert!(mine.with_named("line", None).is_none() && mine.with_named("leaf_log", Some(11)).is_none());
     assert!(Tuning::NAMES.iter().all(|name| mine.named(name).is_some()));
     println!("Tuning: {mine:?}");
 }

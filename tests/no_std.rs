@@ -217,5 +217,5 @@ fn errors_and_tuning_work_without_std() {
     let sp_err = FftError::UnprovenSpectrum { len: 16 };
     assert!(!sp_err.to_string().is_empty());
     assert_eq!(format!("{:?}", Tuning::preset(1)), "Tuning::preset(1)");
-    assert_eq!(format!("{:?}", Tuning::preset(1).with_leaf_log(12)), "Tuning::preset(1).with_leaf_log(12)");
+    assert_eq!(format!("{:?}", Tuning::preset(1).with_line(256)), "Tuning::preset(1).with_line(256)");
 }
