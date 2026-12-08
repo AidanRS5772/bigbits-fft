@@ -2,13 +2,15 @@
 //! every plan on caller-lent tables, held to the build with `std` by an exact digest of every
 //! integer limb written and tight ground-truth checks on complex outputs.
 
-use bigbits_fft::{Complex, Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
+use bigbits_fft::{limb, Complex, Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
 
 const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
 
 // Digest of all `Product` output words (exact integer limbs, bit-identical across std and no_std
 // and across every target). Checked in both `--no-default-features` and default `std` builds.
 const PRODUCT_DIGEST: u64 = 0xc227_aada_fdf1_4873;
+// Digest of every limb spectrum output word (`limb`: carried limbs, their carries, and columns).
+const LIMB_DIGEST: u64 = 0xd66c_3160_1c47_cd3b;
 
 fn limbs(len: usize, seed: u64) -> Vec<u64> {
     let mut s = seed;
@@ -204,6 +206,122 @@ fn a_build_without_std_matches_ground_truth_and_std_digest() {
     }
 
     assert_eq!(acc, PRODUCT_DIGEST, "std and no_std product digests differ (crate {build} `std`)");
+}
+
+// Limb spectra on lent tables: a shifted, signed sum of products carried into limbs and laid out
+// as columns, against the schoolbook, and squares modulo `B^m - 1`, all into one digest.
+#[test]
+fn limb_spectra_without_std_match_ground_truth_and_std_digest() {
+    let build = if cfg!(feature = "std") { "with" } else { "without" };
+    let t = Tuning::preset(1);
+    let mut acc = 0xcbf2_9ce4_8422_2325u64;
+    for &(la, lb) in &[(1usize, 1usize), (9, 40), (120, 95), (700, 300)] {
+        let (a, b) = (limbs(la, 23), limbs(lb, 29));
+        // `a b + 2^(64 lb + 16) b^2 - a b 2^3`: shifted by whole limbs, digits and bits.
+        let len = (la + lb).max(3 * lb + 1);
+        let terms = 10 * limb::SpectrumPlan::term_weight(la.max(lb), la.max(lb));
+        let mut tables = vec![DIRTY; limb::SpectrumPlan::table_len(len, terms).unwrap()];
+        let plan = limb::SpectrumPlan::new_in(len, terms, &mut tables, &t).unwrap();
+        let w = plan.spectrum_len();
+        let mut store = vec![DIRTY; 3 * w];
+        let (xs, rest) = store.split_at_mut(w);
+        let (ys, sums) = rest.split_at_mut(w);
+        let (sa, sb) = (plan.forward(&a, xs), plan.forward(&b, ys));
+        let shift = 64 * lb as u64 + 16;
+        let terms = [(&sa, &sb, 0, Sign::Plus), (&sb, &sb, shift, Sign::Plus), (&sa, &sb, 3, Sign::Minus)];
+        // The sum may be negative: its limbs to `len + 1` and a sign limb, in two's complement.
+        let mut want = vec![0u64; len + 2];
+        add_shifted(&mut want, &schoolbook(&a, &b), 0, false);
+        add_shifted(&mut want, &schoolbook(&b, &b), shift, false);
+        add_shifted(&mut want, &schoolbook(&a, &b), 3, true);
+        let mut out = vec![DIRTY; len + 1];
+        let mut sum = plan.zeroed(&mut *sums);
+        sum.mul_add_terms(&terms);
+        assert_eq!(plan.invert_carried(sum, 0, &mut out), Ok(want[len + 1] as i64), "limb {la}x{lb}");
+        assert_eq!(out, want[..len + 1], "limb {la}x{lb}");
+        digest(&mut acc, &out);
+        let (mut lo, mut mid, mut hi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+        let mut sum = plan.zeroed(&mut *sums);
+        sum.mul_add_terms(&terms);
+        plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
+        assert_eq!((&lo[..len - 1], lo[len - 1], mid[len - 1], hi[len - 1]), (&want[..len - 1], want[len - 1], want[len], want[len + 1]));
+        assert!(mid[..len - 1].iter().chain(&hi[..len - 1]).all(|&w| w == 0));
+        for v in [&lo, &mid, &hi] {
+            digest(&mut acc, v);
+        }
+
+        // A square modulo `B^m - 1`, its signed carry returned.
+        let m = limb::SpectrumPlan::cyclic_len(la.max(2)).unwrap();
+        let weight = limb::SpectrumPlan::term_weight(m, m);
+        let mut tables = vec![DIRTY; limb::SpectrumPlan::cyclic_table_len(m, weight).unwrap()];
+        let cyclic = limb::SpectrumPlan::cyclic_in(m, weight, &mut tables, &t).unwrap();
+        let mut store = vec![DIRTY; cyclic.spectrum_len()];
+        let x = limbs(m, 31);
+        let mut s = cyclic.forward(&x, &mut store[..]);
+        s.square();
+        let mut out = vec![DIRTY; m];
+        let carry = cyclic.invert_carried(s, 0, &mut out).unwrap();
+        // `out + carry B^m` is `x^2` modulo `B^m - 1`: fold both, the carry end-around.
+        let mut folded = out.clone();
+        folded.push(carry as u64);
+        folded.push(if carry < 0 { u64::MAX } else { 0 });
+        assert_eq!(residue(&folded, m, carry < 0), residue(&schoolbook(&x, &x), m, false), "cyclic square of {m} limbs");
+        digest(&mut acc, &out);
+        digest(&mut acc, &[carry as u64]);
+    }
+    assert_eq!(acc, LIMB_DIGEST, "std and no_std limb digests differ (crate {build} `std`)");
+}
+
+// `v mod (B^m - 1)`, reduced; `negative`: `v` is in two's complement past its last limb (whose
+// `B^len` is subtracted: `B^len = B^(len mod m)` modulo `B^m - 1`).
+fn residue(v: &[u64], m: usize, negative: bool) -> Vec<u64> {
+    let fold = |r: &mut Vec<u64>, chunk: &[u64], sub: bool| {
+        let mut carry = 0i128;
+        for (i, w) in r.iter_mut().enumerate() {
+            let l = chunk.get(i).copied().unwrap_or(0) as i128;
+            let s = *w as i128 + if sub { -l } else { l } + carry;
+            *w = s as u64;
+            carry = s >> 64;
+        }
+        carry
+    };
+    let mut r = vec![0u64; m];
+    let mut over = 0i128;
+    for chunk in v.chunks(m) {
+        over += fold(&mut r, chunk, false);
+    }
+    if negative {
+        let mut top = vec![0u64; m];
+        top[v.len() % m] = 1;
+        over += fold(&mut r, &top, true);
+    }
+    while over != 0 {
+        let (mag, sub) = (over.unsigned_abs() as u64, over < 0);
+        over = fold(&mut r, &[mag], sub);
+    }
+    if r.iter().all(|&w| w == u64::MAX) { vec![0; m] } else { r }
+}
+
+// `want += x 2^shift` (`neg`: `-=`), modulo `B^want.len()`.
+fn add_shifted(want: &mut [u64], x: &[u64], shift: u64, neg: bool) {
+    let (q, r) = ((shift / 64) as usize, (shift % 64) as u32);
+    let mut moved = vec![0u64; want.len()];
+    for (i, &l) in x.iter().enumerate() {
+        if let Some(w) = moved.get_mut(i + q) {
+            *w |= l << r;
+        }
+        if r != 0 {
+            if let Some(w) = moved.get_mut(i + q + 1) {
+                *w |= l >> (64 - r);
+            }
+        }
+    }
+    let mut carry = 0i128;
+    for (w, &l) in want.iter_mut().zip(&moved) {
+        let s = *w as i128 + if neg { -(l as i128) } else { l as i128 } + carry;
+        *w = s as u64;
+        carry = s >> 64;
+    }
 }
 
 #[test]

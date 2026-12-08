@@ -42,6 +42,13 @@
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core`.
 //!
+//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`): `MU`. Its
+//! out-of-place `ACC` variant (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an
+//! accumulator, one rounding a component (`LIMB_K_ACC`, "Limb spectra" below). Its shifted variant
+//! (`recombine_shift`: `shift_halves` between the two, `shift_endpoints` at slots 0 and 1, twists
+//! from `spectrum::RunTwists`):
+//! `LIMB_MU_EVEN` (a twist) and `LIMB_MU_ODD` (an odd digit, twisted or not) in place of `MU`.
+//!
 //! A `2^t` core runs: untwiddled radix-2 (`t = 1`); top twiddled radix-2 (`t >= 3` odd);
 //! `floor(t/2) - 1` twiddled radix-4 + untwiddled radix-4 (`t >= 2`). AVX-512 (`t >= 4`) replaces
 //! the last twiddled radix-4 with two literal radix-2 layers; `K` takes the max of both sums.
@@ -138,7 +145,16 @@ pub(crate) fn is_prescaled(abs_s: f64) -> bool {
     abs_s == 1.0 || (DD_SCALE_LO..=DD_SCALE_HI).contains(&abs_s)
 }
 
-// Recombination `mu = ||M||_2 / 2` (larger of mul 9.7328u, sqr 8.7567u; `recombine_range` unfused):
+// Recombination `mu = ||M||_2 / 2` (larger of mul 9.7328u, sqr 8.7567u; `recombine_range` unfused).
+// `M` bounds each single output `4 Zc = ec + i oc` of a mirror pair (at `k` and at `m - k` alike) by
+// `x^T M y`, `x = (|ea|, |oa|)` and `y = (|eb|, |ob|)` the operands' halves at `k`, with the
+// triangle inequality: `|d ec| + |d oc|`, the errors of the computed halves (`recombine_halves`), plus
+// the mirror's rounding `u |4 Zc| <= u (|ec| + |oc|)` (`mirror_pair`, one add a component). Both
+// parts are symmetric in the two halves (a sum of their errors, and of their magnitudes), so `M`
+// still bounds an output whose halves are swapped or rotated by unit roots (the limb spectra's
+// shifts, "Limb spectra" below). Over all `m` outputs, `sum_k |x_k|^2 = 4 ||Za||^2` makes the
+// 1-norm of the error at most `4 ||M||_2 ||Za|| ||Zb|| = 8 mu ||Za|| ||Zb||`
+// (`test_shifted_recombination_stays_within_limb_mu` holds every output to its `x^T M y`):
 // mul `M = [[2 sqrt2 + 5, 2 sqrt2 + 5], [4 sqrt2 + 2, 6 sqrt2 + 2 + BETA_W]] u`,
 // sqr `M = [[sqrt5 + 5, 3 sqrt2 + 2], [3 sqrt2 + 2, sqrt5 + 4 sqrt2 + 2 + BETA_W]] u`.
 // `BETA_W` charges the twiddle `fl(rec_tw * w_m^r)` of two table roots each within `beta`: `rec_tw`
@@ -843,19 +859,30 @@ impl SpectrumError {
 
 #[inline(always)]
 const fn error_k_parts(part: usize, twos: usize) -> u64 {
+    error_k_parts_mu(part, twos, MU)
+}
+
+// `K` with a recombination of constant `mu` in place of `MU` (limb spectra's shifted terms).
+#[inline(always)]
+const fn error_k_parts_mu(part: usize, twos: usize, mu: u64) -> u64 {
     let (forward, backward) = stage_sums_parts(part, twos);
-    let l = 2 * forward + MU + backward;
+    let l = 2 * forward + mu + backward;
     let sigma = if part == 0 { 0 } else { SIGMA };
     let k = 2 * l + sigma;
     k + (k >> 19) + 1
 }
 
 // `K(m)` in units of `u / 2^16`, rounded up.
-const fn error_k(m: usize) -> u64 {
+pub(crate) const fn error_k(m: usize) -> u64 {
+    error_k_mu(m, MU)
+}
+
+// `K(m)` with the recombination constant `mu` (`MU`, `LIMB_MU_EVEN` or `LIMB_MU_ODD`).
+pub(crate) const fn error_k_mu(m: usize, mu: u64) -> u64 {
     let Some((part, twos)) = size_parts(m) else {
         panic!("not a transform size");
     };
-    error_k_parts(part, twos)
+    error_k_parts_mu(part, twos, mu)
 }
 
 // `P * K^2 < 2^76` guarantees exact; `< 2^80` enters checked range.
@@ -885,7 +912,13 @@ pub(crate) const fn max_checked_norm_product(digits: usize) -> u128 {
 // Least `(digits, k_sq)` in the guaranteed range, else checked range, within table/scratch slopes.
 pub(crate) const fn find_product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     let Some(limbs) = len_a.checked_add(len_b) else { return None };
-    let p = norm_product(len_a, len_b);
+    find_product_plan_for(limbs, norm_product(len_a, len_b))
+}
+
+// Least `(digits, k_sq)` holding `limbs` limbs with `p K^2` in the guaranteed range, else in the
+// checked range, among the sizes whose tables and scratch are within `PRODUCT_*_LINE` of `limbs`.
+// `Product` passes its pair's `(4 len_a + 3)(4 len_b + 3)`, a limb spectrum its squared weight budget.
+pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usize, u128)> {
     let (table_cap, scratch_cap) = (
         PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128,
         PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128,
@@ -965,6 +998,73 @@ pub(crate) fn operand_bound(m: usize, norm_a_sq: u128, norm_b_sq: u128) -> f64 {
     error_bound(m, root as f64 * (1.0 + 1e-15))
 }
 
+// --- Limb spectra (`limb.rs`): the exact sum `S` ---
+//
+// A degree-2 `limb::Spectrum` is a sum of terms `T_j = x_j y_j`, each recombined from two forward
+// transforms with `Product`'s op graph (`recombine_halves`, `mirror_pair`, so `MU`) and stored into a fresh
+// accumulator (`mul_assign`, `square`, a first `mul_add`) or added to it with one rounding per
+// component (`recombine_acc::<_, false>`). After the backward transform and the `1 / 4m` scale its
+// error is at most `B = S 2^-69`, with `S` exact in `u128` (saturating):
+//
+//   S = sum_j k_j w_j + LIMB_K_ACC sum_(j added) Pi_j,   Pi_j = w_1 + ... + w_j,
+//
+// where `k_j = K(m)` (`error_k_mu`, in `2^-69` units) with the term's recombination constant, and
+// `w_j = 2^rho_j ceil(sqrt(n_x n_y)) >= 2^rho_j ||x_j|| ||y_j||` from the exact or length-bounded
+// (`2^30 (4 len + 3)`) digit norms `n`.
+// - **Terms.** The product argument (module docs) is linear: a term's forward and recombination
+//   errors add to the 1-norm of the sum, the backward error and the scale act on the sum of the
+//   terms' 1-norms, so each term's share is the product's, `K u ||x_j|| ||y_j||`.
+// - **Shifted terms** (`mul_add_shifted`: `±2^rho` and `d = 2 e + odd` digits, `recombine_shift`).
+//   `MU`'s `M` bounds each single output `4 Zc_k = ec + i oc` of a pair by the bilinear form
+//   `x^T M y` in `x = (|ea|, |oa|)`, `y = (|eb|, |ob|)` (`mu = ||M||_2 / 2`), through the triangle
+//   inequality: `|d ec| + |d oc|`, plus the mirror's rounding `u (|ec| + |oc|)`. Both are symmetric
+//   in the halves, a sum of their errors and of their magnitudes, so neither the odd digit's swap nor
+//   a unit rotation of either half changes them (what `M` would not survive is a bound pairing the
+//   halves' components separately). The shift (`shift_halves`) turns the computed halves into
+//   `(t w oc, t ec)` (odd) or `(t ec, t oc)`, `|t| = |w| = 1` up to an exact `±2^rho`: their errors
+//   carry over at the same size, the mirror rounds the same magnitudes, and the shift's own
+//   roundings and roots add at most `eps |oc|` and `eps |ec|` (relative to the half each output half
+//   comes from). With `|ec| + |oc| <= x^T J y` (`J` all ones, `||J||_2 = 2`), `M + eps J` bounds
+//   the shifted output: `mu + eps`. A twist `fl(t~ h)` is one `cmul` (`GAMMA`) by a root within
+//   `BETA_W` (`spectrum::RunTwists`, `ShiftBases`' runs): `eps <= (1 + BETA_W)(1 + GAMMA) - 1`, so
+//   `LIMB_MU_EVEN = MU + BETA_W + GAMMA`. An odd digit adds `fl(w~ oc)`, `w~` the pair's root
+//   (`BETA` in block 0, `BETA_W` past it): `eps <= (1 + BETA_W)^2 (1 + GAMMA)^2 - 1`, so
+//   `LIMB_MU_ODD = LIMB_MU_EVEN + BETA_W + GAMMA`, with or without a twist. These are the analytic
+//   first-order sums of rigorous constants (`BETA_W` and `GAMMA` rounded up to units); each `+ 1`
+//   unit (`1.5e-5 u`) covers the second-order terms (`~58 u^2`) and the cross terms of `eps` with the
+//   halves' own errors (`eps |d h|`, `O(u^2)` too). The `±2^rho` scale is exact, in `w_j`; its
+//   endpoint fix-ups (`shift_endpoints`) are exact. `test_limb_shift_constants_cover_derivation`
+//   confirms `eps` on `shift_halves` itself (`Tracked`, every flag combination a kernel runs) and
+//   checks the endpoints round nothing; `test_shifted_recombination_stays_within_limb_mu` holds the
+//   whole kernel, every output, to `x^T (M + eps J) y |s|` (so the sum to `8 mu |s| |Za| |Zb|`)
+//   against a double-double reference on every backend.
+// - **Adds.** `fl(acc + t)` errs by at most `u |acc + t|` a component, so the `j`-th add by at most
+//   `u ||acc_j||_1 <= u 8m Pi_j (1 + 2^-20)`: `(1 + rho_f)^2 (1 + mu) <= 1 + 2^-21` bounds a term's
+//   1-norm growth, and the earlier adds' errors `2 j u < 2^-25`: fewer than `2^26` adds, as
+//   `S >= LIMB_K_ACC sum_(i added) Pi_i`, `Pi_i >= i` (each `w >= 1`) and `LIMB_K_ACC > 2^18` (in
+//   `2^-69` units, asserted below) make `S >= 2^17 j^2`, under `2^69` only for `j < 2^26`. The
+//   backward transform and the scale (`(1 + rho_b)(1 + sigma) / 4m`) turn it into
+//   `2 u Pi_j (1 + 2^-19)`, which `LIMB_K_ACC = 2 CMADD_ACC (1 + 2^-21) ~ 4u` covers twice over.
+// - **Check.** `S < 2^68` (`B < 1/2`) is exact. Up to `2^69` the scale measures the window's rounding
+//   distance `d` and `fl(B + d) < 1` proves it, as `Product`'s check. Past it the inversion is
+//   refused before any transform. Every `k > 16 u` (proved below), so `S < 2^69` keeps `Pi < 2^49`
+//   and every coefficient under `2^49` (magic rounding and `limb_value` need `2^50`), a carried
+//   band's carry under `2^34`.
+// - **A priori.** A single plain term whose lengths pass `Product`'s own rule
+//   `K^2 (4 len_x + 3)(4 len_y + 3) < 2^76` is exact without `S` (which rounds each `w` up and so
+//   can reach `2^68` at that rule's edge): what makes `limb::SpectrumPlan::guaranteed` a guarantee.
+pub(crate) const LIMB_K_ACC: u64 = {
+    let k = 2 * CMADD_ACC;
+    k + (k >> 21) + 1
+};
+// The recombination constants of shifted terms (`mu + eps` above), each `+ 1` for the second-order
+// and cross terms.
+pub(crate) const LIMB_MU_EVEN: u64 = MU + BETA_W + GAMMA + 1;
+pub(crate) const LIMB_MU_ODD: u64 = LIMB_MU_EVEN + BETA_W + GAMMA + 1;
+const _: () = assert!(LIMB_K_ACC > 1 << 18, "the adds' count bound needs LIMB_K_ACC > 2^18");
+pub(crate) const LIMB_EXACT_S: u128 = 1 << 68;
+pub(crate) const LIMB_CHECKED_S: u128 = 1 << 69;
+
 // `Product::MAX_SQUARE_LIMBS` and `Product::MAX_CHECKED_SQUARE_LIMBS` (public contracts): the
 // longest guaranteed and the longest checked square, tied to the plan search below. The plan of
 // every square up to them is searched in `src/precision_tests.rs`
@@ -992,6 +1092,8 @@ const _: () = {
             if twos >= 1 && m.checked_mul(4).is_some() {
                 let k = error_k(m);
                 assert!(k <= (1u64 << (53 - 21 + UNIT_BITS)) && k > 16 * ONE_U);
+                // Limb spectra's shifted terms keep `L <= 2^-21` too.
+                assert!(error_k_mu(m, LIMB_MU_ODD) <= (1u64 << (53 - 21 + UNIT_BITS)) && error_k_mu(m, LIMB_MU_EVEN) >= k);
                 assert!(max_norm_product(2 * m) >= 1 && max_checked_norm_product(2 * m) < 1 << 40);
                 assert!(max_checked_norm_product(2 * m) >= max_norm_product(2 * m));
             }
