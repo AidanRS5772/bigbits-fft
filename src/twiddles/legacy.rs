@@ -728,6 +728,27 @@ fn test_generators_match_legacy_bit_for_bit() {
             }
         }
     }
+    // The unfused AVX2 backend (Dekker products) has no dispatch mode on an FMA machine: call it.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    for n in [96, 4096, 45 << 12, 7 << 20] {
+        use super::super::simd::Avx2NoFma;
+        cap_lanes(1);
+        let mut slot = MaybeUninit::<super::RootOracle>::uninit();
+        let scalar = super::RootOracle::init(&mut slot, n);
+        let mut digits = MaybeUninit::<[super::DigitRow; ORACLE_LEVELS]>::uninit();
+        // SAFETY: AVX2 is enabled at compile time; every digit read below was written.
+        unsafe {
+            super::fill_oracle_digits_on::<Avx2NoFma>(n, scalar.levels, &mut *digits.as_mut_ptr());
+            let (digits, mut weight) = (&*digits.as_ptr(), 1usize);
+            for (row, want) in digits.iter().zip(&scalar.digits).take(scalar.levels) {
+                for d in 0..n.div_ceil(weight).min(ANCHOR_BLOCK) {
+                    assert!(dd_bits(row.get(d)) == dd_bits(want.get(d)), "unfused AVX2 digit {d} of n={n} differs");
+                }
+                weight *= ANCHOR_BLOCK;
+            }
+        }
+    }
+    let modes: Vec<usize> = CAPS.iter().map(|&cap| { cap_lanes(cap); super::super::simd::dispatch_mode() }).collect();
     cap_lanes(usize::MAX);
-    println!("new generators vs old: {compared} table entries compared, all identical");
+    println!("new generators vs old: {compared} table entries compared on dispatch modes {modes:?}, all identical");
 }
