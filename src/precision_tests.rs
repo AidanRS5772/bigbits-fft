@@ -1475,9 +1475,20 @@ fn test_spectrum_extreme_scale_n1_counterexamples() {
     each_backend(|_, on| {
         let (mut b0, mut b1, mut b2) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
         // COR-C2: `3 * 2^-550 * 2^-530` underflows to 0, and `2^1500` scales the lost value to `3 * 2^420`.
+        // `check_spectrum_vs` skips a non-finite bound, so every case that must stay certified asserts a finite one.
+        let finite = |s: &crate::Spectrum<'_>, tag: &str| {
+            assert!(s.error_bound().is_finite(), "{tag}: bound {:e} should be finite", s.error_bound());
+        };
         let mut s = p1.forward(&[c(3.0 * p2(-550))], &mut b0);
         s.scale(p2(-530));
         s.scale(p2(1000));
+        // Mid-chain the bound is finite (about 1) and must cover the lost `3 * 2^-80`.
+        let mut mid = p1.zeroed(&mut b1);
+        mid.copy_from(&s);
+        let tag = format!("COR-C2 scale chain at 2^470, {on}");
+        finite(&mid, &tag);
+        check_spectrum_vs(&p1, mid, &want(3.0 * p2(-80)), &tag);
+        // The last `2^500` lifts the bound past the overflow ceiling: it may only poison, never certify 0.
         s.scale(p2(500));
         check_spectrum_vs(&p1, s, &want(3.0 * p2(420)), &format!("COR-C2 scale chain, {on}"));
 
@@ -1490,7 +1501,9 @@ fn test_spectrum_extreme_scale_n1_counterexamples() {
             acc.scale(p2(60));
             let base = if fresh { 0.0 } else { p2(60) };
             let want = [DdC { re: Dd { hi: base, lo: 0.0 }.add(Dd { hi: 3.0 * p2(-20), lo: 0.0 }), im: Dd::ZERO }];
-            check_spectrum_vs(&p1, acc, &want, &format!("COR-C2 add_shifted fresh={fresh}, {on}"));
+            let tag = format!("COR-C2 add_shifted fresh={fresh}, {on}");
+            finite(&acc, &tag);
+            check_spectrum_vs(&p1, acc, &want, &tag);
         }
 
         // COR-C3: `x * y = 2^-1076` underflows before the scale `2^1000` lifts it to `2^-76`.
@@ -1504,7 +1517,9 @@ fn test_spectrum_extreme_scale_n1_counterexamples() {
             } else {
                 acc.mul_add_shifted(&sx, &sy, 0, p2(1000), Sign::Plus);
             }
-            check_spectrum_vs(&p1, acc, &want(p2(-76)), &format!("COR-C3 sqr={sqr}, {on}"));
+            let tag = format!("COR-C3 sqr={sqr}, {on}");
+            finite(&acc, &tag);
+            check_spectrum_vs(&p1, acc, &want(p2(-76)), &tag);
         }
     });
 }
