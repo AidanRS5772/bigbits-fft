@@ -837,6 +837,35 @@ fn test_plans_are_within_their_linear_bounds() {
     }
 }
 
+// `tests/size_limits.rs`'s 32-bit section, here so the gate's `--lib` WebAssembly step runs it:
+// no buffer a plan asks for may pass `isize::MAX` bytes (`2^27 - 1` complex points).
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn test_plans_past_isize_max_bytes_are_too_large() {
+    let t = Tuning::default();
+    let largest = 15usize << 22;
+    for n in [1usize << 26, 1 << 27, 1 << 31] {
+        let shape = Shape::Cyclic { n };
+        let want = Err(FftError::TooLarge { coefficients: n });
+        assert_eq!(Convolution::new(shape, &t).map(|_| ()), want, "Convolution {n}");
+        assert_eq!(SpectrumPlan::new(shape, &t).map(|_| ()), want, "SpectrumPlan {n}");
+        assert_eq!(Convolution::new_in(shape, &mut [], &t).map(|_| ()), want, "Convolution {n} lent");
+        assert_eq!(SpectrumPlan::table_len(shape), want.map(|()| 0), "SpectrumPlan {n} tables");
+    }
+    let past = Shape::Span { len: largest + 1 };
+    assert_eq!(SpectrumPlan::new_in(past, &mut [], &t).map(|_| ()), Err(FftError::TooLarge { coefficients: largest + 1 }));
+    assert_eq!(Convolution::cyclic_len(largest + 1), Err(FftError::TooLarge { coefficients: largest + 1 }));
+    assert_eq!(Convolution::cyclic_len(largest - 1), Ok(largest));
+    assert!(Convolution::table_len(Shape::Cyclic { n: largest }).is_ok());
+    for (len_a, len_b) in [(2usize, 33_554_430usize), (1, 48_286_889), (1, largest / 2)] {
+        let want = Err(FftError::TooLarge { coefficients: len_a + len_b - 1 });
+        assert_eq!(Product::new(len_a, len_b, &t).map(|_| ()), want, "Product {len_a} x {len_b}");
+        assert_eq!(Product::new_in(len_a, len_b, &mut [], &t).map(|_| ()), want, "Product {len_a} x {len_b} lent");
+        assert_eq!(Product::table_len(len_a, len_b, &t).map(|_| ()), want, "Product {len_a} x {len_b} tables");
+    }
+    assert!(Product::table_len(1, largest / 2 - 1, &t).is_ok());
+}
+
 #[test]
 fn test_any_tuning_gives_the_same_results() {
     // Public API of Tuning: preset, Default, NAMES, with_named, named, Debug.
