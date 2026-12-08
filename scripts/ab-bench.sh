@@ -24,7 +24,7 @@ set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
 
-usage() { sed -n '2,22p' "$0" >&2; exit 64; }
+usage() { sed -n '2,21p' "$0" >&2; exit 64; }
 
 ROUNDS=3
 QUICK=0
@@ -102,7 +102,8 @@ RUN_LOG="$AB/run-$B12-$C12.log"
 } | tee -a "$RUN_LOG" >&2
 
 # run TAG EXE WORKTREE
-first=1
+# Every run, the first included, follows a cooldown: the first one would otherwise start hot from the build.
+first=0
 run() {
     local tag=$1 exe=$2 wt=$3
     if [ "$first" = 0 ] && [ "$COOLDOWN" != 0 ]; then
@@ -125,14 +126,16 @@ run() {
     fi
 }
 
-A_TAGS="A0"
+# A0 is a warm-up only: it is not counted, so base and cand each take their minimum over ROUNDS runs
+# and the A/A spread is measured over the same A1..AN runs that set the base.
+A_TAGS=""
 B_TAGS=""
 run A0 "$BASE_EXE" "$BASE_WT"
 r=1
 while [ $r -le "$ROUNDS" ]; do
     run "A$r" "$BASE_EXE" "$BASE_WT"
     run "B$r" "$CAND_EXE" "$CAND_WT"
-    A_TAGS="$A_TAGS,A$r"
+    A_TAGS="${A_TAGS:+$A_TAGS,}A$r"
     B_TAGS="${B_TAGS:+$B_TAGS,}B$r"
     r=$((r + 1))
 done

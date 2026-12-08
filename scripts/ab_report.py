@@ -5,7 +5,7 @@
 
   ab_report.py report --home DIR --a A0,A1,... --b B1,... --out FILE [--title TEXT]
       Reads every benchmark's median from $CRITERION_HOME/<bench id>/<tag>/estimates.json and prints
-      a markdown table: base = min over A tags, cand = min over B tags, A/A spread =
+      a markdown table: base = min over A tags (A1..AN; the A0 warm-up is not passed in), cand = min over B tags, per-benchmark A/A spread =
       (max A - min A) / min A, threshold = max(2%, 3 * spread). Exit status 2 if any REGRESSION.
 """
 

@@ -12,16 +12,31 @@ GATE_MARK_PREFIX=${GATE_MARK_PREFIX:-/tmp/bigbits-fft-gate.}
 
 log() { printf '%s\n' "[$(date '+%H:%M:%S')] $*" >&2; }
 
-# Removes the bench lock if its recorded owner is no longer alive. Returns 0 if it removed it.
+# Removes the bench lock if its recorded owner is no longer alive (or it has had no owner for 30 s).
+# The lock is first renamed atomically to a private name, so two waiters can never both remove it
+# and one of them then delete a lock that a third process has just taken. Returns 0 if it removed it.
 clear_stale_bench_lock() {
-    local owner
+    local owner age now mtime grave
     owner=$(cat "$BENCH_LOCK/pid" 2>/dev/null || true)
-    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
-        log "removing stale bench lock $BENCH_LOCK (owner pid $owner is gone)"
-        rm -rf "$BENCH_LOCK"
-        return 0
+    if [ -n "$owner" ]; then
+        kill -0 "$owner" 2>/dev/null && return 1
+    else
+        now=$(date +%s)
+        mtime=$(stat -f %m "$BENCH_LOCK" 2>/dev/null || stat -c %Y "$BENCH_LOCK" 2>/dev/null || echo "$now")
+        age=$((now - mtime))
+        [ "$age" -lt 30 ] && return 1
     fi
-    return 1
+    grave="$BENCH_LOCK.stale.$$"
+    mv "$BENCH_LOCK" "$grave" 2>/dev/null || return 1
+    # Another process may have replaced the stale lock with a live one between our check and the mv.
+    owner=$(cat "$grave/pid" 2>/dev/null || true)
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+        mv "$grave" "$BENCH_LOCK" 2>/dev/null || true
+        return 1
+    fi
+    log "removing stale bench lock $BENCH_LOCK (owner pid ${owner:-none} is gone)"
+    rm -rf "$grave"
+    return 0
 }
 
 # Blocks while a benchmark holds the lock (polls every 10 s).
@@ -87,7 +102,7 @@ ensure_worktree() {
     local sha=$1 short dir
     short=${sha:0:12}
     dir="$ROOT/target/ab/$short"
-    if [ -d "$dir" ] && [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$sha" ] \
+    if [ -f "$dir/.git" ] && [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$sha" ] \
         && [ -z "$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null || echo dirty)" ]; then
         log "reusing worktree $dir"
     else

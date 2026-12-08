@@ -19,7 +19,7 @@ set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
 
-[ $# -ge 2 ] || { sed -n '2,17p' "$0" >&2; exit 64; }
+[ $# -ge 2 ] || { sed -n '2,16p' "$0" >&2; exit 64; }
 BASE_REF=$1
 CAND_REF=$2
 shift 2

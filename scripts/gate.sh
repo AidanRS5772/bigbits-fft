@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
         --only=*) ONLY="$ONLY${1#--only=} " ;;
         --list) LIST=1 ;;
         -v | --verbose) VERBOSE=1 ;;
-        -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h | --help) sed -n '2,15p' "$0"; exit 0 ;;
         *) echo "gate.sh: unknown argument '$1' (see --help)" >&2; exit 64 ;;
     esac
     shift
@@ -114,10 +114,16 @@ step() {
 
 if [ "$LIST" = 0 ]; then
     mkdir -p "$GATE_DIR"
-    wait_for_bench_lock
+    # Drop the marker before looking at the lock, so a bench that takes the lock in between still
+    # sees this gate and waits for it; if a bench already holds the lock, step aside until it is done.
     GATE_MARK="$GATE_MARK_PREFIX$$"
-    : >"$GATE_MARK"
     trap 'rm -f "$GATE_MARK"' EXIT
+    : >"$GATE_MARK"
+    while [ -d "$BENCH_LOCK" ]; do
+        rm -f "$GATE_MARK"
+        wait_for_bench_lock
+        : >"$GATE_MARK"
+    done
     trap 'exit 130' INT TERM HUP
 fi
 
