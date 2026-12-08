@@ -1560,3 +1560,112 @@ fn test_simd_scale_and_accumulate_matches_i128() {
         }
     }
 }
+
+fn same_bits(a: &[Complex], b: &[Complex]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.re.to_bits() == y.re.to_bits() && x.im.to_bits() == y.im.to_bits())
+}
+
+// Values that stress rounding: magnitudes over many binades, signed zeros and subnormals.
+fn awkward_vec(len: usize, seed: u64) -> Vec<Complex> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let part = |rng: &mut StdRng| match rng.gen_range(0..16) {
+        0 => 0.0,
+        1 => -0.0,
+        2 => f64::from_bits(rng.gen_range(1..1u64 << 52)) * if rng.gen() { 1.0 } else { -1.0 },
+        _ => rng.gen_range(-1.0..1.0) * 2f64.powi(rng.gen_range(-60..60)),
+    };
+    (0..len).map(|_| Complex::new(part(&mut rng), part(&mut rng))).collect()
+}
+
+#[test]
+fn test_quad_fast_kernels_match_generic_bit_for_bit() {
+    use crate::transform::quad_kernel;
+    // Each backend's `quad_fast` against the portable `quad_generic` on the same backend, both
+    // directions, `ZP`, in place and into a buffer: every output bit (NEON's FCMLA kernel rounds
+    // as `cmul` does), except on AVX2+FMA, whose `avx2_cmul_aos` rounds the other product of each
+    // fused pair (`bound.rs` audits it) and is held to rounding error.
+    let agree = |name: &str, fast: &[Complex], generic: &[Complex]| {
+        if name == "AVX2+FMA" {
+            max_diff(fast, generic) / max_norm(generic) < 1e-14
+        } else {
+            same_bits(fast, generic)
+        }
+    };
+    for &(cap, name) in &crate::simd::backends() {
+        cap_lanes(cap);
+        for (case, len) in [4usize, 16, 64, 256].into_iter().enumerate() {
+            let rows = awkward_vec(4 * len, 9100 + case as u64);
+            let tw = awkward_vec(3 * len, 9200 + case as u64);
+            for in_place in [false, true] {
+                for zp in [false, true] {
+                    let mut rows = rows.clone();
+                    if zp {
+                        rows[2 * len..].fill(Complex::ZERO);
+                    }
+                    let fwd = |fast| quad_kernel::<FftForward>(&rows, &tw, len, zp, in_place, fast);
+                    assert!(agree(name, &fwd(true), &fwd(false)), "{name} forward, len {len}, zp {zp}, in place {in_place}");
+                    if !zp {
+                        let bwd = |fast| quad_kernel::<FftBackward>(&rows, &tw, len, false, in_place, fast);
+                        assert!(agree(name, &bwd(true), &bwd(false)), "{name} backward, len {len}, in place {in_place}");
+                    }
+                }
+            }
+        }
+    }
+    cap_lanes(usize::MAX);
+}
+
+#[test]
+fn test_pass_16_matches_pass_4_bit_for_bit() {
+    use crate::transform::{core_2, force_sweep_16, pow2_zp_cutoff, transform_with_tables, StageTables};
+    // Fused radix-16 sweeps (`pass_16`) against the separate radix-4 passes, on every backend: the
+    // same bits forward (plain and zero-padded) and backward. Small leaves put several level pairs
+    // (and an odd level, a `top_pass_8` half, an odd-part core) above the leaf at small sizes.
+    let mut sizes = vec![1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13, 3 << 8, 5 << 9, 7 << 8, 9 << 8, 15 << 8];
+    sizes.extend([21 << 8, 25 << 8, 27 << 8, 45 << 8, 1 << 16, 3 << 14]);
+    if !cfg!(debug_assertions) {
+        sizes.extend([1 << 17, 1 << 18, 3 << 16, 45 << 12]);
+    }
+    let tunings = [Tuning::default().with_leaf_log(4), Tuning::default().with_leaf_log(6), Tuning::default()];
+    for &(cap, name) in &crate::simd::backends() {
+        cap_lanes(cap);
+        for &n in &sizes {
+            let tw = dyn_fft_table(n);
+            let tables = StageTables::of(n, &tw);
+            let x = awkward_vec(n, 9300 + n as u64);
+            let zp_len = if n.is_power_of_two() { pow2_zp_cutoff(n) } else { tables.zp_cutoff() };
+            let mut x_zp = complex_vec(n, 9400 + n as u64);
+            x_zp[zp_len..].fill(Complex::ZERO);
+            for t in &tunings {
+                if t.leaf_log != 4 && n < 1 << 16 {
+                    continue;
+                }
+                let run = |sweep: bool, input: &[Complex], zp: bool| {
+                    force_sweep_16(Some(sweep));
+                    let mut fwd = input.to_vec();
+                    if n.is_power_of_two() {
+                        core_2::<FftForward>(&mut fwd, tw.top_rad2(), tw.core_even(), t, zp);
+                    } else {
+                        transform_with_tables::<FftForward>(&mut fwd, &tables, t, zp);
+                    }
+                    let mut bwd = fwd.clone();
+                    if n.is_power_of_two() {
+                        core_2::<FftBackward>(&mut bwd, tw.top_rad2(), tw.core_even(), t, false);
+                    } else {
+                        transform_with_tables::<FftBackward>(&mut bwd, &tables, t, false);
+                    }
+                    (fwd, bwd)
+                };
+                for (input, zp) in [(&x, false), (&x_zp, zp_len > 0)] {
+                    let (fused_f, fused_b) = run(true, input, zp);
+                    let (plain_f, plain_b) = run(false, input, zp);
+                    let at = format!("{name}, n {n}, leaf_log {}, zp {zp}", t.leaf_log);
+                    assert!(same_bits(&fused_f, &plain_f), "forward differs: {at}");
+                    assert!(same_bits(&fused_b, &plain_b), "backward differs: {at}");
+                }
+            }
+        }
+    }
+    force_sweep_16(None);
+    cap_lanes(usize::MAX);
+}
