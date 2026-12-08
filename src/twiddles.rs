@@ -704,6 +704,10 @@ unsafe fn fill_recombine_tw_on<V: Lanes>(oracle: &RootOracle, m: usize, dst: &mu
 
 by_arch!(fn fill_recombine_tw<>(oracle: &RootOracle, m: usize, dst: &mut [Complex]) => fill_recombine_tw_on);
 
+// The generators as they were before PERF-H2, held bit for bit against the ones above.
+#[cfg(all(test, feature = "std"))]
+mod legacy;
+
 // --- Lent twiddle tables (zero allocation, `no_std` and `std` `*_in` constructors) ---
 
 /// Twiddle tables for one complex transform built in caller-lent memory: its `n - 1` roots, each
@@ -725,11 +729,17 @@ impl core::fmt::Debug for SliceFftTwiddles<'_> {
 impl<'t> SliceFftTwiddles<'t> {
     /// Build twiddle tables for a transform of `n` points inside `buf` (at least
     /// `Convolution::table_len` of a cyclic `n`: `n - 1` points and a few to align them; need not be
-    /// zeroed).
+    /// zeroed). Panics, before building anything, if `buf` is shorter or no transform has `n` points.
     pub fn build(n: usize, buf: &'t mut [Complex]) -> Self {
         if n <= 1 {
             return SliceFftTwiddles { tw: &[], outer: [(0, 0, 0); MAX_STAGES], top_rad2: (0, 0), core_even: (0, 0) };
         }
+        let need = fft_table_points(n);
+        assert!(buf.len() >= need, "a transform of {n} points takes {need} table points and was lent {}", buf.len());
+        assert!(
+            size_parts(n).is_some() && n as u64 <= super::size::ORACLE_MAX_SIZE,
+            "no table has {n} points"
+        );
         let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
         let oracle = RootOracle::init(&mut oracle_slot, n);
         Self::build_with(oracle, n, buf)
