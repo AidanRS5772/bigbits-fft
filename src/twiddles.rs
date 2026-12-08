@@ -810,10 +810,17 @@ impl Tables for SliceFftTwiddles<'_> {
 }
 
 // Lent tables for `Product`: complex tables for `m = digits / 2` plus bit-reversed recombine roots.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct ProductLent<'t> {
     pub(crate) complex: SliceFftTwiddles<'t>,
     pub(crate) recombine: &'t [Complex],
+}
+
+// Compact, like `SliceFftTwiddles`: a lent `Product`'s `Debug` names its tables' sizes, not their roots.
+impl core::fmt::Debug for ProductLent<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ProductLent {{ complex: {:?}, recombine: {} points }}", self.complex, self.recombine.len())
+    }
 }
 
 impl<'t> ProductLent<'t> {

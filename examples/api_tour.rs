@@ -62,6 +62,10 @@ fn product(a: &[u64], b: &[u64]) -> Result<(), FftError> {
     let mut short_out = vec![0u64; sa.len() + sb.len()];
     prod.mul(sa, sb, &mut short_out, &mut scratch)?;
     assert_eq!(short_out, schoolbook(sa, sb));
+    // Its tier, from lengths alone (also in `const`), and on the plan; the transform it runs.
+    assert!(Product::is_guaranteed(a.len(), b.len()) && !Product::is_checked(a.len(), b.len()));
+    assert!(prod.guarantees(a.len(), b.len()) && prod.guarantees(sa.len(), sb.len()));
+    assert!(2 * prod.transform_len() >= 4 * (a.len() + b.len()));
     println!("Product: {} by {} limbs, square, and shorter operands", a.len(), b.len());
     Ok(())
 }
@@ -269,6 +273,15 @@ fn refusals() {
     assert_eq!(inexact, FftError::Imprecise { len_a: 16_384, len_b: 16_384 });
     assert!(Product::new(4096, 4096, &t).is_ok() && Product::new(15_809, 15_809, &t).is_ok());
     assert!(Product::new(64, 2_000_000, &t).is_ok());
+    // The same tiers without planning: guaranteed, checked per call, or refused.
+    const MAX_SQ: usize = Product::MAX_SQUARE_LIMBS;
+    const MAX_CHECKED_SQ: usize = Product::MAX_CHECKED_SQUARE_LIMBS;
+    const _: () = assert!(Product::is_guaranteed(MAX_SQ, MAX_SQ) && Product::is_checked(MAX_SQ + 1, MAX_SQ + 1));
+    assert!(Product::is_checked(MAX_CHECKED_SQ, MAX_CHECKED_SQ) && Product::is_checked(64, 2_000_000));
+    assert!(!Product::is_guaranteed(16_384, 16_384) && !Product::is_checked(16_384, 16_384));
+    // A plan guarantees its own lengths, yet `takes` longer pairs that it only checks.
+    let lopsided = Product::new(1000, 15_000, &t).unwrap();
+    assert!(lopsided.guarantees(1000, 15_000) && lopsided.takes(8192, 8192) && !lopsided.guarantees(8192, 8192));
     println!("Refusal example: {inexact}");
     // Past the guarantee (squares above 4096 limbs) each call proves its own product. Random
     // operands pass; every 16-bit digit at 0x7FFF is past what the check can prove.
