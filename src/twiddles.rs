@@ -1,6 +1,15 @@
 //! Twiddle tables: each outer stage's root powers and the power-of-two core's radix-4/radix-2
 //! tables, plus the bit-reversed recombine roots for `Product`. Backward is forward's conjugate
 //! transpose on the same roots, so there is no inverse table.
+//!
+//! With `std`, plans without lent tables read a process-global cache (`dyn_fft_table`,
+//! `dyn_product_tables`) that lives as long as the process: its tables are built on first use,
+//! never freed, and read without locks. One table per stage, `top_rad2` and recombine slot (at most
+//! a few hundred slots) plus one shared, growing `core_even`. Growth leaks the table it replaces,
+//! because handles may still read it. The even cores are `4^k - 4` points, so everything growth ever
+//! leaks stays below a third of the largest even core (about 4/3 of it in all). Every table also
+//! carries up to 4 KiB of padding that starts it half a page past a 4 KiB boundary, and each growth
+//! leaks a 16-byte box.
 
 use core::f64::consts::FRAC_1_SQRT_2;
 use core::mem::MaybeUninit;
@@ -11,7 +20,7 @@ use super::size::{fft_table_points, product_table_words, recombine_tw_len, size_
 use super::size::MAX_TWOS;
 use super::transform::{fft_radix, turned_bits};
 #[cfg(feature = "std")]
-use std::sync::{Arc, RwLock};
+use std::sync::{atomic::{AtomicPtr, Ordering}, Mutex, OnceLock};
 
 /// Transform direction marker: [`FftForward`] or [`FftBackward`].
 pub trait FftDir {
@@ -840,43 +849,68 @@ thread_local! {
     pub(crate) static CACHE_FETCHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-#[cfg(feature = "std")]
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct AlignedBlock([Complex; 4]);
+// The cache's tables are allocated once, filled once and never freed, so every handle is a plain
+// `&'static` view: a reader takes no lock and does no atomic read-modify-write, only an `Acquire` load
+// per table (`OnceLock::get`, `AtomicPtr::load`). Every table but `core_even` has a slot of its own,
+// built by the first size that needs it (`OnceLock`: a size waits only on a slot it needs that
+// another thread is building). `core_even` is one table shared by every size, each reading its own
+// prefix; it grows to the largest power-of-four core asked for. Growth copies the old prefix into a
+// new table, fills the new layers and publishes it (`Release`), under a mutex only growers take, so
+// two threads never both build it; the superseded table stays valid for handles still reading it.
+// The module docs give the memory this keeps.
 
 #[cfg(feature = "std")]
-pub(crate) struct AlignedTable {
-    blocks: Vec<AlignedBlock>,
-    len: usize,
-}
-
+const PAGE_BYTES: usize = 4096;
+// Every cached table starts at this address mod `PAGE_BYTES`: never at the same 4 KiB offset as a
+// page-aligned data buffer, whose loads and stores the table's would otherwise falsely alias
+// (Intel 4K aliasing). It is a multiple of `ALIGN`, so tables stay on a 64-byte boundary.
 #[cfg(feature = "std")]
-impl AlignedTable {
-    fn filled(len: usize, fill: impl FnOnce(&mut [Complex])) -> Arc<Self> {
-        let mut blocks = vec![AlignedBlock([Complex::ZERO; 4]); len.div_ceil(4)];
-        // SAFETY: `AlignedBlock` is `#[repr(C, align(64))]` over `[Complex; 4]`, so `blocks` holds
-        // `4 * blocks.len() >= len` contiguous points.
-        fill(unsafe { core::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut Complex, len) });
-        Arc::new(AlignedTable { blocks, len })
+const TABLE_SKEW: usize = PAGE_BYTES / 2;
+#[cfg(feature = "std")]
+const _: () = assert!(TABLE_SKEW.is_multiple_of(ALIGN) && TABLE_SKEW < PAGE_BYTES);
+
+// Allocate a table of `len` points starting at `TABLE_SKEW` mod `PAGE_BYTES`, let `fill` write it,
+// and keep it for the life of the process. The allocation is zeroed and asks only `Complex`'s own
+// alignment, so the allocator can serve it with `calloc` (large tables then come from fresh zero
+// pages with no memset); it is `PAGE_BYTES` longer than the table, room for any skew.
+#[cfg(feature = "std")]
+fn leak_table(len: usize, fill: impl FnOnce(&mut [Complex])) -> &'static [Complex] {
+    use core::mem::{align_of, size_of};
+    use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
+    if len == 0 {
+        return &[];
     }
+    let bytes = len.checked_mul(size_of::<Complex>()).and_then(|b| b.checked_add(PAGE_BYTES));
+    let layout = bytes.and_then(|b| Layout::from_size_align(b, align_of::<Complex>()).ok());
+    let layout = layout.unwrap_or_else(|| panic!("a cached table of {len} points does not fit in memory"));
+    // SAFETY: `layout` has a nonzero size.
+    let base = unsafe { alloc_zeroed(layout) };
+    if base.is_null() {
+        handle_alloc_error(layout);
+    }
+    // `base` and `TABLE_SKEW` are multiples of `align_of::<Complex>()`, so `skip` is too.
+    let skip = TABLE_SKEW.wrapping_sub(base as usize) & (PAGE_BYTES - 1);
+    // SAFETY: `skip < PAGE_BYTES`, so the table's `len * size_of::<Complex>()` bytes lie inside the
+    // allocation; it starts on a multiple of `align_of::<Complex>()` (and of `ALIGN`); all-zero
+    // bytes are valid points; and the allocation is never freed or handed out elsewhere, so this
+    // exclusive borrow may last for `'static`.
+    let table: &'static mut [Complex] = unsafe { core::slice::from_raw_parts_mut(base.add(skip).cast::<Complex>(), len) };
+    debug_assert_eq!(table.as_ptr() as usize % PAGE_BYTES, TABLE_SKEW);
+    fill(table);
+    table
 }
 
 #[cfg(feature = "std")]
-impl core::ops::Deref for AlignedTable {
-    type Target = [Complex];
-    fn deref(&self) -> &[Complex] {
-        // SAFETY: as in `filled`.
-        unsafe { core::slice::from_raw_parts(self.blocks.as_ptr() as *const Complex, self.len) }
-    }
-}
+type Table = &'static [Complex];
 
 #[cfg(feature = "std")]
 struct DynFftTables {
-    core_even: Option<Arc<AlignedTable>>,
-    top_rad2: [Option<Arc<AlignedTable>>; MAX_TWOS / 2],
-    stages: [[Option<Arc<AlignedTable>>; MAX_TWOS]; FFT_ODD_PARTS.len() - 1],
-    recombine: [[Option<Arc<AlignedTable>>; MAX_TWOS]; 2],
+    // Null until the first even core is built, then a leaked `Box` holding the current `core_even`.
+    core_even: AtomicPtr<Table>,
+    core_even_grow: Mutex<()>,
+    top_rad2: [OnceLock<Table>; MAX_TWOS / 2],
+    stages: [[OnceLock<Table>; MAX_TWOS]; FFT_ODD_PARTS.len() - 1],
+    recombine: [[OnceLock<Table>; MAX_TWOS]; 2],
 }
 
 #[cfg(feature = "std")]
@@ -891,72 +925,105 @@ fn stage_slot(len: usize) -> (usize, usize) {
 impl DynFftTables {
     const fn new() -> Self {
         DynFftTables {
-            core_even: None,
-            top_rad2: [const { None }; MAX_TWOS / 2],
-            stages: [const { [const { None }; MAX_TWOS] }; FFT_ODD_PARTS.len() - 1],
-            recombine: [const { [const { None }; MAX_TWOS] }; 2],
+            core_even: AtomicPtr::new(core::ptr::null_mut()),
+            core_even_grow: Mutex::new(()),
+            top_rad2: [const { OnceLock::new() }; MAX_TWOS / 2],
+            stages: [const { [const { OnceLock::new() }; MAX_TWOS] }; FFT_ODD_PARTS.len() - 1],
+            recombine: [const { [const { OnceLock::new() }; MAX_TWOS] }; 2],
         }
     }
 
-    fn handles(&self, outer: [(usize, usize, usize); MAX_STAGES], core: usize) -> Option<DynFftTwiddles> {
+    // The current `core_even`, if one has been published.
+    #[inline]
+    fn core_even_now(&self, order: Ordering) -> Option<Table> {
+        let p = self.core_even.load(order);
+        // SAFETY: a non-null `p` came from `Box::leak` in `grow_core_even`, which wrote the `Box`
+        // before publishing it with `Release`. An `Acquire` load, or any load under
+        // `core_even_grow` (which every store holds), sees that write. The `Box` is never freed or
+        // written again.
+        (!p.is_null()).then(|| unsafe { *p })
+    }
+
+    // `core_even` for an even core of `even_size` points (its first `even_size - 4`), if cached.
+    #[inline]
+    fn find_core_even(&self, even_size: usize) -> Option<Table> {
+        if even_size <= 4 {
+            return Some(&[]);
+        }
+        self.core_even_now(Ordering::Acquire).filter(|t| t.len() >= even_size - 4)
+    }
+
+    #[cold]
+    fn grow_core_even(&self, oracle: &RootOracle, even_size: usize) -> Table {
+        let _grow = self.core_even_grow.lock().unwrap_or_else(|e| e.into_inner());
+        // Every store holds `core_even_grow`, so this sees the latest table and its contents.
+        let old = self.core_even_now(Ordering::Relaxed);
+        let have_size = old.map_or(4, |t| t.len() + 4);
+        if let Some(old) = old.filter(|_| even_size <= have_size) {
+            return old;
+        }
+        let grown = leak_table(even_size - 4, |dst| {
+            if let Some(old) = old {
+                dst[..old.len()].copy_from_slice(old);
+            }
+            fill_core_even(oracle, have_size, even_size, dst);
+        });
+        // The old table and its `Box` stay leaked: handles taken before this store still read them.
+        self.core_even.store(Box::leak(Box::new(grown)), Ordering::Release);
+        grown
+    }
+
+    // Handles for a transform of stages `outer` over a power-of-two `core`, if every table is cached.
+    #[inline]
+    fn find(&self, outer: [(usize, usize, usize); MAX_STAGES], core: usize) -> Option<DynFftTwiddles> {
         let (odd_log, even_size) = core_split(core);
-        let core_even = if even_size > 4 {
-            Some(Arc::clone(self.core_even.as_ref().filter(|t| t.len >= even_size - 4)?))
-        } else {
-            None
-        };
-        let top_rad2 = if odd_log {
-            Some(Arc::clone(self.top_rad2[(core.trailing_zeros() as usize) / 2].as_ref()?))
-        } else {
-            None
-        };
-        let mut found = [const { None }; MAX_STAGES];
+        let core_even = self.find_core_even(even_size)?;
+        let top_rad2 = if odd_log { *self.top_rad2[(core.trailing_zeros() as usize) / 2].get()? } else { &[] };
+        let mut found: [OuterTable; MAX_STAGES] = [((0, 0), &[]); MAX_STAGES];
         for (slot, (radix, len, _)) in found.iter_mut().zip(outer) {
             if radix != 0 {
                 let (kind, twos) = stage_slot(len);
-                *slot = Some(((radix, len), Arc::clone(self.stages[kind][twos].as_ref()?)));
+                *slot = ((radix, len), *self.stages[kind][twos].get()?);
             }
         }
         Some(DynFftTwiddles { core_even, top_rad2, outer: found })
     }
 
-    fn ensure_fft(&mut self, oracle: &RootOracle, outer: [(usize, usize, usize); MAX_STAGES], core: usize) {
+    // Handles for the same transform, building the tables not yet cached from `oracle` (this
+    // transform's own).
+    #[cold]
+    fn build(&self, oracle: &RootOracle, outer: [(usize, usize, usize); MAX_STAGES], core: usize) -> DynFftTwiddles {
         let (odd_log, even_size) = core_split(core);
-        if even_size > 4 {
-            let have_size = self.core_even.as_ref().map_or(4, |t| t.len + 4);
-            if even_size > have_size {
-                let old = self.core_even.as_deref();
-                self.core_even = Some(AlignedTable::filled(even_size - 4, |dst| {
-                    if let Some(old) = old {
-                        dst[..old.len()].copy_from_slice(old);
-                    }
-                    fill_core_even(oracle, have_size, even_size, dst);
-                }));
-            }
-        }
-        if odd_log {
+        let core_even = self.find_core_even(even_size).unwrap_or_else(|| self.grow_core_even(oracle, even_size));
+        let top_rad2 = if odd_log {
             let slot = (core.trailing_zeros() as usize) / 2;
-            self.top_rad2[slot].get_or_insert_with(|| AlignedTable::filled(core / 2, |tbl| fill_top_rad2(oracle, core, tbl)));
-        }
-        for (radix, len, leg) in outer {
+            *self.top_rad2[slot].get_or_init(|| leak_table(core / 2, |tbl| fill_top_rad2(oracle, core, tbl)))
+        } else {
+            &[]
+        };
+        let mut found: [OuterTable; MAX_STAGES] = [((0, 0), &[]); MAX_STAGES];
+        for (slot, (radix, len, leg)) in found.iter_mut().zip(outer) {
             if radix != 0 {
                 let (kind, twos) = stage_slot(len);
-                self.stages[kind][twos]
-                    .get_or_insert_with(|| AlignedTable::filled((radix - 1) * leg, |tbl| fill_stage(oracle, radix, len, tbl)));
+                let tw = self.stages[kind][twos].get_or_init(|| leak_table((radix - 1) * leg, |tbl| fill_stage(oracle, radix, len, tbl)));
+                *slot = ((radix, len), *tw);
             }
         }
+        DynFftTwiddles { core_even, top_rad2, outer: found }
     }
 }
 
 #[cfg(feature = "std")]
-type OuterTable = Option<((usize, usize), Arc<AlignedTable>)>;
+type OuterTable = ((usize, usize), Table);
 
-/// Cached twiddle table handles from the process-global cache (`std` feature).
+/// Cached twiddle table handles from the process-global cache (`std` feature): `Copy` views of
+/// tables that live for the rest of the process.
 #[cfg(feature = "std")]
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct DynFftTwiddles {
-    core_even: Option<Arc<AlignedTable>>,
-    top_rad2: Option<Arc<AlignedTable>>,
+    core_even: Table,
+    top_rad2: Table,
+    // `((radix, len), table)` per outer stage; unused entries are `((0, 0), &[])`.
     outer: [OuterTable; MAX_STAGES],
 }
 
@@ -966,8 +1033,8 @@ impl FftTwiddles for DynFftTwiddles {}
 #[cfg(feature = "std")]
 impl Tables for DynFftTwiddles {
     fn stage(&self, radix: usize, len: usize) -> &[Complex] {
-        for (key, tw) in self.outer.iter().flatten() {
-            if *key == (radix, len) {
+        for (key, tw) in self.outer {
+            if key == (radix, len) && radix != 0 {
                 return tw;
             }
         }
@@ -975,16 +1042,16 @@ impl Tables for DynFftTwiddles {
     }
 
     fn top_rad2(&self) -> &[Complex] {
-        self.top_rad2.as_deref().map_or(&[], |t| t)
+        self.top_rad2
     }
 
     fn core_even(&self) -> &[Complex] {
-        self.core_even.as_deref().map_or(&[], |t| t)
+        self.core_even
     }
 }
 
 #[cfg(feature = "std")]
-static DYN_FFT_CACHE: RwLock<DynFftTables> = RwLock::new(DynFftTables::new());
+static DYN_FFT_CACHE: DynFftTables = DynFftTables::new();
 
 /// Fetch or build twiddle tables for a complex transform of `n` points from the process cache.
 #[cfg(feature = "std")]
@@ -992,40 +1059,33 @@ pub fn dyn_fft_table(n: usize) -> DynFftTwiddles {
     #[cfg(all(test, feature = "std"))]
     CACHE_FETCHES.with(|f| f.set(f.get() + 1));
     if n <= 1 {
-        return DynFftTwiddles { core_even: None, top_rad2: None, outer: [const { None }; MAX_STAGES] };
+        return DynFftTwiddles { core_even: &[], top_rad2: &[], outer: [((0, 0), &[]); MAX_STAGES] };
     }
     let (outer, core) = stages(n);
-    if let Some(tw) = DYN_FFT_CACHE.read().unwrap_or_else(|e| e.into_inner()).handles(outer, core) {
+    if let Some(tw) = DYN_FFT_CACHE.find(outer, core) {
         return tw;
     }
     let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
     let oracle = RootOracle::init(&mut oracle_slot, n);
-    let mut cache = DYN_FFT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    cache.ensure_fft(oracle, outer, core);
-    cache.handles(outer, core).unwrap()
+    DYN_FFT_CACHE.build(oracle, outer, core)
 }
 
+// `Product`'s cached tables for its half-length transforms of `m` points: the complex tables and
+// the recombine roots.
 #[cfg(feature = "std")]
-pub(crate) fn dyn_product_tables(m: usize) -> (DynFftTwiddles, Arc<AlignedTable>) {
+pub(crate) fn dyn_product_tables(m: usize) -> (DynFftTwiddles, &'static [Complex]) {
     #[cfg(all(test, feature = "std"))]
     CACHE_FETCHES.with(|f| f.set(f.get() + 1));
     let (outer, core) = stages(m);
-    let twos = m.trailing_zeros() as usize;
-    let kind = usize::from(m != core);
-    {
-        let cache = DYN_FFT_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let (Some(tw), Some(rec)) = (cache.handles(outer, core), cache.recombine[kind][twos].as_ref()) {
-            return (tw, Arc::clone(rec));
-        }
+    let recombine = &DYN_FFT_CACHE.recombine[usize::from(m != core)][m.trailing_zeros() as usize];
+    if let (Some(tw), Some(&rec)) = (DYN_FFT_CACHE.find(outer, core), recombine.get()) {
+        return (tw, rec);
     }
     let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
     let oracle = RootOracle::init(&mut oracle_slot, m);
-    let mut cache = DYN_FFT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    cache.ensure_fft(oracle, outer, core);
-    let rec = Arc::clone(
-        cache.recombine[kind][twos].get_or_insert_with(|| AlignedTable::filled(recombine_tw_len(m), |tbl| fill_recombine_tw(oracle, m, tbl))),
-    );
-    (cache.handles(outer, core).unwrap(), rec)
+    let tw = DYN_FFT_CACHE.build(oracle, outer, core);
+    let rec = *recombine.get_or_init(|| leak_table(recombine_tw_len(m), |tbl| fill_recombine_tw(oracle, m, tbl)));
+    (tw, rec)
 }
 
 // Run `$body` with `$tw` bound to lent tables if present, else the process's cached tables (`std`).

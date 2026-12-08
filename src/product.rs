@@ -710,7 +710,7 @@ impl<'t> Product<'t> {
                 #[cfg(feature = "std")]
                 None => {
                     let (tw, rec) = super::twiddles::dyn_product_tables(digits / 2);
-                    product_core::<ERR>(a, b, limbs, digits, k_sq, &tw, &rec, scratch, tuning)
+                    product_core::<ERR>(a, b, limbs, digits, k_sq, &tw, rec, scratch, tuning)
                 }
                 #[cfg(not(feature = "std"))]
                 None => unreachable!("a plan without lent tables in a build without `std`"),
