@@ -49,6 +49,7 @@ pub mod dev {
     pub use crate::product::{product_error_bound, product_raw};
     pub use crate::simd::fft_lanes;
     pub use crate::size::{find_fft_size, find_product_digits, FFT_ODD_PARTS};
+    pub use crate::spectrum::{backward_error_factor, forward_error_factor};
     pub use crate::transform::{fft, fft_natural_order, fft_transform_order, transform, FftSpectrum};
     pub use crate::twiddles::{FftBackward, FftDir, FftForward, FftTwiddles, SliceFftTwiddles};
     #[cfg(feature = "std")]
