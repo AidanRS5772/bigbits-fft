@@ -580,11 +580,11 @@ fn plan_product(len_a: usize, len_b: usize) -> Result<(usize, u128), FftError> {
     if let Some(found) = find_product_plan(len_a, len_b) {
         return Ok(found);
     }
-    let sum = len_a.checked_add(len_b).ok_or(FftError::TooLarge { len: usize::MAX })?;
-    let min_digits = sum.checked_mul(4).ok_or(FftError::TooLarge { len: sum })?;
-    let least = find_product_digits(min_digits).ok_or(FftError::TooLarge { len: min_digits })?;
-    product_table_words(least).ok_or(FftError::TooLarge { len: least })?;
-    product_scratch_words(least).ok_or(FftError::TooLarge { len: least })?;
+    let sum = len_a.checked_add(len_b).ok_or(FftError::TooLarge { coefficients: usize::MAX })?;
+    let min_digits = sum.checked_mul(4).ok_or(FftError::TooLarge { coefficients: sum })?;
+    let least = find_product_digits(min_digits).ok_or(FftError::TooLarge { coefficients: min_digits })?;
+    product_table_words(least).ok_or(FftError::TooLarge { coefficients: least })?;
+    product_scratch_words(least).ok_or(FftError::TooLarge { coefficients: least })?;
     Err(FftError::Imprecise { len_a, len_b })
 }
 

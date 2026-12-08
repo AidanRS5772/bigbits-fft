@@ -136,7 +136,7 @@ impl Convolution<'static> {
 
     /// The least supported cyclic length `n >= min` (`o * 2^k` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`).
     pub fn cyclic_len(min: usize) -> Result<usize, FftError> {
-        find_fft_size(min).ok_or(FftError::TooLarge { len: min })
+        find_fft_size(min).ok_or(FftError::TooLarge { coefficients: min })
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the linear upper bound on [`table_len`](Self::table_len):

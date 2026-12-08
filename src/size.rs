@@ -10,11 +10,11 @@ pub const FFT_ODD_PARTS: [usize; 10] = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45];
 
 /// Why a plan cannot be made. Every other mistake (a buffer of the wrong length, operands a plan
 /// does not take, spectra of different plans) is the caller's and panics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum FftError {
-    /// A transform of `len` points exceeds what `usize` can address.
-    TooLarge { len: usize },
+    /// A transform of `coefficients` points exceeds what `usize` can address.
+    TooLarge { coefficients: usize },
     /// A cyclic convolution of `n` points: not a supported transform size (`o * 2^k` with `o` in
     /// `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`; [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) gives the
     /// least that is).
@@ -37,7 +37,7 @@ pub enum FftError {
 impl core::fmt::Display for FftError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            FftError::TooLarge { len } => write!(f, "a transform of {len} points exceeds what `usize` can address"),
+            FftError::TooLarge { coefficients } => write!(f, "a transform of {coefficients} points exceeds what `usize` can address"),
             FftError::NotASize { n } => write!(
                 f,
                 "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len` gives the least that is)"
@@ -92,14 +92,14 @@ pub enum Shape {
 pub(crate) fn plan_shape(shape: Shape) -> Result<(usize, usize), FftError> {
     let len = match shape {
         Shape::Linear { a, b } if a == 0 || b == 0 => 0,
-        Shape::Linear { a, b } => a.checked_add(b).map(|s| s - 1).ok_or(FftError::TooLarge { len: usize::MAX })?,
+        Shape::Linear { a, b } => a.checked_add(b).map(|s| s - 1).ok_or(FftError::TooLarge { coefficients: usize::MAX })?,
         Shape::Span { len } => len,
         Shape::Cyclic { n } => return if size_parts(n).is_some() { Ok((n, n)) } else { Err(FftError::NotASize { n }) },
     };
     if len == 0 {
         return Ok((0, 0));
     }
-    Ok((find_fft_size(len).ok_or(FftError::TooLarge { len })?, len))
+    Ok((find_fft_size(len).ok_or(FftError::TooLarge { coefficients: len })?, len))
 }
 
 // Valid transform size's `(odd_part_index, twos)`, or `None`.
