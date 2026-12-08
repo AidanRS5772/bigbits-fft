@@ -755,6 +755,13 @@ pub(crate) trait Lanes: Copy {
         }
         (Self::load(tmp.as_ptr()), or_abs)
     }
+    // Store `magic_unbias_i64` of each lane of `a`, then of `b`, at `dst[..N]` and `dst[N..2N]` in
+    // `store_complex(_, a, b)` order (`a` lane `j` of the `j`th `Complex`). `false`: no kernel, the
+    // caller unbiases through `store_complex`.
+    #[inline(always)]
+    unsafe fn store_unbiased_i64_pair(_dst: *mut i64, _a: Self, _b: Self) -> bool {
+        false
+    }
     #[inline(always)]
     unsafe fn narrow_radix4(_x: *mut Complex, _n: usize, _inv: bool) -> bool {
         false
@@ -1205,6 +1212,15 @@ impl Lanes for Neon {
         let v = vld1q_s64(src);
         let a = vreinterpretq_u64_s64(vabsq_s64(v));
         (Neon(vcvtq_f64_s64(v)), vgetq_lane_u64::<0>(a) | vgetq_lane_u64::<1>(a))
+    }
+    // `store_complex` keeps NEON lanes in memory order, so each half is one integer subtract.
+    #[inline(always)]
+    unsafe fn store_unbiased_i64_pair(dst: *mut i64, a: Self, b: Self) -> bool {
+        use core::arch::aarch64::*;
+        let bits = vdupq_n_s64(ROUND_MAGIC_BITS);
+        vst1q_s64(dst, vsubq_s64(vreinterpretq_s64_f64(a.0), bits));
+        vst1q_s64(dst.add(2), vsubq_s64(vreinterpretq_s64_f64(b.0), bits));
+        true
     }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {

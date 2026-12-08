@@ -2199,12 +2199,14 @@ unsafe fn scale_round_i64_on<V: Lanes, const CHECK: bool, const CHECK_ABS: bool>
         let (re1, im1) = V::load_complex(sp.add(i + V::N));
         let m0 = bias_vec!(re0, im0, dist_v0, abs_v0);
         let m1 = bias_vec!(re1, im1, dist_v1, abs_v1);
-        V::store_complex(ctmp.as_mut_ptr(), m0, m1);
-        let cp = ctmp.as_ptr();
-        for j in 0..V::N {
-            let c = *cp.add(j);
-            *dp.add(i + j) = magic_unbias_i64(c.re);
-            *dp.add(i + V::N + j) = magic_unbias_i64(c.im);
+        if !V::store_unbiased_i64_pair(dp.add(i), m0, m1) {
+            V::store_complex(ctmp.as_mut_ptr(), m0, m1);
+            let cp = ctmp.as_ptr();
+            for j in 0..V::N {
+                let c = *cp.add(j);
+                *dp.add(i + j) = magic_unbias_i64(c.re);
+                *dp.add(i + V::N + j) = magic_unbias_i64(c.im);
+            }
         }
         i += step;
     }
