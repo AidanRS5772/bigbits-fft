@@ -1,6 +1,8 @@
 //! The table generators as they stood before the SIMD rewrite (PERF-H2), kept verbatim (test-only)
 //! so `test_generators_match_legacy_bit_for_bit` can hold every new generator to the old bits on
-//! every backend.
+//! every backend this machine runs. `test_generators_at_eight_lanes_match_scalar` runs the generic
+//! generators at eight lanes in AVX-512's lane layout (emulated, `Emu8`), and the `refuses` tests hold
+//! the safe raw-pointer wrappers to their asserts.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -751,4 +753,198 @@ fn test_generators_match_legacy_bit_for_bit() {
     let modes: Vec<usize> = CAPS.iter().map(|&cap| { cap_lanes(cap); super::super::simd::dispatch_mode() }).collect();
     cap_lanes(usize::MAX);
     println!("new generators vs old: {compared} table entries compared on dispatch modes {modes:?}, all identical");
+}
+
+// --- The safe wrappers around raw-pointer generators refuse bad arguments (release too) ---
+
+// A lent slice four entries into a larger buffer: an unchecked write past either end stays inside
+// the allocation, so without the asserts these calls return instead of panicking.
+fn inner(buf: &mut [Complex], len: usize) -> &mut [Complex] {
+    &mut buf[4..4 + len]
+}
+
+#[test]
+#[should_panic(expected = "even core of 64 points lent 10")]
+fn test_finish_core_even_down_refuses_a_short_table() {
+    let mut buf = vec![Complex::ZERO; 128];
+    super::finish_core_even_down(4, 16, inner(&mut buf, 10));
+}
+
+#[test]
+#[should_panic(expected = "not powers of four")]
+fn test_finish_core_even_down_refuses_a_layer_below_four() {
+    let mut buf = vec![Complex::ZERO; 128];
+    super::finish_core_even_down(1, 16, inner(&mut buf, 60));
+}
+
+#[test]
+#[should_panic(expected = "radix-3 stage of 48 points lent 8")]
+fn test_stage_legs_refuses_a_short_table() {
+    let mut buf = vec![Complex::ZERO; 64];
+    super::stage_legs(3, 48, inner(&mut buf, 8));
+}
+
+// --- Eight lanes in AVX-512's layout, emulated: the generic generators at `V::N = 8` ---
+
+// `Avx512`'s lane semantics in portable `f64` (no machine here runs AVX-512): `load_complex` /
+// `store_complex` are its in-lane unpacks (lane order `[0, 4, 1, 5, 2, 6, 3, 7]`), the reversed pair
+// adds its `0x1B` block shuffle, and `FMA` picks a fused `two_prod` (`mul_add`) or Dekker's.
+#[derive(Clone, Copy)]
+struct Emu8<const FMA: bool>([f64; 8]);
+
+impl<const FMA: bool> Emu8<FMA> {
+    fn map(self, f: impl Fn(f64) -> f64) -> Self {
+        Emu8(self.0.map(f))
+    }
+    fn zip(self, o: Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        Emu8(core::array::from_fn(|i| f(self.0[i], o.0[i])))
+    }
+    // `_mm512_unpacklo_pd` / `_mm512_unpackhi_pd`.
+    fn unpack(a: Self, b: Self) -> (Self, Self) {
+        let lo = core::array::from_fn(|i| if i % 2 == 0 { a.0[i] } else { b.0[i - 1] });
+        let hi = core::array::from_fn(|i| if i % 2 == 0 { a.0[i + 1] } else { b.0[i] });
+        (Emu8(lo), Emu8(hi))
+    }
+    // `_mm512_shuffle_f64x2::<0x1B>(x, x)`: the four 128-bit blocks reversed.
+    fn blocks_reversed(self) -> Self {
+        Emu8(core::array::from_fn(|i| self.0[(3 - i / 2) * 2 + i % 2]))
+    }
+}
+
+impl<const FMA: bool> Lanes for Emu8<FMA> {
+    const N: usize = 8;
+    const HAS_FMA: bool = FMA;
+    fn splat(x: f64) -> Self {
+        Emu8([x; 8])
+    }
+    unsafe fn load(src: *const f64) -> Self {
+        Emu8(core::array::from_fn(|i| *src.add(i)))
+    }
+    unsafe fn store(self, dst: *mut f64) {
+        for (i, x) in self.0.into_iter().enumerate() {
+            *dst.add(i) = x;
+        }
+    }
+    unsafe fn load_complex(src: *const Complex) -> (Self, Self) {
+        let p = src as *const f64;
+        Self::unpack(Self::load(p), Self::load(p.add(8)))
+    }
+    unsafe fn store_complex(dst: *mut Complex, re: Self, im: Self) {
+        let p = dst as *mut f64;
+        let (lo, hi) = Self::unpack(re, im);
+        lo.store(p);
+        hi.store(p.add(8));
+    }
+    unsafe fn load_complex_rev(src: *const Complex) -> (Self, Self) {
+        let p = src as *const f64;
+        let (lo, hi) = Self::unpack(Self::load(p.sub(6)), Self::load(p.sub(14)));
+        (lo.blocks_reversed(), hi.blocks_reversed())
+    }
+    unsafe fn store_complex_rev(dst: *mut Complex, re: Self, im: Self) {
+        let p = dst as *mut f64;
+        let (lo, hi) = Self::unpack(re, im);
+        lo.blocks_reversed().store(p.sub(6));
+        hi.blocks_reversed().store(p.sub(14));
+    }
+    fn vadd(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| a + b)
+    }
+    fn vsub(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| a - b)
+    }
+    fn vmul(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| a * b)
+    }
+    fn vneg(self) -> Self {
+        self.map(|a| -a)
+    }
+    fn vabs(self) -> Self {
+        self.map(f64::abs)
+    }
+    fn vmax(self, rhs: Self) -> Self {
+        self.zip(rhs, f64::max)
+    }
+    fn vround(self) -> Self {
+        self.map(f64::round_ties_even)
+    }
+    fn fmadd(self, b: Self, c: Self) -> Self {
+        match FMA {
+            true => Emu8(core::array::from_fn(|i| self.0[i].mul_add(b.0[i], c.0[i]))),
+            false => self.vmul(b).vadd(c),
+        }
+    }
+    fn fnmadd(self, b: Self, c: Self) -> Self {
+        match FMA {
+            true => Emu8(core::array::from_fn(|i| (-self.0[i]).mul_add(b.0[i], c.0[i]))),
+            false => c.vsub(self.vmul(b)),
+        }
+    }
+}
+
+// Every generic generator at eight lanes, fused and unfused, against its scalar instantiation (which
+// `test_generators_match_legacy_bit_for_bit` holds to the old bits).
+fn eight_lanes_match_scalar<const FMA: bool>(sizes: &[usize]) -> usize {
+    use super::{fill_core_even_on, fill_oracle_digits_on, fill_recombine_tw_on, fill_stage_on, fill_top_rad2_on};
+    let mut compared = 0;
+    let fresh = |len: usize| vec![Complex::ZERO; len];
+    for &n in sizes {
+        let mut slot = MaybeUninit::<super::RootOracle>::uninit();
+        let oracle = super::RootOracle::init(&mut slot, n);
+        // SAFETY: every generator gets the exact table length it fills, for `n`'s own oracle; every
+        // digit read was written.
+        unsafe {
+            let mut digits = MaybeUninit::<[super::DigitRow; ORACLE_LEVELS]>::uninit();
+            fill_oracle_digits_on::<Emu8<FMA>>(n, oracle.levels, &mut *digits.as_mut_ptr());
+            let (digits, mut weight) = (&*digits.as_ptr(), 1usize);
+            for (row, want) in digits.iter().zip(&oracle.digits).take(oracle.levels) {
+                for d in 0..n.div_ceil(weight).min(ANCHOR_BLOCK) {
+                    assert!(dd_bits(row.get(d)) == dd_bits(want.get(d)), "8-lane digit {d} of n={n} differs");
+                }
+                weight *= ANCHOR_BLOCK;
+            }
+            let (stage_list, core) = stages(n);
+            for (radix, len, leg) in stage_list.into_iter().filter(|s| s.0 != 0) {
+                let (mut a, mut b) = (fresh((radix - 1) * leg), fresh((radix - 1) * leg));
+                fill_stage_on::<Emu8<FMA>>(oracle, radix, len, &mut a);
+                fill_stage_on::<f64>(oracle, radix, len, &mut b);
+                assert!(bits(&a) == bits(&b), "8-lane radix-{radix} stage of {len} for n={n} differs");
+                compared += a.len();
+            }
+            if core >= 2 {
+                let (mut a, mut b) = (fresh(core / 2), fresh(core / 2));
+                fill_top_rad2_on::<Emu8<FMA>>(oracle, core, &mut a);
+                fill_top_rad2_on::<f64>(oracle, core, &mut b);
+                assert!(bits(&a) == bits(&b), "8-lane top radix-2 layer of {core} for n={n} differs");
+                compared += a.len();
+            }
+            let even = 1usize << (core.trailing_zeros() & !1);
+            if even >= 16 {
+                let (mut a, mut b) = (fresh(even - 4), fresh(even - 4));
+                fill_core_even_on::<Emu8<FMA>>(oracle, 4, even, &mut a);
+                fill_core_even_on::<f64>(oracle, 4, even, &mut b);
+                assert!(bits(&a) == bits(&b), "8-lane even core of {even} for n={n} differs");
+                compared += a.len();
+            }
+            if n.is_multiple_of(2) {
+                let len = recombine_tw_len(n);
+                let (mut a, mut b) = (fresh(len), fresh(len));
+                fill_recombine_tw_on::<Emu8<FMA>>(oracle, n, &mut a);
+                fill_recombine_tw_on::<f64>(oracle, n, &mut b);
+                assert!(bits(&a) == bits(&b), "8-lane recombine roots for m={n} differ");
+                compared += len;
+            }
+        }
+    }
+    compared
+}
+
+#[test]
+fn test_generators_at_eight_lanes_match_scalar() {
+    use super::super::tests::test_sizes;
+    let release = !cfg!(debug_assertions);
+    let mut sizes = test_sizes(if release { 1 << 16 } else { 1 << 11 }, 0);
+    sizes.retain(|&n| n >= 2);
+    sizes.extend([45 << 12, 7 << 20, 1 << 24].into_iter().filter(|_| release));
+    let compared = eight_lanes_match_scalar::<true>(&sizes) + eight_lanes_match_scalar::<false>(&sizes);
+    println!("eight emulated lanes vs scalar: {compared} table entries compared, all identical");
 }

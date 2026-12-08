@@ -604,6 +604,12 @@ by_arch!(fn fill_stage<>(oracle: &RootOracle, radix: usize, len: usize, dst: &mu
 #[inline(always)]
 unsafe fn stage_legs_on<V: Lanes>(radix: usize, len: usize, dst: &mut [Complex]) {
     let (m, q) = (len / radix, len / 4);
+    // The safe `stage_legs` wrapper writes through raw pointers: real asserts (O(1) per stage).
+    assert!(
+        matches!(radix, 3 | 5 | 7) && len > 0 && len.is_multiple_of(4 * radix) && dst.len() >= (radix - 1) * m,
+        "radix-{radix} stage of {len} points lent {}",
+        dst.len()
+    );
     let dp = dst.as_mut_ptr();
     // Legs `k = radix - 1 ..= 3` live at `(k - 1) * m >= 2m > 7m/4 >= q`, disjoint from `dst[0..q]`.
     let mut k = radix - 1;
@@ -655,7 +661,7 @@ by_arch!(#[inline(never)] fn stage_legs<>(radix: usize, len: usize, dst: &mut [C
 #[inline(always)]
 unsafe fn fill_top_rad2_on<V: Lanes>(oracle: &RootOracle, core: usize, dst: &mut [Complex]) {
     let h = core / 2;
-    debug_assert!(core >= 2 && core.is_power_of_two() && dst.len() == h);
+    assert!(core >= 2 && core.is_power_of_two() && dst.len() == h, "top radix-2 layer of {core} lent {}", dst.len());
     if h == 1 {
         dst[0] = Complex::ONE;
         return;
@@ -738,10 +744,15 @@ unsafe fn derive_core_layer(q: usize, w1: *const Complex, w2: *mut Complex, w3: 
 }
 
 // Derive `w2, w3` and subsampled lower radix-4 levels from `q_top` (whose `w1` is populated) down to
-// `have_size` (layers of size `<= have_size` are kept).
+// `have_size` (layers of size `<= have_size` are kept). The safe `finish_core_even_down` wrapper
+// writes through raw pointers, so its bounds are real asserts (O(1) per table).
 #[inline(always)]
 unsafe fn finish_core_even_down_on<V: Lanes>(have_size: usize, q_top: usize, dst: &mut [Complex]) {
-    debug_assert!(q_top >= 4 && dst.len() >= 4 * q_top - 4);
+    assert!(
+        q_top >= 4 && q_top.is_power_of_two() && q_top.trailing_zeros().is_multiple_of(2) && have_size >= 4,
+        "even core from {q_top} down to {have_size}: not powers of four of at least 4"
+    );
+    assert!(dst.len() >= 4 * q_top - 4, "even core of {} points lent {}", 4 * q_top, dst.len());
     let base = dst.as_mut_ptr();
     let mut q = q_top;
     loop {
