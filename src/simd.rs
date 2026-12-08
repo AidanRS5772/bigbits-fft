@@ -720,8 +720,9 @@ pub(crate) trait Lanes: Copy {
         }
         (ps[0], es[0])
     }
-    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends, while the halves
-    // are at most `TOP_RADIX8_REACH` log2 levels past `leaf_log` (`core_block`).
+    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 (`top_pass_8`; AVX2+FMA's interleaved
+    // `top_pass_8_fast` keeps eight data registers live, so 16-register AVX2 runs it too), while the
+    // halves are at most `TOP_RADIX8_REACH` log2 levels past `leaf_log` (`core_block`).
     const TOP_RADIX8: bool = false;
     const TOP_RADIX8_REACH: u32 = 0;
     // Fused radix-9 outer pass (`transform::pass_9`, `transform::fused_pairs`): two radix-3 stages
@@ -782,6 +783,18 @@ pub(crate) trait Lanes: Copy {
         _dst: [*mut Complex; 4],
         _w: [*const Complex; 3],
         _len: usize,
+        _inv: bool,
+    ) -> bool {
+        false
+    }
+    // `top_pass_8` over `8 q` points (`q >= 4`, a multiple of 4); `false`: no kernel, the caller runs
+    // the generic one.
+    #[inline(always)]
+    unsafe fn top_pass_8_fast<const ZP: bool>(
+        _x: *mut Complex,
+        _q: usize,
+        _top_rad2: *const Complex,
+        _core_even: *const Complex,
         _inv: bool,
     ) -> bool {
         false
@@ -2016,6 +2029,13 @@ macro_rules! impl_avx2_lanes {
     ($name:ident $(, { $($extra:tt)* })?) => {
         impl Lanes for $name {
             const N: usize = 4;
+            // AVX2+FMA runs the interleaved `top_pass_8_fast` (8 of 16 ymm hold data, no spills);
+            // AVX2 unfused the generic one, bit-identical to its unfused passes. Reach 2 (with the
+            // x86 `leaf_log` 10: cores to `2^13` points, 128 KiB) keeps the fused sweep's 15
+            // power-of-two-strided streams L2-resident on every AVX2 part, where the sweep it saves
+            // is L2 traffic; NEON's reach 4 ends at the same kind of cache boundary (its L2).
+            const TOP_RADIX8: bool = true;
+            const TOP_RADIX8_REACH: u32 = 2;
             #[inline(always)]
             fn splat(x: f64) -> Self {
                 unsafe { $name(core::arch::x86_64::_mm256_set1_pd(x)) }
@@ -2375,6 +2395,114 @@ impl_avx2_lanes!(Avx2, {
             step::<false, ZP>(s, p, w, sign, inv);
             let (s, p, w) = at(off + 4);
             step::<true, ZP>(s, p, w, sign, inv);
+            off += 8;
+        }
+        true
+    }
+    // Fused radix-8 top pass: per 32 B column, `single_layer_fast`'s radix-2 step then
+    // `quad_fast`'s radix-4 step on each half (backward: the reverse), op for op, so it is
+    // bit-identical to those two passes with one load and one store of each point. Each step keeps
+    // eight data ymm live (two complex points from each of the eight streams) plus the `i` sign.
+    #[inline(always)]
+    unsafe fn top_pass_8_fast<const ZP: bool>(
+        x: *mut Complex,
+        q: usize,
+        top_rad2: *const Complex,
+        core_even: *const Complex,
+        inv: bool,
+    ) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(q >= 4 && q.is_multiple_of(4) && (!ZP || !inv));
+        type Four = (__m256d, __m256d, __m256d, __m256d);
+
+        // `quad_fast`'s forward step on `(x0, x1, x2, x3)`, stored at `p`.
+        #[inline(always)]
+        unsafe fn fwd4<const SAFE: bool>(
+            (x0, x1, x2, x3): Four,
+            p: [*mut f64; 4],
+            (w1, w2, w3): (*const f64, *const f64, *const f64),
+            sign: __m256d,
+        ) {
+            let (t0, t2) = (_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2));
+            let (t1, d) = (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3));
+            let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+            _mm256_storeu_pd(p[0], _mm256_add_pd(t0, t1));
+            _mm256_storeu_pd(p[1], avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t0, t1), w2, false));
+            _mm256_storeu_pd(p[2], avx2_cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
+            _mm256_storeu_pd(p[3], avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
+        }
+        // `quad_fast`'s backward step on the points at `p`.
+        #[inline(always)]
+        unsafe fn inv4<const SAFE: bool>(
+            p: [*mut f64; 4],
+            (w1, w2, w3): (*const f64, *const f64, *const f64),
+            sign: __m256d,
+        ) -> Four {
+            let x0 = _mm256_loadu_pd(p[0]);
+            let a1 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p[1]), w2, true);
+            let a2 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p[2]), w1, true);
+            let a3 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p[3]), w3, true);
+            let (t0, t1) = (_mm256_add_pd(x0, a1), _mm256_sub_pd(x0, a1));
+            let (t2, d) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
+            let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+            (_mm256_add_pd(t0, t2), _mm256_add_pd(t1, t3), _mm256_sub_pd(t0, t2), _mm256_sub_pd(t1, t3))
+        }
+        // `single_layer_fast`'s forward step: `(a + b, (a - b) w)`; `ZP` (`b == 0`): `(a, a w)`.
+        #[inline(always)]
+        unsafe fn dif2<const SAFE: bool, const ZP: bool>(pa: *const f64, pb: *const f64, wp: *const f64) -> (__m256d, __m256d) {
+            let a = _mm256_loadu_pd(pa);
+            if ZP {
+                return (a, avx2_cmul_aos::<SAFE>(a, wp, false));
+            }
+            let b = _mm256_loadu_pd(pb);
+            (_mm256_add_pd(a, b), avx2_cmul_aos::<SAFE>(_mm256_sub_pd(a, b), wp, false))
+        }
+        // `single_layer_fast`'s backward step: `a +- b w*`, stored at `(pa, pb)`.
+        #[inline(always)]
+        unsafe fn dit2<const SAFE: bool>(a: __m256d, b: __m256d, (pa, pb): (*mut f64, *mut f64), wp: *const f64) {
+            let bw = avx2_cmul_aos::<SAFE>(b, wp, true);
+            _mm256_storeu_pd(pa, _mm256_add_pd(a, bw));
+            _mm256_storeu_pd(pb, _mm256_sub_pd(a, bw));
+        }
+        // One 32 B column at `off` of the eight `stride`-apart streams. `SAFE` as in
+        // `avx2_cmul_aos`: the first column of each 64 B pair reads its twiddles with
+        // `vmovddup` loads (`wp + 1` stays inside the second column), the second with one load.
+        #[inline(always)]
+        unsafe fn step<const SAFE: bool, const ZP: bool>(
+            (x, r, w): (*mut f64, *const f64, *const f64),
+            stride: usize,
+            off: usize,
+            sign: __m256d,
+            inv: bool,
+        ) {
+            let p = |k: usize| x.add(k * stride + off);
+            let rk = |k: usize| r.add(k * stride + off);
+            let ws = (w.add(off), w.add(stride + off), w.add(2 * stride + off));
+            let (lo_p, hi_p) = ([p(0), p(1), p(2), p(3)], [p(4), p(5), p(6), p(7)]);
+            if !inv {
+                let (l0, h0) = dif2::<SAFE, ZP>(p(0), p(4), rk(0));
+                let (l1, h1) = dif2::<SAFE, ZP>(p(1), p(5), rk(1));
+                let (l2, h2) = dif2::<SAFE, ZP>(p(2), p(6), rk(2));
+                let (l3, h3) = dif2::<SAFE, ZP>(p(3), p(7), rk(3));
+                fwd4::<SAFE>((l0, l1, l2, l3), lo_p, ws, sign);
+                fwd4::<SAFE>((h0, h1, h2, h3), hi_p, ws, sign);
+            } else {
+                let lo = inv4::<SAFE>(lo_p, ws, sign);
+                let hi = inv4::<SAFE>(hi_p, ws, sign);
+                dit2::<SAFE>(lo.0, hi.0, (p(0), p(4)), rk(0));
+                dit2::<SAFE>(lo.1, hi.1, (p(1), p(5)), rk(1));
+                dit2::<SAFE>(lo.2, hi.2, (p(2), p(6)), rk(2));
+                dit2::<SAFE>(lo.3, hi.3, (p(3), p(7)), rk(3));
+            }
+        }
+
+        let sign = avx2_i_sign(inv);
+        let stride = 2 * q;
+        let ptrs = (x as *mut f64, top_rad2 as *const f64, core_even.add(q - 4) as *const f64);
+        let mut off = 0;
+        while off < stride {
+            step::<false, ZP>(ptrs, stride, off, sign, inv);
+            step::<true, ZP>(ptrs, stride, off + 4, sign, inv);
             off += 8;
         }
         true

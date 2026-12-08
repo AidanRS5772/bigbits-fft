@@ -40,13 +40,14 @@
 //! - `pass_9` (odd parts 9, 27, 45; backends without `pass_odd_fast`): two radix-3 stages in one
 //!   sweep, each value through the ops of `pass_3` (bit-identical, so `OUTER_SUMS` charges two `R3`
 //!   stages; `test_fused_outer_pairs_are_bit_identical`);
-//! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8`: `bfly4_core` + twiddles (NEON
+//! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8[_fast]`: `bfly4_core` + twiddles (NEON
 //!   `quad_fast`: `cmul`/`cmul_conj` as `FMUL` by element then `FCMLA`, the same two roundings,
 //!   bit-identical to `quad_generic` by test; AVX2 `quad_fast`: `avx2_cmul_aos` fused `cmul`);
 //! - `pass_16`: two radix-4 levels as the same `quad_run` butterflies on the same values, only
 //!   independent butterflies reordered: bit-identical to the unfused `pass_4` sequence on every
 //!   backend, by test;
-//! - `single_layer[_fast]`, `top_pass_8` radix-2 half, `narrow_run`: radix-2 + twiddle;
+//! - `single_layer[_fast]`, `top_pass_8[_fast]` radix-2 half, `narrow_run`: radix-2 + twiddle (AVX2
+//!   `top_pass_8_fast` is `single_layer_fast` + `quad_fast` op for op, bit-identical to them);
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core`.
 //!

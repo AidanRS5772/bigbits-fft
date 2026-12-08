@@ -21,7 +21,7 @@ use crate::size::{
 use crate::spectrum::{twist_factors_for_test, RunTwists};
 use crate::tests::{boundary, conv_by, schoolbook, test_sizes};
 use crate::transform::{
-    bfly3_core, bfly4_core, bfly5_core, bfly7_core, core_2, frequency, pow2_zp_cutoff, transform_with_tables,
+    bfly3_core, bfly4_core, bfly5_core, bfly7_core, core_2, core_2_unfused, frequency, pow2_zp_cutoff, transform_with_tables,
     turned_bits, fused_pairs, pairs_mode, pass9_apart, PairsMode, StageTables, COS_PI_8, R3_S1, R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3, ROOT16,
     ROOT4, ROOT8, SIN_PI_8, SQRT1_2,
 };
@@ -877,6 +877,41 @@ fn test_fused_outer_pairs_are_bit_identical() {
                     assert!(fused.1 == apart.1, "fused zero-padded forward differs {at}");
                     assert!(fused.2 == apart.2, "fused backward differs {at}");
                 }
+            }
+        });
+    }
+}
+
+// PERF2-M1: the fused radix-8 top pass (`top_pass_8`, AVX2+FMA's interleaved `top_pass_8_fast`)
+// is bit-identical to the radix-2 top layer and halves' top radix-4 passes it replaces, on every
+// backend, forward (zero-padded too) and backward. `leaf_log` 30 puts every odd-log2 core's halves
+// within `TOP_RADIX8_REACH` (halves as leaves); 6 and the preset fuse over depth-first halves near
+// the leaves and leave the rest unfused. From 128 points: at 32 the fused pass takes the halves'
+// `q = 4` radix-4 layer from `leaf_16_fast` (another audited op graph, compile-time roots).
+#[test]
+fn test_top_pass_8_matches_unfused_passes() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let tunings = [Tuning::default().with_leaf_log(30), Tuning::default().with_leaf_log(6), Tuning::default()];
+    let bits = |y: &[Complex]| y.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>();
+    for log in (7..=if RELEASE { 15 } else { 11 }).step_by(2) {
+        let n = 1usize << log;
+        let mut buf = vec![Complex::ZERO; fft_table_points(n)];
+        let tw = SliceFftTwiddles::build(n, &mut buf);
+        let x: Vec<Complex> = (0..n).map(|_| Complex::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0))).collect();
+        let mut x_zp = x.clone();
+        x_zp[n / 2..].fill(Complex::ZERO);
+        each_backend(|_, name| {
+            for t in &tunings {
+                for (input, zp) in [(&x, false), (&x_zp, true)] {
+                    let (mut fused, mut unfused) = (input.clone(), input.clone());
+                    core_2::<FftForward>(&mut fused, tw.top_rad2(), tw.core_even(), t, zp);
+                    core_2_unfused::<FftForward>(&mut unfused, tw.top_rad2(), tw.core_even(), t, zp);
+                    assert!(bits(&fused) == bits(&unfused), "forward (zp {zp}) n={n} on {name}, {t:?}");
+                }
+                let (mut fused, mut unfused) = (x.clone(), x.clone());
+                core_2::<FftBackward>(&mut fused, tw.top_rad2(), tw.core_even(), t, false);
+                core_2_unfused::<FftBackward>(&mut unfused, tw.top_rad2(), tw.core_even(), t, false);
+                assert!(bits(&fused) == bits(&unfused), "backward n={n} on {name}, {t:?}");
             }
         });
     }

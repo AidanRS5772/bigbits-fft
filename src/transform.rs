@@ -637,6 +637,9 @@ unsafe fn top_pass_8<V: Lanes, D: FftDir, const ZP: bool>(
 ) {
     debug_assert!(q >= V::N && q.is_multiple_of(V::N));
     debug_assert!(!ZP || !D::INV);
+    if V::top_pass_8_fast::<ZP>(x, q, top_rad2, core_even, D::INV) {
+        return;
+    }
     let w1_ptr = core_even.add(q - 4);
     let (w2_ptr, w3_ptr) = (w1_ptr.add(q), w1_ptr.add(2 * q));
     let mut j = 0;
@@ -1123,6 +1126,37 @@ unsafe fn core_2_on<V: Lanes, D: FftDir>(
 }
 
 by_arch!(pub(crate) fn core_2<D: FftDir>(buf: &mut [Complex], top_rad2: &[Complex], core_even: &[Complex], t: &Tuning, zp: bool) => core_2_on);
+
+// Test-only: an odd-log2 `core_2` (`n >= 32`) with its top layer unfused (`single_layer`, then each
+// half as `core_block` runs it without `top_pass_8`), the reference `top_pass_8` must match bit for bit.
+#[cfg(all(test, feature = "std"))]
+#[inline(always)]
+unsafe fn core_2_unfused_on<V: Lanes, D: FftDir>(
+    buf: &mut [Complex],
+    top_rad2: &[Complex],
+    core_even: &[Complex],
+    t: &Tuning,
+    zp: bool,
+) {
+    let (x, half) = (buf.as_mut_ptr(), buf.len() / 2);
+    assert!(buf.len() >= 32 && half.is_power_of_two() && half.trailing_zeros().is_multiple_of(2));
+    let (tw, ce) = (top_rad2.as_ptr(), core_even.as_ptr());
+    if !D::INV {
+        if zp {
+            single_layer::<V, D, true>(x, half, tw);
+        } else {
+            single_layer::<V, D, false>(x, half, tw);
+        }
+    }
+    core_even_block::<V, D, false>(x, half, ce, t, false);
+    core_even_block::<V, D, false>(x.add(half), half, ce, t, false);
+    if D::INV {
+        single_layer::<V, D, false>(x, half, tw);
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+by_arch!(pub(crate) fn core_2_unfused<D: FftDir>(buf: &mut [Complex], top_rad2: &[Complex], core_even: &[Complex], t: &Tuning, zp: bool) => core_2_unfused_on);
 
 // Radix-3 butterfly core (`t1 = x1 + x2`, `t2 = x1 - x2`).
 #[inline(always)]
