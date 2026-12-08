@@ -84,9 +84,6 @@ macro_rules! tuning {
         /// [`Tuning::preset`] returns this target's preset. Each field's setter (`with_...`) clamps
         /// its value into range so every `Tuning` yields the same mathematical results.
         ///
-        /// A threshold field that can be turned off is an `Option<usize>`: `None` means never,
-        /// `Some(0)` always.
-        ///
         /// ```
         /// use bigbits_fft::Tuning;
         ///
@@ -96,7 +93,7 @@ macro_rules! tuning {
         /// assert_eq!(tuning.named("line"), Some(Some(128)));
         /// assert_eq!(Tuning::NAMES, ["line"]);
         /// ```
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
         pub struct Tuning {
             $(pub(crate) $field: $ty $(<$arg>)?,)*
             $(pub(crate) $cfield: $cty $(<$carg>)?,)*
@@ -162,7 +159,10 @@ macro_rules! tuning {
             }
         }
 
-        /// Prints as the Rust calls that construct it: its base preset followed by changed setters.
+        /// Prints as the Rust calls that construct it: `Tuning::preset(1)` followed by the setters
+        /// of the public fields that differ from it, such as `Tuning::preset(1).with_line(256)`
+        /// (an internal knob that differs follows as ` name=value`). Pass 1 has one preset for
+        /// every thread count, so the base is always `preset(1)`.
         impl core::fmt::Debug for Tuning {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 let base = preset::PRESET;
@@ -196,6 +196,7 @@ tuning! {
     crate {
         /// The power-of-two core's depth-first cache leaf, as `log2(points)`: 4 to 30. Blocks
         /// larger than `2^leaf_log` run top radix-4 layers depth-first so each leaf stays in cache.
+        /// The kernels round an odd value down to even (`(leaf_log & !1).max(4)`), so 11 runs as 10.
         leaf_log, with_leaf_log: u32 = |v| within(v as usize, 4, 30) as u32;
         /// Leg length in complex points from which outer radix-5 and radix-7 stages issue software
         /// prefetch hints. `None`: never.
@@ -219,8 +220,10 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    /// This target's preset for `threads` threads (mirrors `bigbits-ntt::Tuning::preset`; pass 1 is
-    /// single-threaded, so all thread counts currently return the single-thread preset).
+    /// This target's preset for `threads` threads (mirrors `bigbits-ntt::Tuning::preset`).
+    ///
+    /// Pass 1 is single-threaded, so `threads` is ignored: every count, `0` included, returns the
+    /// same one-thread preset, equal to `Tuning::default()`.
     pub const fn preset(threads: usize) -> Tuning {
         let _ = threads;
         preset::PRESET
