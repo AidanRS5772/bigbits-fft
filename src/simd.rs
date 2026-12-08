@@ -480,6 +480,9 @@ pub(crate) trait Lanes: Copy {
     fn vmul(self, rhs: Self) -> Self;
     fn vneg(self) -> Self;
     fn vabs(self) -> Self;
+    // Lane-wise maximum that propagates NaN from either operand (IEEE-754-2019 `maximum`, not
+    // `maxNum`): a NaN lane anywhere in a `vmax` chain reaches the reduced result, so a poisoned
+    // norm or rounding distance cannot look finite. Ties between `+0.0`/`-0.0` are unspecified.
     fn vmax(self, rhs: Self) -> Self;
     fn vround(self) -> Self;
     #[inline(always)]
@@ -527,6 +530,29 @@ pub(crate) trait Lanes: Copy {
     }
     // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends.
     const TOP_RADIX8: bool = false;
+    // Store the `N` lanes of `re` (memory order, as `load` reads them) as `N` consecutive
+    // `Complex { re, im: 0.0 }`. The default suits backends whose `store_complex` lane order is
+    // memory order (scalar, NEON, Wasm); AVX2 and AVX-512 permute complex lanes and override it.
+    #[inline(always)]
+    unsafe fn store_real_as_complex(dst: *mut Complex, re: Self) {
+        Self::store_complex(dst, re, Self::splat(0.0));
+    }
+    // Load `N` `i64` (memory order) converted exactly as `v as f64` (round to nearest, ties to
+    // even), with a magnitude hint `h`: `h == 0` iff every lane is 0, and `h > 2^53` whenever some
+    // `|v| > 2^53` (`h` may exceed `2^53` spuriously; callers then recheck lanes one by one).
+    #[inline(always)]
+    unsafe fn load_i64_vec(src: *const i64) -> (Self, u64) {
+        let mut tmp = [0.0f64; MAX_LANES];
+        let mut or_abs = 0u64;
+        let mut j = 0;
+        while j < Self::N {
+            let v = *src.add(j);
+            or_abs |= v.unsigned_abs();
+            tmp[j] = v as f64;
+            j += 1;
+        }
+        (Self::load(tmp.as_ptr()), or_abs)
+    }
     #[inline(always)]
     unsafe fn narrow_radix4(_x: *mut Complex, _n: usize, _inv: bool) -> bool {
         false
@@ -814,9 +840,10 @@ impl Lanes for f64 {
     fn vabs(self) -> Self {
         abs_f64(self)
     }
+    // `f64::max` drops a NaN operand; this keeps it.
     #[inline(always)]
     fn vmax(self, rhs: Self) -> Self {
-        self.max(rhs)
+        if self > rhs || self.is_nan() { self } else { rhs }
     }
     #[inline(always)]
     fn vround(self) -> Self {
@@ -871,6 +898,15 @@ impl Lanes for Neon {
         vst1q_f64(p, vtrn1q_f64(re.0, im.0));
         vst1q_f64(p.sub(2), vtrn2q_f64(re.0, im.0));
     }
+    // `SCVTF` rounds to nearest-even under the default FPCR, as `v as f64` does. `vabsq_s64`
+    // wraps `i64::MIN` to itself, whose `u64` view `2^63` equals `unsigned_abs`.
+    #[inline(always)]
+    unsafe fn load_i64_vec(src: *const i64) -> (Self, u64) {
+        use core::arch::aarch64::*;
+        let v = vld1q_s64(src);
+        let a = vreinterpretq_u64_s64(vabsq_s64(v));
+        (Neon(vcvtq_f64_s64(v)), vgetq_lane_u64::<0>(a) | vgetq_lane_u64::<1>(a))
+    }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
         unsafe { Neon(core::arch::aarch64::vaddq_f64(self.0, rhs.0)) }
@@ -891,6 +927,7 @@ impl Lanes for Neon {
     fn vabs(self) -> Self {
         unsafe { Neon(core::arch::aarch64::vabsq_f64(self.0)) }
     }
+    // `FMAX` already returns NaN when either lane is NaN.
     #[inline(always)]
     fn vmax(self, rhs: Self) -> Self {
         unsafe { Neon(core::arch::aarch64::vmaxq_f64(self.0, rhs.0)) }
@@ -1030,9 +1067,12 @@ impl Lanes for Wasm {
     fn vabs(self) -> Self {
         Wasm(core::arch::wasm32::f64x2_abs(self.0))
     }
+    // `pmax(a, b) = a < b ? b : a` keeps a NaN `self`; OR-ing the all-ones `rhs != rhs` mask (a
+    // NaN pattern) carries a NaN `rhs`. Three single-instruction ops, cheaper than `f64x2_max`.
     #[inline(always)]
     fn vmax(self, rhs: Self) -> Self {
-        Wasm(core::arch::wasm32::f64x2_pmax(self.0, rhs.0))
+        use core::arch::wasm32::*;
+        Wasm(v128_or(f64x2_pmax(self.0, rhs.0), f64x2_ne(rhs.0, rhs.0)))
     }
     #[inline(always)]
     fn vround(self) -> Self {
@@ -1386,6 +1426,45 @@ macro_rules! impl_avx2_lanes {
                 _mm256_storeu_pd(p.sub(2), _mm256_unpacklo_pd(re_swp, im_swp));
                 _mm256_storeu_pd(p.sub(6), _mm256_unpackhi_pd(re_swp, im_swp));
             }
+            // `[r0 r1 r2 r3]` -> unpack with zero `[r0 0 r2 0]`, `[r1 0 r3 0]` -> 128-bit halves
+            // `[r0 0 r1 0]`, `[r2 0 r3 0]`: memory order, unlike `store_complex`'s `[0, 2, 1, 3]`.
+            #[inline(always)]
+            unsafe fn store_real_as_complex(dst: *mut Complex, re: Self) {
+                use core::arch::x86_64::*;
+                let z = _mm256_setzero_pd();
+                let (lo, hi) = (_mm256_unpacklo_pd(re.0, z), _mm256_unpackhi_pd(re.0, z));
+                let p = dst as *mut f64;
+                _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(lo, hi));
+                _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x31>(lo, hi));
+            }
+            // AVX2 has no `i64 -> f64` convert. When every lane lies in `[-2^51, 2^51)`, `v + 2^51`
+            // fits the low 52 bits, OR-ing in the exponent of `2^52` makes the double
+            // `2^52 + v + 2^51` exactly, and subtracting `2^52 + 2^51` (exact: both are integers
+            // in `[2^52, 2^53)`) leaves `v` exactly, `+0.0` for 0 as `0 as f64`. The hint is then
+            // 0/1 (no lane is past `2^53`). Other vectors convert lane by lane with `as`.
+            #[inline(always)]
+            unsafe fn load_i64_vec(src: *const i64) -> (Self, u64) {
+                use core::arch::x86_64::*;
+                const EXP_2_52: i64 = 0x4330_0000_0000_0000;
+                let v = _mm256_loadu_si256(src as *const __m256i);
+                let shifted = _mm256_add_epi64(v, _mm256_set1_epi64x(1i64 << 51));
+                if _mm256_testz_si256(shifted, _mm256_set1_epi64x(!((1i64 << 52) - 1))) != 0 {
+                    let biased = _mm256_castsi256_pd(_mm256_or_si256(shifted, _mm256_set1_epi64x(EXP_2_52)));
+                    let magic = _mm256_set1_pd(f64::from_bits(EXP_2_52 as u64) + (1u64 << 51) as f64);
+                    let hint = u64::from(_mm256_testz_si256(v, v) == 0);
+                    return ($name(_mm256_sub_pd(biased, magic)), hint);
+                }
+                let mut tmp = [0.0f64; 4];
+                let mut or_abs = 0u64;
+                let mut j = 0;
+                while j < 4 {
+                    let x = *src.add(j);
+                    or_abs |= x.unsigned_abs();
+                    tmp[j] = x as f64;
+                    j += 1;
+                }
+                ($name(_mm256_loadu_pd(tmp.as_ptr())), or_abs)
+            }
             #[inline(always)]
             fn vadd(self, rhs: Self) -> Self {
                 unsafe { $name(core::arch::x86_64::_mm256_add_pd(self.0, rhs.0)) }
@@ -1408,9 +1487,13 @@ macro_rules! impl_avx2_lanes {
                 use core::arch::x86_64::*;
                 unsafe { $name(_mm256_andnot_pd(_mm256_set1_pd(-0.0), self.0)) }
             }
+            // `MAXPD(rhs, self)` returns `self` on unordered lanes, keeping a NaN `self`; OR-ing
+            // the all-ones unordered mask of `rhs` (a NaN pattern) carries a NaN `rhs`. The mask
+            // does not depend on `self`, so an accumulator chain gains one OR of latency.
             #[inline(always)]
             fn vmax(self, rhs: Self) -> Self {
-                unsafe { $name(core::arch::x86_64::_mm256_max_pd(self.0, rhs.0)) }
+                use core::arch::x86_64::*;
+                unsafe { $name(_mm256_or_pd(_mm256_max_pd(rhs.0, self.0), _mm256_cmp_pd::<_CMP_UNORD_Q>(rhs.0, rhs.0))) }
             }
             #[inline(always)]
             fn vround(self) -> Self {
@@ -1833,6 +1916,22 @@ impl Lanes for Avx512 {
         _mm512_storeu_pd(p.sub(6), _mm512_shuffle_f64x2::<0x1B>(lo, lo));
         _mm512_storeu_pd(p.sub(14), _mm512_shuffle_f64x2::<0x1B>(hi, hi));
     }
+    // Memory order (the default would follow `store_complex`'s `[0, 4, 1, 5, ...]`): each 256-bit
+    // half is written as in the AVX2 override. `load_i64_vec` keeps the lane-by-lane default
+    // (AVX-512F has no `i64 -> f64` convert without DQ).
+    #[inline(always)]
+    unsafe fn store_real_as_complex(dst: *mut Complex, re: Self) {
+        use core::arch::x86_64::*;
+        let z = _mm256_setzero_pd();
+        let p = dst as *mut f64;
+        let (a, b) = (_mm512_castpd512_pd256(re.0), _mm512_extractf64x4_pd::<1>(re.0));
+        let (alo, ahi) = (_mm256_unpacklo_pd(a, z), _mm256_unpackhi_pd(a, z));
+        let (blo, bhi) = (_mm256_unpacklo_pd(b, z), _mm256_unpackhi_pd(b, z));
+        _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(alo, ahi));
+        _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x31>(alo, ahi));
+        _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x20>(blo, bhi));
+        _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(blo, bhi));
+    }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
         unsafe { Avx512(core::arch::x86_64::_mm512_add_pd(self.0, rhs.0)) }
@@ -1863,9 +1962,15 @@ impl Lanes for Avx512 {
             Avx512(_mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(self.0), mask)))
         }
     }
+    // `MAXPD(rhs, self)` returns `self` on unordered lanes, keeping a NaN `self`; lanes where
+    // `rhs` is NaN keep `rhs` through the write mask.
     #[inline(always)]
     fn vmax(self, rhs: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_max_pd(self.0, rhs.0)) }
+        use core::arch::x86_64::*;
+        unsafe {
+            let ordered = _mm512_cmp_pd_mask::<_CMP_ORD_Q>(rhs.0, rhs.0);
+            Avx512(_mm512_mask_max_pd(rhs.0, ordered, rhs.0, self.0))
+        }
     }
     #[inline(always)]
     fn vround(self) -> Self {

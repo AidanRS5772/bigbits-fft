@@ -6,7 +6,7 @@ use core::mem::MaybeUninit;
 
 use super::bound::{is_prescaled, transform_rhos, SpectrumError, NORM_BLOCK, NORM_FACTOR};
 use super::simd::{
-    abs_f64, align_slice, by_arch, cmul, cmul_conj, csqr, is_exact_int, magic_unbias_i64, root_dd_on, round_ties_even,
+    abs_f64, align_slice, by_arch, cmul, cmul_conj, csqr, is_exact_int, magic_unbias_i64, max_nan, root_dd_on, round_ties_even,
     up_add_nonneg, up_mul_nonneg, up_sqrt, Complex, Dd, DdC, Lanes, MAX_LANES, ROUND_MAGIC,
 };
 use super::size::{
@@ -816,6 +816,13 @@ const EXTREME_HI: f64 = f64::from_bits((1023 + 400) << 52);
 const EXTREME_LO: f64 = f64::from_bits((1023 - 400) << 52);
 
 // Finalize `(norm2, norm1, exact_int, all_zero)`, rescaling if `max_abs` lies outside `[2^-400, 2^400]`.
+//
+// The rescale is by an exact power of two, `2^600` below the window and `2^-600` above it, so the
+// scaled maximum `m` lies in `[2^-474, 2^424]` (`1 / max_abs` overflows for `max_abs < 2^-1024`)
+// and no square overflows. Scaling is exact except where it underflows (large branch, values
+// below `2^-422`); underflowed scalings and squares add at most `2^-1075` per term, `n 2^-1075 <=
+// 2^-1039` in all, which `NORM_FACTOR`'s `16u` slack absorbs on a sum `>= m^2 >= 2^-948`.
+// `up_mul_nonneg` rounds the unscaled result upward (the small branch's may be subnormal).
 fn finish_float_norms<T>(
     src: &[T],
     sum_sq: Dd,
@@ -824,6 +831,8 @@ fn finish_float_norms<T>(
     exact_int: bool,
     sq: impl Fn(&T, f64) -> f64,
 ) -> (f64, f64, bool, bool) {
+    const UP_600: f64 = f64::from_bits((1023 + 600) << 52);
+    const DN_600: f64 = f64::from_bits((1023 - 600) << 52);
     let l1_total = sum_l1.hi + sum_l1.lo;
     if !(l1_total.is_finite() && max_abs.is_finite()) {
         return (f64::INFINITY, f64::INFINITY, false, false);
@@ -832,17 +841,17 @@ fn finish_float_norms<T>(
         return (0.0, 0.0, true, true);
     }
     let norm1 = up_mul_nonneg(l1_total, NORM_FACTOR);
-    let norm2 = if max_abs > EXTREME_HI || max_abs < EXTREME_LO {
-        let inv = 1.0 / max_abs;
+    let norm2 = if !(EXTREME_LO..=EXTREME_HI).contains(&max_abs) {
+        let (scale, unscale) = if max_abs < EXTREME_LO { (UP_600, DN_600) } else { (DN_600, UP_600) };
         let mut sum = Dd::ZERO;
         for chunk in src.chunks(NORM_BLOCK) {
             let mut s = 0.0f64;
             for c in chunk {
-                s += sq(c, inv);
+                s += sq(c, scale);
             }
             sum = sum.add(Dd { hi: s, lo: 0.0 });
         }
-        up_mul_nonneg(max_abs, up_sqrt(up_mul_nonneg(sum.hi + sum.lo, NORM_FACTOR)))
+        up_mul_nonneg(unscale, up_sqrt(up_mul_nonneg(sum.hi + sum.lo, NORM_FACTOR)))
     } else {
         up_sqrt(up_mul_nonneg(sum_sq.hi + sum_sq.lo, NORM_FACTOR))
     };
@@ -866,12 +875,14 @@ unsafe fn reduce_max_vec<V: Lanes>(v: V) -> f64 {
     v.store(lanes.as_mut_ptr());
     let mut m = 0.0f64;
     for &x in &lanes[..V::N] {
-        m = m.max(x);
+        m = max_nan(m, x);
     }
     m
 }
 
 // Copy `src` into `dst[..src.len()]` while accumulating blocked `(sum_sq, sum_l1, max_abs, exact_int, exact_real)`.
+// The vector loop is specialised per block on `(exact_real, exact_int)`, so once either flag is
+// false its lane checks (`vround` for integrality) stop running.
 #[inline(always)]
 unsafe fn load_complex_raw_on<V: Lanes>(src: &[Complex], dst: &mut [Complex]) -> (Dd, Dd, f64, bool, bool) {
     debug_assert!(dst.len() >= src.len());
@@ -891,7 +902,7 @@ unsafe fn load_complex_raw_on<V: Lanes>(src: &[Complex], dst: &mut [Complex]) ->
         let mut im_v = V::splat(0.0);
         let mut i = 0;
         macro_rules! load_loop {
-            ($check_im:expr) => {
+            ($check_im:expr, $check_int:expr) => {
                 while i < whole {
                     let a = V::load(sp_f.add(2 * i));
                     let b = V::load(sp_f.add(2 * i + V::N));
@@ -908,24 +919,28 @@ unsafe fn load_complex_raw_on<V: Lanes>(src: &[Complex], dst: &mut [Complex]) ->
                     l1_1 = l1_1.vadd(ab);
                     max0 = max0.vmax(aa);
                     max1 = max1.vmax(ab);
-                    ni0 = ni0.vmax(a.vsub(a.vround()).vabs());
-                    ni1 = ni1.vmax(b.vsub(b.vround()).vabs());
+                    if $check_int {
+                        ni0 = ni0.vmax(a.vsub(a.vround()).vabs());
+                        ni1 = ni1.vmax(b.vsub(b.vround()).vabs());
+                    }
                     i += V::N;
                 }
             };
         }
-        if exact_real {
-            load_loop!(true);
-            if reduce_max_vec(im_v) != 0.0 {
-                exact_real = false;
-            }
-        } else {
-            load_loop!(false);
+        match (exact_real, exact_int) {
+            (true, true) => load_loop!(true, true),
+            (true, false) => load_loop!(true, false),
+            (false, true) => load_loop!(false, true),
+            (false, false) => load_loop!(false, false),
+        }
+        // A NaN lane reads as `!= 0.0` and clears the flag.
+        if exact_real && reduce_max_vec(im_v) != 0.0 {
+            exact_real = false;
         }
         let mut bsq = reduce_sum_vec(sq0.vadd(sq1));
         let mut bl1 = reduce_sum_vec(l1_0.vadd(l1_1));
-        max_abs = max_abs.max(reduce_max_vec(max0.vmax(max1)));
-        if reduce_max_vec(ni0.vmax(ni1)) != 0.0 {
+        max_abs = max_nan(max_abs, reduce_max_vec(max0.vmax(max1)));
+        if exact_int && reduce_max_vec(ni0.vmax(ni1)) != 0.0 {
             exact_int = false;
         }
         while i < len {
@@ -933,8 +948,8 @@ unsafe fn load_complex_raw_on<V: Lanes>(src: &[Complex], dst: &mut [Complex]) ->
             *dp.add(i) = c;
             let (ar, ai) = (abs_f64(c.re), abs_f64(c.im));
             exact_real &= c.im == 0.0;
-            exact_int &= is_exact_int(c.re) && is_exact_int(c.im);
-            max_abs = max_abs.max(ar).max(ai);
+            exact_int = exact_int && is_exact_int(c.re) && is_exact_int(c.im);
+            max_abs = max_nan(max_nan(max_abs, ar), ai);
             bsq += c.re * c.re + c.im * c.im;
             bl1 += ar + ai;
             i += 1;
@@ -952,8 +967,8 @@ by_arch!(
 
 fn load_complex_and_norms(src: &[Complex], dst: &mut [Complex]) -> (f64, f64, bool, bool, bool) {
     let (sum_sq, sum_l1, max_abs, exact_int, exact_real) = load_complex_raw(src, dst);
-    let (norm2, norm1, exact_int, all_zero) = finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |c, inv| {
-        let (r, i) = (c.re * inv, c.im * inv);
+    let (norm2, norm1, exact_int, all_zero) = finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |c, scale| {
+        let (r, i) = (c.re * scale, c.im * scale);
         r * r + i * i
     });
     (norm2, norm1, exact_int, exact_real && norm2.is_finite(), all_zero)
@@ -976,44 +991,53 @@ unsafe fn load_real_raw_on<V: Lanes>(src: &[f64], dst: &mut [Complex]) -> (Dd, D
         let (mut ni0, mut ni1) = (V::splat(0.0), V::splat(0.0));
         let mut i = 0;
         macro_rules! accum_vec {
-            ($v:expr, $sq:ident, $l1:ident, $mx:ident, $ni:ident) => {{
+            ($v:expr, $sq:ident, $l1:ident, $mx:ident, $ni:ident, $check_int:expr) => {{
                 let av = $v.vabs();
                 $sq = $v.fmadd($v, $sq);
                 $l1 = $l1.vadd(av);
                 $mx = $mx.vmax(av);
-                $ni = $ni.vmax($v.vsub($v.vround()).vabs());
+                if $check_int {
+                    $ni = $ni.vmax($v.vsub($v.vround()).vabs());
+                }
             }};
         }
-        while i < whole2 {
-            let v0 = V::load(sp.add(i));
-            let v1 = V::load(sp.add(i + V::N));
-            for j in 0..step {
-                *dp.add(i + j) = Complex { re: *sp.add(i + j), im: 0.0 };
-            }
-            accum_vec!(v0, sq0, l1_0, max0, ni0);
-            accum_vec!(v1, sq1, l1_1, max1, ni1);
-            i += step;
+        // Specialised per block on `exact_int`: `vround` stops once a non-integer was seen.
+        macro_rules! real_loops {
+            ($check_int:expr) => {
+                while i < whole2 {
+                    let v0 = V::load(sp.add(i));
+                    let v1 = V::load(sp.add(i + V::N));
+                    V::store_real_as_complex(dp.add(i), v0);
+                    V::store_real_as_complex(dp.add(i + V::N), v1);
+                    accum_vec!(v0, sq0, l1_0, max0, ni0, $check_int);
+                    accum_vec!(v1, sq1, l1_1, max1, ni1, $check_int);
+                    i += step;
+                }
+                while i + V::N <= len {
+                    let v = V::load(sp.add(i));
+                    V::store_real_as_complex(dp.add(i), v);
+                    accum_vec!(v, sq0, l1_0, max0, ni0, $check_int);
+                    i += V::N;
+                }
+            };
         }
-        while i + V::N <= len {
-            let v = V::load(sp.add(i));
-            for j in 0..V::N {
-                *dp.add(i + j) = Complex { re: *sp.add(i + j), im: 0.0 };
-            }
-            accum_vec!(v, sq0, l1_0, max0, ni0);
-            i += V::N;
+        if exact_int {
+            real_loops!(true);
+        } else {
+            real_loops!(false);
         }
         let mut bsq = reduce_sum_vec(sq0.vadd(sq1));
         let mut bl1 = reduce_sum_vec(l1_0.vadd(l1_1));
-        max_abs = max_abs.max(reduce_max_vec(max0.vmax(max1)));
-        if reduce_max_vec(ni0.vmax(ni1)) != 0.0 {
+        max_abs = max_nan(max_abs, reduce_max_vec(max0.vmax(max1)));
+        if exact_int && reduce_max_vec(ni0.vmax(ni1)) != 0.0 {
             exact_int = false;
         }
         while i < len {
             let v = *sp.add(i);
             *dp.add(i) = Complex { re: v, im: 0.0 };
             let av = abs_f64(v);
-            exact_int &= is_exact_int(v);
-            max_abs = max_abs.max(av);
+            exact_int = exact_int && is_exact_int(v);
+            max_abs = max_nan(max_abs, av);
             bsq += v * v;
             bl1 += av;
             i += 1;
@@ -1029,12 +1053,16 @@ by_arch!(fn load_real_raw<>(src: &[f64], dst: &mut [Complex]) -> (Dd, Dd, f64, b
 
 fn load_real_and_norms(src: &[f64], dst: &mut [Complex]) -> (f64, f64, bool, bool) {
     let (sum_sq, sum_l1, max_abs, exact_int) = load_real_raw(src, dst);
-    finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |&v, inv| {
-        let r = v * inv;
+    finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |&v, scale| {
+        let r = v * scale;
         r * r
     })
 }
 
+// Load `src` as `v as f64` with norms of the loaded values and of the quantization `q = v - fl(v)`.
+// `exact_int` stays true exactly when every `q == 0`, i.e. every value converts exactly (all of
+// `|v| <= 2^53`, and larger multiples of their ulp such as `2^54` or `i64::MIN`), matching
+// `forward_real` on the same `f64`s.
 #[inline(always)]
 unsafe fn load_i64_and_norms_on<V: Lanes>(src: &[i64], dst: &mut [Complex]) -> (f64, f64, f64, f64, bool, bool) {
     const MAX_EXACT_U64: u64 = 1u64 << 53;
@@ -1050,27 +1078,28 @@ unsafe fn load_i64_and_norms_on<V: Lanes>(src: &[i64], dst: &mut [Complex]) -> (
         let dp = dst.as_mut_ptr().add(off);
         let (mut sq0, mut sq1) = (V::splat(0.0), V::splat(0.0));
         let (mut l1_0, mut l1_1) = (V::splat(0.0), V::splat(0.0));
+        // Magnitude hint (`Lanes::load_i64_vec`): 0 iff all zero, `> 2^53` if some `|v| > 2^53`.
         let mut or_abs = 0u64;
-        let mut lanes0 = [0.0f64; MAX_LANES];
-        let mut lanes1 = [0.0f64; MAX_LANES];
         let mut i = 0;
         while i < whole2 {
-            for j in 0..V::N {
-                let v0 = *sp.add(i + j);
-                let v1 = *sp.add(i + V::N + j);
-                or_abs |= v0.unsigned_abs() | v1.unsigned_abs();
-                let (f0, f1) = (v0 as f64, v1 as f64);
-                lanes0[j] = f0;
-                lanes1[j] = f1;
-                *dp.add(i + j) = Complex { re: f0, im: 0.0 };
-                *dp.add(i + V::N + j) = Complex { re: f1, im: 0.0 };
-            }
-            let (fv0, fv1) = (V::load(lanes0.as_ptr()), V::load(lanes1.as_ptr()));
+            let (fv0, h0) = V::load_i64_vec(sp.add(i));
+            let (fv1, h1) = V::load_i64_vec(sp.add(i + V::N));
+            or_abs |= h0 | h1;
+            V::store_real_as_complex(dp.add(i), fv0);
+            V::store_real_as_complex(dp.add(i + V::N), fv1);
             sq0 = fv0.fmadd(fv0, sq0);
             sq1 = fv1.fmadd(fv1, sq1);
             l1_0 = l1_0.vadd(fv0.vabs());
             l1_1 = l1_1.vadd(fv1.vabs());
             i += step;
+        }
+        while i + V::N <= len {
+            let (fv, h) = V::load_i64_vec(sp.add(i));
+            or_abs |= h;
+            V::store_real_as_complex(dp.add(i), fv);
+            sq0 = fv.fmadd(fv, sq0);
+            l1_0 = l1_0.vadd(fv.vabs());
+            i += V::N;
         }
         let mut bsq = reduce_sum_vec(sq0.vadd(sq1));
         let mut bl1 = reduce_sum_vec(l1_0.vadd(l1_1));
@@ -1092,13 +1121,14 @@ unsafe fn load_i64_and_norms_on<V: Lanes>(src: &[i64], dst: &mut [Complex]) -> (
             let (mut bqsq, mut bql1) = (0.0f64, 0.0f64);
             for &v in chunk {
                 if v.unsigned_abs() > MAX_EXACT_U64 {
-                    exact_int = false;
+                    // `|q| <= 2^9` (half the ulp of `[2^62, 2^63)`), so its `f64` is exact.
                     let q = (v as i128 - (v as f64) as i128).unsigned_abs() as f64;
                     bqsq += q * q;
                     bql1 += q;
                 }
             }
             if bql1 != 0.0 {
+                exact_int = false;
                 q_sq = q_sq.add(Dd { hi: bqsq, lo: 0.0 });
                 q_l1 = q_l1.add(Dd { hi: bql1, lo: 0.0 });
             }
@@ -1131,13 +1161,13 @@ impl NormAcc {
     #[inline(always)]
     unsafe fn fold_vec<V: Lanes>(&mut self, sum_v: V, max_v: V) {
         self.sum = self.sum.add(Dd { hi: reduce_sum_vec(sum_v), lo: 0.0 });
-        self.max_sq = self.max_sq.max(reduce_max_vec(max_v));
+        self.max_sq = max_nan(self.max_sq, reduce_max_vec(max_v));
     }
 
     #[inline(always)]
     fn push_scalar(&mut self, sq: f64) {
         self.sum = self.sum.add(Dd { hi: sq, lo: 0.0 });
-        self.max_sq = self.max_sq.max(sq);
+        self.max_sq = max_nan(self.max_sq, sq);
     }
 
     #[inline(always)]
@@ -1351,19 +1381,19 @@ unsafe fn add_plain_on<
             i += V::N;
         }
         norm.fold_vec(sum_v0.vadd(sum_v1), max_v0.vmax(max_v1));
-        max_x = max_x.max(reduce_max_vec(mx_v0.vmax(mx_v1)));
+        max_x = max_nan(max_x, reduce_max_vec(mx_v0.vmax(mx_v1)));
         if !SQR {
-            max_y = max_y.max(reduce_max_vec(my_v0.vmax(my_v1)));
+            max_y = max_nan(max_y, reduce_max_vec(my_v0.vmax(my_v1)));
         }
         while i < len {
             let xv = *xp.add(i);
-            max_x = max_x.max(xv.norm_sqr());
+            max_x = max_nan(max_x, xv.norm_sqr());
             let prod = if SQR {
                 let (re, im) = csqr::<f64>((xv.re, xv.im));
                 Complex { re, im }
             } else {
                 let yv = *yp.add(i);
-                max_y = max_y.max(yv.norm_sqr());
+                max_y = max_nan(max_y, yv.norm_sqr());
                 if CONJ { xv * yv.conj() } else { xv * yv }
             };
             let p = if UNIT {
@@ -1803,10 +1833,10 @@ unsafe fn scale_round_complex_on<V: Lanes, const ROUND: bool, const CHECK: bool,
         let out = if ROUND {
             let r = round_ties_even(s);
             if CHECK_ABS {
-                max_abs = max_abs.max(abs_f64(r));
+                max_abs = max_nan(max_abs, abs_f64(r));
             }
             if CHECK {
-                max_dist = max_dist.max(abs_f64(s - r));
+                max_dist = max_nan(max_dist, abs_f64(s - r));
             }
             r
         } else {
@@ -1827,8 +1857,13 @@ by_arch!(
 );
 
 // Scale real parts of `src` by `inv_s`, round to nearest-even into `i64`, and when `CHECK`
-// measure `max(|s_re - r_re|, |s_im|)`. When `!CHECK_ABS`, `|s_re| < 2^51 - 1` is proven a priori
-// so `s_re + ROUND_MAGIC` rounds directly without `vround` or `max_abs`.
+// measure `max(|s_re - r_re|, |s_im|)` (NaN if any input is NaN or the scaled value is infinite).
+// When `!CHECK_ABS`, `|s_re| < 2^51 - 1` is proven a priori, so `v = s_re + ROUND_MAGIC` rounds
+// directly without `vround` or `max_abs`: `v` lies in `(2^52, 2^53)` where the ulp is 1 and
+// `ROUND_MAGIC` is even, so `v` is `round_ties_even(s_re) + ROUND_MAGIC` exactly, and under `CHECK`
+// `r_re = v - ROUND_MAGIC` (exact) is the very `vround(s_re)` up to the sign of a zero, giving the
+// same `|s_re - r_re|` bit for bit. Under `CHECK_ABS` `vround` runs first, and if `max_abs`
+// lands in `[2^51, 2^53)` (past the magic window) the vector part is redone exactly below.
 #[inline(always)]
 unsafe fn scale_round_i64_on<V: Lanes, const CHECK: bool, const CHECK_ABS: bool>(
     src: &[Complex],
@@ -1851,17 +1886,20 @@ unsafe fn scale_round_i64_on<V: Lanes, const CHECK: bool, const CHECK_ABS: bool>
     macro_rules! bias_vec {
         ($re:expr, $im:expr, $dist:ident, $abs:ident) => {{
             let s_re = $re.vmul(inv);
-            if CHECK || CHECK_ABS {
+            if CHECK_ABS {
                 let r_re = s_re.vround();
-                if CHECK_ABS {
-                    $abs = $abs.vmax(r_re.vabs());
-                }
+                $abs = $abs.vmax(r_re.vabs());
                 if CHECK {
                     $dist = $dist.vmax(s_re.vsub(r_re).vabs()).vmax($im.vmul(inv).vabs());
                 }
                 r_re.vadd(magic)
             } else {
-                s_re.vadd(magic)
+                let biased = s_re.vadd(magic);
+                if CHECK {
+                    let r_re = biased.vsub(magic);
+                    $dist = $dist.vmax(s_re.vsub(r_re).vabs()).vmax($im.vmul(inv).vabs());
+                }
+                biased
             }
         }};
     }
@@ -1896,10 +1934,10 @@ unsafe fn scale_round_i64_on<V: Lanes, const CHECK: bool, const CHECK_ABS: bool>
         let s_re = c.re * inv_s;
         let r_re = round_ties_even(s_re);
         if CHECK_ABS {
-            max_abs = max_abs.max(abs_f64(r_re));
+            max_abs = max_nan(max_abs, abs_f64(r_re));
         }
         if CHECK {
-            max_dist = max_dist.max(abs_f64(s_re - r_re)).max(abs_f64(c.im * inv_s));
+            max_dist = max_nan(max_nan(max_dist, abs_f64(s_re - r_re)), abs_f64(c.im * inv_s));
         }
         *dp.add(i) = r_re as i64;
         i += 1;
@@ -1921,3 +1959,371 @@ by_arch!(
         inv_s: f64,
     ) -> (f64, f64) => scale_round_i64_on
 );
+
+// -----------------------------------------------------------------------------
+// Loader / NaN-hygiene tests (the kernels above on every dispatched backend vs scalar)
+// -----------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "std"))]
+mod loader_tests {
+    use super::*;
+    use crate::simd::cap_lanes;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    const CAPS: [usize; 2] = [1, usize::MAX];
+    const LENS: [usize; 16] = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 1023, 1024, 1025, 2 * 1024 + 13];
+
+    fn bits(c: &[Complex]) -> Vec<(u64, u64)> {
+        c.iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect()
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        a == b || (a - b).abs() <= 1e-12 * a.abs().max(b.abs())
+    }
+
+    // `(norm2, norm1)` must bound the plain `f64` norms from above (up to their own rounding).
+    fn check_norms(what: &str, n2: f64, n1: f64, sq: f64, l1: f64) {
+        assert!(n2 >= sq.sqrt() * (1.0 - 1e-13) && n1 >= l1 * (1.0 - 1e-13), "{what}: norms ({n2}, {n1}) below ({sq}, {l1})");
+    }
+
+    // Edge `i64`s for the AVX2 magic window `[-2^51, 2^51)`, `2^53` exactness and the ends of `i64`.
+    fn i64_edges() -> Vec<i64> {
+        let (p51, p53) = (1i64 << 51, 1i64 << 53);
+        vec![
+            0,
+            1,
+            -1,
+            p51 - 1,
+            -p51,
+            p51,
+            -p51 - 1,
+            p51 + 1,
+            p53 - 1,
+            -(p53 - 1),
+            p53,
+            -p53,
+            p53 + 1,
+            -(p53 + 1),
+            p53 + 2,
+            1 << 54,
+            -(1 << 62),
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+        ]
+    }
+
+    #[test]
+    fn test_loaders_match_scalar_bit_for_bit() {
+        let mut rng = StdRng::seed_from_u64(0x10ad);
+        for &len in &LENS {
+            // Real: all-integer, or a non-integer in the last lane / the middle / a later block.
+            for frac_at in [None, Some(len - 1), Some(len / 2), Some(len.saturating_sub(3).min(1030))] {
+                let mut x: Vec<f64> = (0..len).map(|_| rng.gen_range(-1000i32..1000) as f64).collect();
+                if let Some(k) = frac_at {
+                    x[k] += 0.25;
+                }
+                let want_int = x.iter().all(|&v| is_exact_int(v));
+                let (sq, l1) = (x.iter().map(|v| v * v).sum::<f64>(), x.iter().map(|v| v.abs()).sum::<f64>());
+                let mut runs = Vec::new();
+                for cap in CAPS {
+                    cap_lanes(cap);
+                    let mut dst = vec![Complex::new(7.0, 7.0); len];
+                    let (n2, n1, ei, az) = load_real_and_norms(&x, &mut dst);
+                    let want: Vec<Complex> = x.iter().map(|&re| Complex::new(re, 0.0)).collect();
+                    assert_eq!(bits(&dst), bits(&want), "real loader points, len {len}, cap {cap}");
+                    assert_eq!((ei, az), (want_int, x.iter().all(|&v| v == 0.0)), "real flags, len {len}, cap {cap}");
+                    check_norms("real", n2, n1, sq, l1);
+                    runs.push((n2, n1));
+                }
+                assert!(close(runs[0].0, runs[1].0) && close(runs[0].1, runs[1].1), "real norms differ by backend: {runs:?}");
+
+                // Complex: the same, plus a non-zero imaginary part somewhere.
+                let mut c: Vec<Complex> = x.iter().map(|&re| Complex::new(re, 0.0)).collect();
+                for im_at in [None, Some(len - 1), Some(len / 3)] {
+                    if let Some(k) = im_at {
+                        c[k].im = -3.0;
+                    }
+                    let want_real = c.iter().all(|c| c.im == 0.0);
+                    let want_int = c.iter().all(|c| is_exact_int(c.re) && is_exact_int(c.im));
+                    let mut runs = Vec::new();
+                    for cap in CAPS {
+                        cap_lanes(cap);
+                        let mut dst = vec![Complex::new(7.0, 7.0); len];
+                        let (n2, n1, ei, er, _) = load_complex_and_norms(&c, &mut dst);
+                        assert_eq!(bits(&dst), bits(&c), "complex loader points, len {len}, cap {cap}");
+                        assert_eq!((ei, er), (want_int, want_real), "complex flags, len {len}, cap {cap}");
+                        runs.push((n2, n1));
+                    }
+                    assert!(close(runs[0].0, runs[1].0) && close(runs[0].1, runs[1].1), "complex norms differ: {runs:?}");
+                }
+            }
+
+            // i64: random values with edge values dropped at random lanes.
+            let edges = i64_edges();
+            for round in 0..6 {
+                let mut x: Vec<i64> = (0..len).map(|_| rng.gen_range(-(1i64 << 40)..(1i64 << 40))).collect();
+                if round == 1 {
+                    x.fill(0);
+                }
+                if round >= 2 {
+                    for _ in 0..(1 + len / 64) {
+                        let k = rng.gen_range(0..len);
+                        x[k] = edges[rng.gen_range(0..edges.len())];
+                    }
+                }
+                if round == 5 {
+                    x.iter_mut().for_each(|v| *v = edges[rng.gen_range(0..edges.len())]);
+                }
+                let want: Vec<Complex> = x.iter().map(|&v| Complex::new(v as f64, 0.0)).collect();
+                let want_int = x.iter().all(|&v| (v as f64) as i128 == v as i128);
+                let want_zero = x.iter().all(|&v| v == 0);
+                let mut runs = Vec::new();
+                for cap in CAPS {
+                    cap_lanes(cap);
+                    let mut dst = vec![Complex::new(7.0, 7.0); len];
+                    let (n2, n1, q2, q1, ei, az) = load_i64_and_norms(&x, &mut dst);
+                    assert_eq!(bits(&dst), bits(&want), "i64 loader points, len {len}, cap {cap}, x {x:?}");
+                    assert_eq!((ei, az), (want_int, want_zero), "i64 flags, len {len}, cap {cap}, x {x:?}");
+                    assert_eq!(q2 == 0.0 && q1 == 0.0, want_int, "i64 quantization, len {len}, cap {cap}");
+                    runs.push((n2, n1, q2, q1));
+                }
+                let (a, b) = (runs[0], runs[1]);
+                assert!(close(a.0, b.0) && close(a.1, b.1) && close(a.2, b.2) && close(a.3, b.3), "i64 norms differ: {runs:?}");
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+
+    // API-L2: an `i64` that converts to `f64` exactly is as exact as the same `f64` given to
+    // `forward_real`; only a value that rounds (`2^53 + 1`, `i64::MAX`) loses `is_exact_int`.
+    #[test]
+    fn test_forward_i64_exact_int_matches_forward_real() {
+        let t = Tuning::default();
+        let plan = SpectrumPlan::new(Shape::Span { len: 4 }, &t).unwrap();
+        let w = plan.spectrum_len();
+        let (mut a, mut b) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+        for x in [[1i64 << 54, 0], [i64::MIN, 3], [-(1i64 << 62), 1 << 60], [(1i64 << 53) + 2, -5], [1 << 53, 1]] {
+            let xf = [x[0] as f64, x[1] as f64];
+            let (si, sf) = (plan.forward_i64(&x, &mut a), plan.forward_real(&xf, &mut b));
+            assert!(si.is_exact_int() && sf.is_exact_int(), "{x:?}: forward_i64 {} vs forward_real {}", si.is_exact_int(), sf.is_exact_int());
+            assert_eq!(si.error_bound(), sf.error_bound(), "{x:?}");
+        }
+        for x in [[(1i64 << 53) + 1, 0], [i64::MAX, 0], [-(1i64 << 53) - 1, 7]] {
+            let s = plan.forward_i64(&x, &mut a);
+            assert!(!s.is_exact_int() && s.error_bound().is_finite(), "{x:?}");
+            let mut out = [0i64; 4];
+            assert!(plan.invert_i64(s, &mut out).is_err(), "{x:?}");
+        }
+        // Exact but past 2^53 on output: refused, never a wrong `Ok`.
+        let mut out = [0i64; 4];
+        assert!(plan.invert_i64(plan.forward_i64(&[1 << 54], &mut a), &mut out).is_err());
+        // Values the bound can prove come back exactly.
+        for v in [(1i64 << 45) + 3, -(1i64 << 45), 1 << 40] {
+            let s = plan.forward_i64(&[v], &mut a);
+            plan.invert_i64(s, &mut out).unwrap();
+            assert_eq!(out, [v, 0, 0, 0]);
+        }
+    }
+
+    // COR-M1: subnormal and huge inputs keep a finite, valid bound (no `1 / max_abs` overflow).
+    #[test]
+    fn test_subnormal_and_huge_inputs_keep_finite_bounds() {
+        let t = Tuning::default();
+        let plan = SpectrumPlan::new(Shape::Span { len: 4 }, &t).unwrap();
+        let w = plan.spectrum_len();
+        let mut buf = vec![Complex::ZERO; w];
+        let tiny = [f64::from_bits(1), f64::from_bits(3), 2f64.powi(-1024), 2f64.powi(-1023), 2f64.powi(-1022), 1e-310, 3e-200];
+        // Above the `[2^-400, 2^400]` window but below the `2^500` ceiling where `SpectrumError` poisons.
+        let huge = [2f64.powi(401), 3.0 * 2f64.powi(450), 2f64.powi(490), 1.5 * 2f64.powi(494)];
+        for &v in tiny.iter().chain(&huge) {
+            for x in [[v, 0.0, 0.0], [v, -v, 0.0], [0.0, v, v / 2.0]] {
+                for cap in CAPS {
+                    cap_lanes(cap);
+                    let s = plan.forward_real(&x, &mut buf);
+                    let bound = s.error_bound();
+                    assert!(bound.is_finite(), "false poison for {x:?} (cap {cap})");
+                    let mut out = [Complex::ZERO; 4];
+                    plan.invert(s, &mut out);
+                    for (k, o) in out.iter().enumerate() {
+                        let want = x.get(k).copied().unwrap_or(0.0);
+                        assert!((o.re - want).abs() <= bound && o.im.abs() <= bound, "{x:?}[{k}] = {o:?}, bound {bound}");
+                    }
+                    let c: Vec<Complex> = x.iter().map(|&v| Complex::new(v, -v)).collect();
+                    assert!(plan.forward(&c, &mut buf).error_bound().is_finite(), "complex false poison for {x:?}");
+                }
+            }
+        }
+        cap_lanes(usize::MAX);
+        // Past the ceiling (`f64::MAX`, whose norm bound overflows outright) the spectrum is refused.
+        for v in [2f64.powi(501), 2f64.powi(1000), f64::MAX] {
+            let s = plan.forward_real(&[v], &mut buf);
+            let mut out = [Complex::ZERO; 4];
+            assert!(!s.error_bound().is_finite() && plan.invert_exact(s, &mut out).is_err(), "{v:e}");
+        }
+    }
+
+    // COR-H1, loaders end to end: a NaN/Inf anywhere (vector body, scalar tail, later block) poisons.
+    #[test]
+    fn test_nan_and_inf_inputs_poison_forward() {
+        let t = Tuning::default();
+        for &len in &[1usize, 3, 4, 9, 17, 1025, 2100] {
+            let plan = SpectrumPlan::new(Shape::Span { len }, &t).unwrap();
+            let w = plan.spectrum_len();
+            let mut buf = vec![Complex::ZERO; w];
+            for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for at in [0, len / 2, len - 1, len.min(1030) - 1] {
+                    for cap in CAPS {
+                        cap_lanes(cap);
+                        let mut x: Vec<f64> = (0..len).map(|i| (i % 7) as f64).collect();
+                        x[at] = bad;
+                        let s = plan.forward_real(&x, &mut buf);
+                        assert!(!s.error_bound().is_finite(), "real {bad} at {at}/{len} (cap {cap})");
+                        let mut out = vec![0i64; len];
+                        assert!(plan.invert_i64(s, &mut out).is_err());
+                        let mut c: Vec<Complex> = (0..len).map(|i| Complex::new((i % 7) as f64, 0.0)).collect();
+                        c[at].im = bad;
+                        let s = plan.forward(&c, &mut buf);
+                        assert!(!s.error_bound().is_finite(), "complex im {bad} at {at}/{len} (cap {cap})");
+                        let mut out = vec![Complex::ZERO; len];
+                        assert!(plan.invert_exact(s, &mut out).is_err());
+                    }
+                }
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+
+    #[inline(always)]
+    unsafe fn vmax_probe_on<V: Lanes>(a: &[f64], b: &[f64], out: &mut [f64]) -> f64 {
+        let mut acc = V::splat(0.0);
+        let mut i = 0;
+        while i + V::N <= a.len() {
+            let m = V::load(a.as_ptr().add(i)).vmax(V::load(b.as_ptr().add(i)));
+            m.store(out.as_mut_ptr().add(i));
+            acc = acc.vmax(m);
+            i += V::N;
+        }
+        reduce_max_vec(acc)
+    }
+
+    by_arch!(fn vmax_probe<>(a: &[f64], b: &[f64], out: &mut [f64]) -> f64 => vmax_probe_on);
+
+    // COR-H1, kernels: `vmax`, `reduce_max_vec`, `NormAcc`, `add_plain` and `scale_round_*` maxima keep NaN.
+    #[test]
+    fn test_nan_reaches_kernel_maxima() {
+        let nan = f64::NAN;
+        let pairs = [(nan, 1.0), (1.0, nan), (nan, nan), (2.0, 1.0), (1.0, 2.0), (f64::INFINITY, nan), (-nan, 0.0), (0.0, 0.0)];
+        for cap in CAPS {
+            cap_lanes(cap);
+            // Each pair alone in an 8-lane vector of zeros, at every lane, both as a fresh value
+            // and as the running accumulator.
+            for &(x, y) in &pairs {
+                for lane in 0..8 {
+                    let (mut a, mut b, mut out) = ([0.0f64; 8], [0.0f64; 8], [0.0f64; 8]);
+                    (a[lane], b[lane]) = (x, y);
+                    let red = vmax_probe(&a, &b, &mut out);
+                    let want_nan = x.is_nan() || y.is_nan();
+                    assert_eq!(out[lane].is_nan(), want_nan, "vmax({x}, {y}) lane {lane} cap {cap}");
+                    if !want_nan {
+                        assert_eq!(out[lane], x.max(y));
+                    }
+                    assert_eq!(red.is_nan(), want_nan, "reduced vmax({x}, {y}) lane {lane} cap {cap}");
+                }
+            }
+
+            for len in [1usize, 2, 5, 8, 9, 13, 1030] {
+                for at in [0, len / 2, len - 1] {
+                    // add_plain: NaN in x or in y reaches its input maximum and the output norms.
+                    let base: Vec<Complex> = (0..len).map(|i| Complex::new(i as f64, 1.0)).collect();
+                    for in_x in [true, false] {
+                        let (mut x, mut y) = (base.clone(), base.clone());
+                        if in_x {
+                            x[at].im = nan;
+                        } else {
+                            y[at].re = nan;
+                        }
+                        let mut acc = vec![Complex::ZERO; len];
+                        let (mx, my, sum, msq) = add_plain::<false, true, false, false, true, false>(&mut acc, &x, &y, 1.0);
+                        assert!(if in_x { mx.is_nan() } else { my.is_nan() }, "add_plain input max, len {len} at {at} cap {cap}");
+                        assert!(msq.is_nan() && sum.is_nan(), "add_plain output norms, len {len} at {at} cap {cap}");
+                    }
+
+                    // scale_round_*: NaN in the real or (checked i64) imaginary part.
+                    let src: Vec<Complex> = (0..len).map(|i| Complex::new(i as f64 * 4.0 + 0.25, 0.0)).collect();
+                    for im in [false, true] {
+                        let mut s = src.clone();
+                        if im {
+                            s[at].im = nan;
+                        } else {
+                            s[at].re = nan;
+                        }
+                        let mut dc = vec![Complex::ZERO; len];
+                        let (d, a) = scale_round_complex::<true, true, true>(&s, &mut dc, 0.25);
+                        assert!(d.is_nan() && a.is_nan(), "scale_round_complex len {len} at {at} im {im} cap {cap}: {d} {a}");
+                        let (d, _) = scale_round_complex::<true, true, false>(&s, &mut dc, 0.25);
+                        assert!(d.is_nan(), "scale_round_complex<CHECK> len {len} at {at} cap {cap}");
+                        let mut di = vec![0i64; len];
+                        let (d, a) = scale_round_i64::<true, true>(&s, &mut di, 0.25);
+                        assert!(d.is_nan() && (im || a.is_nan()), "scale_round_i64 len {len} at {at} im {im} cap {cap}: {d} {a}");
+                        let (d, _) = scale_round_i64::<true, false>(&s, &mut di, 0.25);
+                        assert!(d.is_nan(), "scale_round_i64<CHECK> len {len} at {at} im {im} cap {cap}");
+                        if !im {
+                            let (_, a) = scale_round_i64::<false, true>(&s, &mut di, 0.25);
+                            assert!(a.is_nan(), "scale_round_i64<CHECK_ABS> len {len} at {at} cap {cap}");
+                        }
+                    }
+                }
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+
+    // PERF-M7.3: the `!CHECK_ABS` magic path rounds and measures exactly as `vround` does.
+    #[test]
+    fn test_scale_round_i64_magic_path_matches_vround() {
+        let mut rng = StdRng::seed_from_u64(0x5ca1e);
+        for &len in &LENS {
+            let src: Vec<Complex> = (0..len)
+                .map(|i| {
+                    let k = rng.gen_range(-(1i64 << 49)..(1i64 << 49)) as f64;
+                    let re = match i % 5 {
+                        0 => k + 0.5,
+                        1 => -0.3,
+                        2 => k - 0.5,
+                        3 => k + rng.gen_range(-0.49..0.49),
+                        _ => k,
+                    };
+                    Complex::new(re * 8.0, rng.gen_range(-0.4..0.4))
+                })
+                .collect();
+            let exact: Vec<i64> = src.iter().map(|c| round_ties_even(c.re * 0.125) as i64).collect();
+            let mut want = None;
+            for cap in CAPS {
+                cap_lanes(cap);
+                let mut dists = Vec::new();
+                for (chk, abs) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let mut dst = vec![0i64; len];
+                    let (d, _) = match (chk, abs) {
+                        (false, false) => scale_round_i64::<false, false>(&src, &mut dst, 0.125),
+                        (false, true) => scale_round_i64::<false, true>(&src, &mut dst, 0.125),
+                        (true, false) => scale_round_i64::<true, false>(&src, &mut dst, 0.125),
+                        (true, true) => scale_round_i64::<true, true>(&src, &mut dst, 0.125),
+                    };
+                    assert_eq!(dst, exact, "scale_round_i64<{chk}, {abs}> output, len {len}, cap {cap}");
+                    if chk {
+                        dists.push(d.to_bits());
+                    }
+                }
+                assert_eq!(dists[0], dists[1], "magic vs vround rounding distance, len {len}, cap {cap}");
+                if let Some(w) = &want {
+                    assert_eq!(w, &dists, "backends differ, len {len}");
+                } else {
+                    want = Some(dists);
+                }
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+}
