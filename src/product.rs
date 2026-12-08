@@ -12,7 +12,7 @@ use super::size::{
 use super::transform::{pow2_zp_cutoff, transform_with_tables, StageTables, RESIDUE_BLOCKS};
 use super::twiddles::{exact_roots, FftBackward, FftForward, FftTwiddles, ProductLent};
 use super::bound::{
-    error_bound, find_product_plan, norm_product, norm_within, operand_bound, product_reach, CHECKED_NORM_LIMIT,
+    error_bound, norm_product, norm_within, operand_bound, product_plan, product_reach, CHECKED_NORM_LIMIT,
     EXACT_NORM_LIMIT, MAX_CHECKED_SQUARE_LIMBS, MAX_SQUARE_LIMBS,
 };
 use super::Tuning;
@@ -637,10 +637,7 @@ pub struct Product<'t> {
 }
 
 fn plan_product(len_a: usize, len_b: usize) -> Result<(usize, u128), FftError> {
-    if len_a == 0 || len_b == 0 {
-        return Ok((0, 0));
-    }
-    if let Some(found) = find_product_plan(len_a, len_b) {
+    if let Some(found) = product_plan(len_a, len_b) {
         return Ok(found);
     }
     let sum = len_a.checked_add(len_b).ok_or(FftError::TooLarge { coefficients: usize::MAX })?;
@@ -908,5 +905,37 @@ mod tests {
         // A transform that runs does fetch, once.
         let x: Vec<u64> = (1..=n as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
         assert_eq!(fetches(&mut || assert!(prod.sqr(&x, &mut out, &mut scratch).is_ok())), 1);
+    }
+
+    // INT2-3 / API-H1: the tier queries and planning share one predicate (`bound::product_plan`), so
+    // they agree even on the largest plans, whose buffers bind a 32-bit target's size ceilings (this
+    // runs under wasm32 too: `test-wasm-simd`). The lengths straddle the longest planned lopsided
+    // products (near `1 x 48.3M`, 3.76 GB of scratch, and `64 x 2.1M`).
+    #[test]
+    fn test_tier_queries_match_planning_at_the_largest_plans() {
+        let t = Tuning::default();
+        let longest = |la: usize| {
+            let (mut lo, mut hi) = (1usize, usize::MAX / 4);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if Product::table_len(la, mid, &t).is_ok() { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        let mut pairs = vec![(1, 48_000_000), (1, 48_286_889), (1, 48_286_890), (64, 2_000_000), (64, 3_000_000)];
+        for la in [1, 2, 64, 1000] {
+            let edge = longest(la);
+            pairs.extend((edge.saturating_sub(3)..=edge + 3).map(|lb| (la, lb)));
+        }
+        for (la, lb) in pairs {
+            let (g, c) = (Product::is_guaranteed(la, lb), Product::is_checked(la, lb));
+            let planned = Product::new(la, lb, &t);
+            assert_eq!(planned.is_ok(), g || c, "{la} x {lb}");
+            assert_eq!(Product::table_len(la, lb, &t).is_ok(), g || c, "{la} x {lb}");
+            if let Ok(plan) = planned {
+                assert!(plan.takes(la, lb) && plan.guarantees(la, lb) == g, "{la} x {lb}");
+                assert!(plan.scratch_len() > plan.transform_len(), "{la} x {lb}");
+            }
+        }
     }
 }

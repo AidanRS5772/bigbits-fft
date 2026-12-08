@@ -58,6 +58,9 @@ fn test_tiers_match_planning() {
         (64, 160_000),
         (64, 2_000_000),
         (64, 3_000_000),
+        (1, 48_000_000),
+        (1, 48_286_889),
+        (1, 48_286_890),
         (1, 1 << 30),
         (1, 3 << 30),
         (1, 1 << 32),
@@ -99,7 +102,10 @@ fn test_tiers_match_planning() {
             continue;
         }
         assert!(2 * m >= 4 * (la + lb) && (m >> m.trailing_zeros()) <= 45 && m % 2 == 0, "{la} x {lb}: {m}");
-        assert!(plan.takes(1, m / 2 - 1) && !plan.takes(1, m / 2), "{la} x {lb}: {m}");
+        // `m / 2` limbs never fit; `1 x (la + lb - 1)` always does (its norm `7 (4 (la + lb) - 1)`
+        // is at most `(4 la + 3)(4 lb + 3)`), and so does `1 x (m / 2 - 1)` below the norm limit.
+        assert!(!plan.takes(1, m / 2) && plan.takes(1, la + lb - 1), "{la} x {lb}: {m}");
+        assert!(plan.takes(1, m / 2 - 1) || la + lb > 1_000_000, "{la} x {lb}: {m}");
     }
 }
 

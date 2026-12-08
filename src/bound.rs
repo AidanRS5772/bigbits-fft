@@ -731,13 +731,25 @@ pub(crate) const fn find_product_plan(len_a: usize, len_b: usize) -> Option<(usi
     if best.0 != usize::MAX { Some(best) } else { None }
 }
 
-// The tier of the plan `Product::new(len_a, len_b)` makes, by the plan's own search: `Some(true)`
-// guaranteed (an empty operand included), `Some(false)` checked per call, `None` refused.
+// The plan `Product::new(len_a, len_b)` / `new_in` / `table_len` make: `(digits, k_sq)`, `(0, 0)`
+// for an empty operand, `None` when planning returns an error. The one predicate `plan_product`
+// and the public tier queries (`product_reach`) share: a size ceiling or buffer check that refuses a
+// plan `find_product_plan` found belongs here, so the queries can never promise a refused plan
+// (`test_tier_queries_match_planning_at_the_largest_plans` holds them together on every target).
+pub(crate) const fn product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
+    if len_a == 0 || len_b == 0 {
+        return Some((0, 0));
+    }
+    find_product_plan(len_a, len_b)
+}
+
+// The tier of the plan `product_plan` makes: `Some(true)` guaranteed (an empty operand included),
+// `Some(false)` checked per call, `None` refused.
 pub(crate) const fn product_reach(len_a: usize, len_b: usize) -> Option<bool> {
     if len_a == 0 || len_b == 0 {
         return Some(true);
     }
-    match find_product_plan(len_a, len_b) {
+    match product_plan(len_a, len_b) {
         Some((_, k_sq)) => Some(norm_within(norm_product(len_a, len_b), k_sq, EXACT_NORM_LIMIT)),
         None => None,
     }
@@ -763,8 +775,10 @@ pub(crate) fn operand_bound(m: usize, norm_a_sq: u128, norm_b_sq: u128) -> f64 {
 }
 
 // `Product::MAX_SQUARE_LIMBS` and `Product::MAX_CHECKED_SQUARE_LIMBS` (public contracts): the
-// longest guaranteed and the longest checked square, tied to the plan search below. Every square's
-// tier up to them is tested (`tests/product_api.rs`, `test_plans_stop_at_the_proven_boundary`).
+// longest guaranteed and the longest checked square, tied to the plan search below. The plan of
+// every square up to them is searched in `src/precision_tests.rs`
+// `test_plans_stop_at_the_proven_boundary` (all 15,809 in release), and the public tiers of the
+// squares around them in `tests/product_api.rs` `test_square_limits_bound_the_tiers`.
 pub(crate) const MAX_SQUARE_LIMBS: usize = 4096;
 pub(crate) const MAX_CHECKED_SQUARE_LIMBS: usize = 15_809;
 
