@@ -784,6 +784,39 @@ fn test_buffers_align_wherever_they_start() {
     }
 }
 
+// Every cached table starts half a 4 KiB page past a page boundary (so it never shares its address
+// bits mod 4096 with a page-aligned data buffer: Intel 4K aliasing), and handles are plain `Copy`
+// views of `'static` tables.
+#[test]
+fn test_cached_tables_start_off_page() {
+    use crate::twiddles::{dyn_product_tables, DynFftTwiddles};
+    fn copy<T: Copy>(t: T) -> (T, T) {
+        (t, t)
+    }
+    let starts = |tw: &DynFftTwiddles, n: usize| {
+        let (outer, _) = crate::twiddles::stages(n);
+        let stages = outer.into_iter().filter(|&(radix, _, _)| radix != 0).map(|(radix, len, _)| tw.stage(radix, len));
+        [tw.top_rad2(), tw.core_even()].into_iter().chain(stages).filter(|t| !t.is_empty()).map(|t| t.as_ptr() as usize).collect::<Vec<_>>()
+    };
+    let mut seen = 0;
+    for n in test_sizes(1 << 12, 0).into_iter().chain([3 << 13, 45 << 10, 1 << 16]) {
+        let (tw, again) = copy(dyn_fft_table(n));
+        assert_eq!(starts(&tw, n), starts(&again, n));
+        for at in starts(&tw, n) {
+            assert_eq!(at % 4096, 2048, "a cached table of the {n}-point transform starts at {at:#x}");
+            seen += 1;
+        }
+    }
+    for m in test_sizes(1 << 11, 1) {
+        let ((tw, rec), _) = copy(dyn_product_tables(m));
+        assert_eq!(rec.as_ptr() as usize % 4096, 2048, "cached recombine roots of m={m}");
+        for at in starts(&tw, m) {
+            assert_eq!(at % 4096, 2048, "a cached product table of m={m} starts at {at:#x}");
+        }
+    }
+    assert!(seen > 100, "only {seen} cached tables checked");
+}
+
 #[test]
 fn test_plans_are_within_their_linear_bounds() {
     let t = Tuning::default();
