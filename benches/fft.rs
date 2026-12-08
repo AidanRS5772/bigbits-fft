@@ -257,7 +257,8 @@ fn bench_limb(c: &mut Criterion) {
         let ops: Vec<Vec<u64>> = (0..8).map(|i| make_limbs(n, 10 + i)).collect();
         let shifts = [(0, Sign::Plus), (64, Sign::Minus), (16 * 7 + 3, Sign::Plus), (1, Sign::Minus)];
         let terms = shifts.iter().map(|&(shift, _)| limb::SpectrumPlan::term_weight(n, n) << (shift % 16)).sum();
-        let plan = limb::SpectrumPlan::new(2 * n + 2, terms, &t).unwrap();
+        // Four shifted terms past ~2k limbs exceed the refusal line (`Imprecise`): skip those sizes.
+        let Ok(plan) = limb::SpectrumPlan::new(2 * n + 2, terms, &t) else { continue };
         let w = plan.spectrum_len();
         let mut store = vec![0u64; 9 * w];
         let (acc_s, rest) = store.split_at_mut(w);
