@@ -731,6 +731,30 @@ pub(crate) const fn find_product_plan(len_a: usize, len_b: usize) -> Option<(usi
     if best.0 != usize::MAX { Some(best) } else { None }
 }
 
+// The plan `Product::new(len_a, len_b)` / `new_in` / `table_len` make: `(digits, k_sq)`, `(0, 0)`
+// for an empty operand, `None` when planning returns an error. The one predicate `plan_product`
+// and the public tier queries (`product_reach`) share: a size ceiling or buffer check that refuses a
+// plan `find_product_plan` found belongs here, so the queries can never promise a refused plan
+// (`test_tier_queries_match_planning_at_the_largest_plans` holds them together on every target).
+pub(crate) const fn product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
+    if len_a == 0 || len_b == 0 {
+        return Some((0, 0));
+    }
+    find_product_plan(len_a, len_b)
+}
+
+// The tier of the plan `product_plan` makes: `Some(true)` guaranteed (an empty operand included),
+// `Some(false)` checked per call, `None` refused.
+pub(crate) const fn product_reach(len_a: usize, len_b: usize) -> Option<bool> {
+    if len_a == 0 || len_b == 0 {
+        return Some(true);
+    }
+    match product_plan(len_a, len_b) {
+        Some((_, k_sq)) => Some(norm_within(norm_product(len_a, len_b), k_sq, EXACT_NORM_LIMIT)),
+        None => None,
+    }
+}
+
 // `(4 len_a + 3)(4 len_b + 3)`, saturating.
 pub(crate) const fn norm_product(len_a: usize, len_b: usize) -> u128 {
     let a = (len_a as u128).saturating_mul(4).saturating_add(3);
@@ -750,10 +774,19 @@ pub(crate) fn operand_bound(m: usize, norm_a_sq: u128, norm_b_sq: u128) -> f64 {
     error_bound(m, root as f64 * (1.0 + 1e-15))
 }
 
-#[cfg(test)]
+// `Product::MAX_SQUARE_LIMBS` and `Product::MAX_CHECKED_SQUARE_LIMBS` (public contracts): the
+// longest guaranteed and the longest checked square, tied to the plan search below. The plan of
+// every square up to them is searched in `src/precision_tests.rs`
+// `test_plans_stop_at_the_proven_boundary` (all 15,809 in release), and the public tiers of the
+// squares around them in `tests/product_api.rs` `test_square_limits_bound_the_tiers`.
 pub(crate) const MAX_SQUARE_LIMBS: usize = 4096;
-#[cfg(test)]
 pub(crate) const MAX_CHECKED_SQUARE_LIMBS: usize = 15_809;
+
+const _: () = {
+    let (g, c) = (MAX_SQUARE_LIMBS, MAX_CHECKED_SQUARE_LIMBS);
+    assert!(matches!(product_reach(g, g), Some(true)) && matches!(product_reach(g + 1, g + 1), Some(false)));
+    assert!(matches!(product_reach(c, c), Some(false)) && product_reach(c + 1, c + 1).is_none());
+};
 
 // Compile-time proofs over all sizes: `L <= 2^-21`, `K > 16u` (keeps checked `|c| < 2^50`), no overflow.
 const _: () = {

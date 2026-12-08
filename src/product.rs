@@ -12,7 +12,8 @@ use super::size::{
 use super::transform::{pow2_zp_cutoff, transform_with_tables, StageTables, RESIDUE_BLOCKS};
 use super::twiddles::{exact_roots, FftBackward, FftForward, FftTwiddles, ProductLent};
 use super::bound::{
-    error_bound, find_product_plan, norm_product, norm_within, operand_bound, CHECKED_NORM_LIMIT, EXACT_NORM_LIMIT,
+    error_bound, norm_product, norm_within, operand_bound, product_plan, product_reach, CHECKED_NORM_LIMIT,
+    EXACT_NORM_LIMIT, MAX_CHECKED_SQUARE_LIMBS, MAX_SQUARE_LIMBS,
 };
 use super::Tuning;
 
@@ -279,7 +280,9 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
 by_arch!(pub(crate) fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
 
 // Diagnostic `ERR == true` path (`dev::product_raw`): exact scale-and-round + carry, tracking max rounding error.
-fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64]) -> (u64, f64) {
+// `proven`: the lengths are guaranteed a priori, so the carries are an exact product's. This path checks
+// nothing, so past the guarantee a wrongly rounded coefficient may leave any carry; `max_err` shows it.
+fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64], proven: bool) -> (u64, f64) {
     let pow2 = scale.is_power_of_two();
     let (scale_f, inv_f) = (scale as f64, 1.0 / scale as f64);
     let mut max_err = 0.0f64;
@@ -298,12 +301,12 @@ fn scale_and_round_accumulate(x: &[Complex], scale: usize, out: &mut [u64]) -> (
             out[idx] = carry_limb(value, &mut carry);
         } else if idx == out.len() {
             let w = carry_limb(value, &mut carry);
-            debug_assert_eq!(carry, 0, "product top carry overflow: {carry}");
+            debug_assert!(!proven || carry == 0, "product top carry overflow: {carry}");
             top = Some(w);
         }
     }
     let top = top.unwrap_or_else(|| {
-        debug_assert!(carry >= 0, "negative product top carry: {carry}");
+        debug_assert!(!proven || carry >= 0, "negative product top carry: {carry}");
         carry as u64
     });
     (top, max_err)
@@ -381,12 +384,19 @@ unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], sc
     for (idx, limb) in out.iter_mut().enumerate().skip(done) {
         *limb = carry_limb(digits(idx, dist), &mut carry);
     }
+    // An exact product leaves no carry past its top limb, and none below 0. Only a proven product is
+    // held to that: a `CHECK` run is not proven until its caller tests `bound + dist < 1`, and a
+    // wrongly rounded coefficient here must become `Unproven` there, not a panic.
     if n_out < total_limbs {
         let w = carry_limb(digits(n_out, dist), &mut carry);
-        debug_assert_eq!(carry, 0, "product top carry overflow: {carry}");
+        if !CHECK {
+            debug_assert_eq!(carry, 0, "product top carry overflow: {carry}");
+        }
         w
     } else {
-        debug_assert!(carry >= 0, "negative product top carry: {carry}");
+        if !CHECK {
+            debug_assert!(carry >= 0, "negative product top carry: {carry}");
+        }
         carry as u64
     }
 }
@@ -448,6 +458,9 @@ fn trim(mut x: &[u64]) -> &[u64] {
 }
 
 // Top limb (+ max rounding distance when `ERR`), or `None` if per-call check cannot prove exact.
+// Everything that can finish a call without a transform runs first (trim, an all-zero operand, a
+// checked call its digit norms already reject), so twiddle tables are resolved, and cached ones
+// fetched or built, only for a transform that runs.
 #[allow(clippy::too_many_arguments)]
 fn product_core<const ERR: bool>(
     a: &[u64],
@@ -455,8 +468,7 @@ fn product_core<const ERR: bool>(
     limbs: &mut [u64],
     digits: usize,
     k_sq: u128,
-    tw: &impl FftTwiddles,
-    rec_tw: &[Complex],
+    lent: Option<ProductLent<'_>>,
     scratch: &mut [u64],
     tuning: &Tuning,
 ) -> Option<(u64, f64)> {
@@ -467,16 +479,9 @@ fn product_core<const ERR: bool>(
     }
     let m = digits / 2;
     let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
-    let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
-    let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(m), StageTables::zp_cutoff);
-    let fill = |zp: bool| if zp { cutoff } else { m };
-    let forward = |z: &mut [Complex], zp: bool| match &tables {
-        None => super::transform::core_2::<FftForward>(z, tw.top_rad2(), tw.core_even(), tuning, zp),
-        Some(tables) => transform_with_tables::<FftForward>(z, tables, tuning, zp),
-    };
-    let zp_a = 2 * a.len() <= cutoff;
-    let check = !ERR && !norm_within(norm_product(a.len(), b.unwrap_or(a).len()), k_sq, EXACT_NORM_LIMIT);
-    let bound = if check {
+    let guaranteed = norm_within(norm_product(a.len(), b.unwrap_or(a).len()), k_sq, EXACT_NORM_LIMIT);
+    // Past the guarantee: both operands decomposed (unpadded) with their exact digit norms.
+    let checked = if !ERR && !guaranteed {
         let norm_a = decompose_packed::<true>(a, za, 0);
         let norm_b = match b {
             Some(b) => decompose_packed::<true>(b, zb_buf, 0),
@@ -486,14 +491,65 @@ fn product_core<const ERR: bool>(
         if bound >= 1.0 {
             return None;
         }
-        za[2 * a.len()..fill(zp_a)].fill(Complex::ZERO);
-        if let Some(b) = b {
-            zb_buf[2 * b.len()..fill(2 * b.len() <= cutoff)].fill(Complex::ZERO);
-        }
-        bound
+        Some(bound)
     } else {
-        decompose_packed::<false>(a, za, fill(zp_a));
-        0.0
+        None
+    };
+    let ops = Operands { a, b, checked, guaranteed };
+    match lent {
+        Some(lent) => product_transform::<ERR>(ops, limbs, za, zb_buf, &lent.complex, lent.recombine, tuning),
+        #[cfg(feature = "std")]
+        None => {
+            let (tw, rec) = super::twiddles::dyn_product_tables(m);
+            product_transform::<ERR>(ops, limbs, za, zb_buf, &tw, rec, tuning)
+        }
+        #[cfg(not(feature = "std"))]
+        None => unreachable!("a plan without lent tables in a build without `std`"),
+    }
+}
+
+// Trimmed non-empty operands and what `product_core` learned of them before any transform.
+struct Operands<'a> {
+    a: &'a [u64],
+    b: Option<&'a [u64]>,
+    // `Some(bound)`: checked, with both operands decomposed (unpadded) and their bound below 1.
+    checked: Option<f64>,
+    // The lengths are guaranteed a priori.
+    guaranteed: bool,
+}
+
+// The transforms, recombination and scale of a product `product_core` could not finish without them.
+fn product_transform<const ERR: bool>(
+    Operands { a, b, checked, guaranteed }: Operands<'_>,
+    limbs: &mut [u64],
+    za: &mut [Complex],
+    zb_buf: &mut [Complex],
+    tw: &impl FftTwiddles,
+    rec_tw: &[Complex],
+    tuning: &Tuning,
+) -> Option<(u64, f64)> {
+    let m = za.len();
+    let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
+    let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(m), StageTables::zp_cutoff);
+    let fill = |zp: bool| if zp { cutoff } else { m };
+    let forward = |z: &mut [Complex], zp: bool| match &tables {
+        None => super::transform::core_2::<FftForward>(z, tw.top_rad2(), tw.core_even(), tuning, zp),
+        Some(tables) => transform_with_tables::<FftForward>(z, tables, tuning, zp),
+    };
+    let zp_a = 2 * a.len() <= cutoff;
+    let check = checked.is_some();
+    let bound = match checked {
+        Some(bound) => {
+            za[2 * a.len()..fill(zp_a)].fill(Complex::ZERO);
+            if let Some(b) = b {
+                zb_buf[2 * b.len()..fill(2 * b.len() <= cutoff)].fill(Complex::ZERO);
+            }
+            bound
+        }
+        None => {
+            decompose_packed::<false>(a, za, fill(zp_a));
+            0.0
+        }
     };
     forward(za, zp_a);
     let roots = if tables.is_some() { exact_roots(tw, m) } else { &[] };
@@ -514,7 +570,7 @@ fn product_core<const ERR: bool>(
     }
     let mut dist = 0.0;
     if ERR {
-        Some(scale_and_round_accumulate(za, 4 * m, limbs))
+        Some(scale_and_round_accumulate(za, 4 * m, limbs, guaranteed))
     } else if bound < 0.5 {
         Some((scale_and_accumulate::<false>(za, 4 * m, limbs, &mut dist), 0.0))
     } else {
@@ -545,6 +601,13 @@ fn product_core<const ERR: bool>(
 ///   runs of `0x7FFF..` or `0x8000..` 16-bit digits) can fail, mostly before any transform
 ///   runs: the call returns [`FftError::Unproven`], and the operands should go to an NTT.
 /// - **Refused.** Past that, the plan itself is refused with [`FftError::Imprecise`].
+///
+/// The tiers are known from lengths alone, before planning and in `const` context:
+/// [`is_guaranteed`](Product::is_guaranteed), [`is_checked`](Product::is_checked),
+/// [`MAX_SQUARE_LIMBS`](Product::MAX_SQUARE_LIMBS) and
+/// [`MAX_CHECKED_SQUARE_LIMBS`](Product::MAX_CHECKED_SQUARE_LIMBS). A plan tells which of the pairs it
+/// [`takes`](Product::takes) it [`guarantees`](Product::guarantees), and its
+/// [`transform_len`](Product::transform_len), to price it.
 ///
 /// ```
 /// use bigbits_fft::{Product, Tuning};
@@ -579,10 +642,7 @@ pub struct Product<'t> {
 // transform holds `len_a + len_b` limbs at all, and `Imprecise` when one does but its error bound
 // refuses the pair.
 fn plan_product(len_a: usize, len_b: usize) -> Result<(usize, u128), FftError> {
-    if len_a == 0 || len_b == 0 {
-        return Ok((0, 0));
-    }
-    if let Some(found) = find_product_plan(len_a, len_b) {
+    if let Some(found) = product_plan(len_a, len_b) {
         return Ok(found);
     }
     let too_large = || FftError::TooLarge { coefficients: (len_a - 1).saturating_add(len_b) };
@@ -618,6 +678,39 @@ impl Product<'static> {
     pub const SCRATCH_SLOPE: usize = 2 * PRODUCT_SCRATCH_LINE.0;
     /// See [`SCRATCH_SLOPE`](Self::SCRATCH_SLOPE).
     pub const SCRATCH_EXTRA: usize = PRODUCT_SCRATCH_LINE.1;
+
+    /// The longest guaranteed square: [`is_guaranteed(n, n)`](Self::is_guaranteed) holds for every
+    /// `n` up to 4096 limbs and for no longer `n`. Lopsided products are guaranteed much further
+    /// (`1000 x 15,000`, `64 x 160,000`).
+    pub const MAX_SQUARE_LIMBS: usize = MAX_SQUARE_LIMBS;
+    /// The longest square a plan is made for: every square up to 15,809 limbs is guaranteed or
+    /// [checked](Self::is_checked), and a longer one is refused with [`FftError::Imprecise`].
+    pub const MAX_CHECKED_SQUARE_LIMBS: usize = MAX_CHECKED_SQUARE_LIMBS;
+
+    /// Whether the plan for operands of `len_a` and `len_b` limbs (`Product::new`,
+    /// [`new_in`](Product::new_in)) guarantees every product of those lengths exact, so that its
+    /// [`mul`](Product::mul) and [`sqr`](Product::sqr) on them always return `Ok`. True when either
+    /// length is 0. Decided by the plan's own search, from the lengths alone, in `const` context too.
+    ///
+    /// ```
+    /// use bigbits_fft::Product;
+    ///
+    /// const _: () = assert!(Product::is_guaranteed(Product::MAX_SQUARE_LIMBS, Product::MAX_SQUARE_LIMBS));
+    /// assert!(Product::is_guaranteed(1000, 15_000) && !Product::is_checked(1000, 15_000));
+    /// assert!(Product::is_checked(8192, 8192) && !Product::is_guaranteed(8192, 8192));
+    /// assert!(!Product::is_guaranteed(16_384, 16_384) && !Product::is_checked(16_384, 16_384));
+    /// ```
+    pub const fn is_guaranteed(len_a: usize, len_b: usize) -> bool {
+        matches!(product_reach(len_a, len_b), Some(true))
+    }
+
+    /// Whether the plan for operands of `len_a` and `len_b` limbs exists but only checks each call:
+    /// past the guarantee, a call proves its own product exact or returns [`FftError::Unproven`].
+    /// When neither this nor [`is_guaranteed`](Self::is_guaranteed) holds, planning these lengths
+    /// returns an error ([`FftError::Imprecise`]); multiply them with an NTT.
+    pub const fn is_checked(len_a: usize, len_b: usize) -> bool {
+        matches!(product_reach(len_a, len_b), Some(false))
+    }
 }
 
 impl<'t> Product<'t> {
@@ -650,6 +743,28 @@ impl<'t> Product<'t> {
             (0, _) | (_, 0) => 0,
             (len_a, len_b) => len_a + len_b - 1,
         }
+    }
+
+    /// Whether this plan guarantees every product of operands of `len_a` and `len_b` limbs exact, so
+    /// that such a [`mul`](Self::mul) or [`sqr`](Self::sqr) always returns `Ok`. A plan guarantees
+    /// the lengths it was made for exactly when [`is_guaranteed`](Product::is_guaranteed) does; a
+    /// shorter pair, on a transform longer than its own plan's, may only be checked.
+    /// [`takes`](Self::takes) also accepts pairs a call has to check: a plan made for `1000 x 15,000`
+    /// guarantees that product but takes squares up to 8192 limbs, and guarantees only those up to
+    /// about 4000. False for pairs the plan does not take.
+    pub fn guarantees(&self, len_a: usize, len_b: usize) -> bool {
+        self.takes(len_a, len_b)
+            && (len_a == 0 || len_b == 0 || norm_within(norm_product(len_a, len_b), self.k_sq, EXACT_NORM_LIMIT))
+    }
+
+    /// The length, in complex points, of the plan's transforms (0 for a plan with an empty operand).
+    /// A limb is four balanced 16-bit digits, and each point packs two of them into a half-length
+    /// real FFT: the transform holds `2 * transform_len()` digits, the `4 (len_a + len_b)` digits of
+    /// every pair the plan [`takes`](Self::takes). It is `o * 2^k` with `o` among 1, 3, 5, 7, 9, 15,
+    /// 21, 25, 27, 45 and `k >= 1`; a [`mul`](Self::mul) runs at most two forward transforms of it and
+    /// one backward, a [`sqr`](Self::sqr) one of each.
+    pub const fn transform_len(&self) -> usize {
+        self.digits / 2
     }
 
     // The 16-bit digit count (twice the packed complex length).
@@ -704,17 +819,7 @@ impl<'t> Product<'t> {
         let scratch = align_slice(scratch);
         let (limbs, past) = out.split_at_mut(least);
         let (top, err) = if self.digits > 0 && least > 0 {
-            let (digits, k_sq, tuning) = (self.digits, self.k_sq, &self.tuning);
-            let done = match self.lent {
-                Some(lent) => product_core::<ERR>(a, b, limbs, digits, k_sq, &lent.complex, lent.recombine, scratch, tuning),
-                #[cfg(feature = "std")]
-                None => {
-                    let (tw, rec) = super::twiddles::dyn_product_tables(digits / 2);
-                    product_core::<ERR>(a, b, limbs, digits, k_sq, &tw, rec, scratch, tuning)
-                }
-                #[cfg(not(feature = "std"))]
-                None => unreachable!("a plan without lent tables in a build without `std`"),
-            };
+            let done = product_core::<ERR>(a, b, limbs, self.digits, self.k_sq, self.lent, scratch, &self.tuning);
             done.ok_or(FftError::Unproven { len_a: a.len(), len_b: b.unwrap_or(a).len() })?
         } else {
             (0, 0.0)
@@ -747,4 +852,93 @@ pub fn product_error_bound(product: &Product<'_>, len_a: usize, len_b: usize) ->
 /// observed during `scale_and_round` (for `dev` precision probes and tests).
 pub fn product_raw(product: &Product<'_>, a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) -> (u64, f64) {
     product.run::<true>(a, b, out, scratch).expect("`ERR` runs never check")
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::twiddles::CACHE_FETCHES;
+
+    // COR-H2 / INT2-5: in the checked range the scale runs before `bound + dist < 1` is tested, so a
+    // coefficient that rounds to the wrong integer may leave a carry no exact product has. The
+    // checked scale must report it through `dist` (and the caller return `Unproven`), never panic.
+    #[test]
+    fn test_checked_scale_tolerates_a_wrong_top_carry() {
+        const SCALE: usize = 16;
+        // Every limb count through the 4-limb SIMD path, its tail and the scalar loop, both with a
+        // top limb past `out` (its carry must be 0) and without (the final carry must be >= 0).
+        for n_out in 1..=9 {
+            for extra in [0, 1] {
+                let total = n_out + extra;
+                let mut x = vec![Complex::ZERO; 2 * total];
+                // The top digit is -0.6: it rounds to -1, 0.4 away, so the carry ends negative.
+                x[2 * total - 1].im = -0.6 * SCALE as f64;
+                let mut out = vec![u64::MAX; n_out];
+                let mut dist = 0.0;
+                let _ = scale_and_accumulate::<true>(&x, SCALE, &mut out, &mut dist);
+                assert!((dist - 0.4).abs() < 1e-12, "{n_out}+{extra}: dist {dist}");
+                // The diagnostic path proves nothing either, and must not panic on it.
+                let (_, err) = scale_and_round_accumulate(&x, SCALE, &mut out, false);
+                assert!((err - 0.4).abs() < 1e-12, "{n_out}+{extra}: err {err}");
+            }
+        }
+    }
+
+    // INT-H6.3: a cached plan fetches its tables only when a transform runs: not for an all-zero
+    // operand, nor for a checked call its operands' norms already reject.
+    #[test]
+    fn test_products_without_a_transform_fetch_no_tables() {
+        let t = Tuning::default();
+        let n = 10_000;
+        let prod = Product::new(n, n, &t).unwrap();
+        let (mut out, mut scratch) = (vec![u64::MAX; 2 * n], vec![0u64; prod.scratch_len()]);
+        let zeros = vec![0u64; n];
+        let fetches = |f: &mut dyn FnMut()| {
+            CACHE_FETCHES.with(|c| c.set(0));
+            f();
+            CACHE_FETCHES.with(|c| c.get())
+        };
+        assert_eq!(fetches(&mut || assert_eq!(prod.mul(&zeros, &zeros, &mut out, &mut scratch), Ok(0))), 0);
+        assert!(out.iter().all(|&w| w == 0));
+        assert_eq!(fetches(&mut || assert_eq!(prod.sqr(&zeros[..7], &mut out, &mut scratch), Ok(0))), 0);
+        let worst = vec![0x7FFF_7FFF_7FFF_7FFFu64; n];
+        let unproven = Err(FftError::Unproven { len_a: n, len_b: n });
+        assert_eq!(fetches(&mut || assert_eq!(prod.sqr(&worst, &mut out, &mut scratch), unproven)), 0);
+        assert_eq!(fetches(&mut || assert_eq!(prod.mul(&worst, &worst, &mut out, &mut scratch), unproven)), 0);
+        // A transform that runs does fetch, once.
+        let x: Vec<u64> = (1..=n as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+        assert_eq!(fetches(&mut || assert!(prod.sqr(&x, &mut out, &mut scratch).is_ok())), 1);
+    }
+
+    // INT2-3 / API-H1: the tier queries and planning share one predicate (`bound::product_plan`), so
+    // they agree even on the largest plans, whose buffers bind a 32-bit target's size ceilings (this
+    // runs under wasm32 too: `test-wasm-simd`). The lengths straddle the longest planned lopsided
+    // products (near `1 x 48.3M`, 3.76 GB of scratch, and `64 x 2.1M`).
+    #[test]
+    fn test_tier_queries_match_planning_at_the_largest_plans() {
+        let t = Tuning::default();
+        let longest = |la: usize| {
+            let (mut lo, mut hi) = (1usize, usize::MAX / 4);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if Product::table_len(la, mid, &t).is_ok() { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        let mut pairs = vec![(1, 48_000_000), (1, 48_286_889), (1, 48_286_890), (64, 2_000_000), (64, 3_000_000)];
+        for la in [1, 2, 64, 1000] {
+            let edge = longest(la);
+            pairs.extend((edge.saturating_sub(3)..=edge + 3).map(|lb| (la, lb)));
+        }
+        for (la, lb) in pairs {
+            let (g, c) = (Product::is_guaranteed(la, lb), Product::is_checked(la, lb));
+            let planned = Product::new(la, lb, &t);
+            assert_eq!(planned.is_ok(), g || c, "{la} x {lb}");
+            assert_eq!(Product::table_len(la, lb, &t).is_ok(), g || c, "{la} x {lb}");
+            if let Ok(plan) = planned {
+                assert!(plan.takes(la, lb) && plan.guarantees(la, lb) == g, "{la} x {lb}");
+                assert!(plan.scratch_len() > plan.transform_len(), "{la} x {lb}");
+            }
+        }
+    }
 }

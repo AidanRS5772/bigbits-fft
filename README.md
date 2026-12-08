@@ -79,6 +79,33 @@ It scales with `sqrt(len_a len_b)`:
 
 `takes` applies the same test to every other pair of lengths.
 
+The tiers are public and decided by the plan's own search, from lengths alone, in `const` context
+too. A dispatcher can ask before planning:
+
+```rust
+use bigbits_fft::{Product, Tuning};
+
+const SQ: usize = Product::MAX_SQUARE_LIMBS; // 4096: the longest guaranteed square
+const _: () = assert!(Product::is_guaranteed(SQ, SQ) && Product::is_checked(SQ + 1, SQ + 1));
+
+fn main() -> Result<(), bigbits_fft::FftError> {
+    assert_eq!(Product::MAX_CHECKED_SQUARE_LIMBS, 15_809); // the longest square planned at all
+    assert!(!Product::is_guaranteed(16_384, 16_384) && !Product::is_checked(16_384, 16_384)); // refused
+
+    // A plan guarantees the lengths it was made for, yet `takes` longer pairs that it only checks.
+    let plan = Product::new(1000, 15_000, &Tuning::default())?;
+    assert!(Product::is_guaranteed(1000, 15_000) && plan.guarantees(1000, 15_000));
+    assert!(plan.takes(8192, 8192) && !plan.guarantees(8192, 8192));
+    // Its transform, to price it: 32,768 complex points of two 16-bit digits each.
+    assert_eq!(plan.transform_len(), 32_768);
+    Ok(())
+}
+```
+
+`transform_len` counts complex points: a limb is four balanced 16-bit digits, each point packs two
+into the half-length real FFT, so a plan takes pairs with `4 (len_a + len_b) <= 2 transform_len`.
+A `mul` runs at most two forward transforms of that length and one backward; a `sqr` one of each.
+
 The precision suite (`src/precision_tests.rs`) checks every step against independent
 high-precision references:
 
