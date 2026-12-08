@@ -20,9 +20,7 @@ use super::size::{fft_table_points, product_table_words, recombine_tw_len, size_
 use super::size::MAX_TWOS;
 use super::transform::{fft_radix, turned_bits};
 #[cfg(feature = "std")]
-use std::sync::atomic::{AtomicPtr, Ordering};
-#[cfg(feature = "std")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{atomic::{AtomicPtr, Ordering}, Mutex, OnceLock};
 
 /// Transform direction marker: [`FftForward`] or [`FftBackward`].
 pub trait FftDir {
