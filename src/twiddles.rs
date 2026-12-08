@@ -6,7 +6,9 @@ use core::f64::consts::FRAC_1_SQRT_2;
 use core::mem::MaybeUninit;
 
 use super::simd::{align_slice, as_complex_mut, by_arch, root_dd_on, two_sum_v, Complex, Dd, DdC, Lanes, ALIGN};
-use super::size::{fft_table_points, product_table_words, recombine_tw_len, size_parts, FFT_ODD_PARTS};
+use super::size::{fft_table_points, product_table_words, recombine_tw_len, size_parts, FFT_ODD_PARTS, ORACLE_LEVELS};
+#[cfg(feature = "std")]
+use super::size::MAX_TWOS;
 use super::transform::{fft_radix, turned_bits};
 #[cfg(feature = "std")]
 use std::sync::{Arc, RwLock};
@@ -103,7 +105,6 @@ pub(crate) fn stages(n: usize) -> ([(usize, usize, usize); MAX_STAGES], usize) {
 // Near-correctly-rounded root tables: compensated DD products (<= 13 oracle roots -> < 2^-86
 // error; `bound.rs` charges `beta` with `2^-83`). Error-free transforms keep bits identical across backends.
 pub(crate) const ANCHOR_BLOCK: usize = 64;
-const ORACLE_LEVELS: usize = 6;
 
 // Base-64 DD digit tables for `w_n^e` (`e < n < 64^6`; error < 2^-90).
 struct RootOracle {
@@ -838,9 +839,6 @@ impl<'t> ProductLent<'t> {
 thread_local! {
     pub(crate) static CACHE_FETCHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
-
-#[cfg(feature = "std")]
-const MAX_TWOS: usize = 32;
 
 #[cfg(feature = "std")]
 #[repr(C, align(64))]

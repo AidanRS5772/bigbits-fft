@@ -2,7 +2,19 @@
 //! linear bounds for every caller-lent buffer.
 
 use super::simd::{ALIGN_POINTS, ALIGN_WORDS};
-use super::twiddles::MAX_STAGES;
+use super::twiddles::{ANCHOR_BLOCK, MAX_STAGES};
+
+// Exclusive ceiling on the power-of-two exponent `twos` of a transform size `o * 2^twos` that the
+// process-global table cache (`std`) holds tables for.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) const MAX_TWOS: usize = 32;
+
+// Base-64 digit levels of `RootOracle`: it builds roots of unity of every order `n <= ORACLE_MAX_SIZE`.
+pub(crate) const ORACLE_LEVELS: usize = 6;
+
+// The largest transform size whose roots `RootOracle` can build: `ANCHOR_BLOCK^ORACLE_LEVELS = 2^36`.
+// `u64` so it is representable on 32-bit targets.
+pub(crate) const ORACLE_MAX_SIZE: u64 = (ANCHOR_BLOCK as u64).pow(ORACLE_LEVELS as u32);
 
 /// Supported odd parts of transform lengths: a complex transform length is one of these times a
 /// power of two (radix-2 core under up to three outer radix-3, radix-5 and radix-7 stages).
@@ -240,6 +252,7 @@ const fn check_bounds_at(l: usize) -> bool {
 }
 
 const _: () = {
+    assert!(ORACLE_MAX_SIZE == 1 << 36);
     assert!(check_bounds_at(0) && check_bounds_at(1) && check_bounds_at(2));
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
