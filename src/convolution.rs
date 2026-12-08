@@ -5,7 +5,7 @@ use super::size::{
     complex_scratch_points, fft_table_points, find_fft_size, plan_shape, FftError, Shape, COMPLEX_SCRATCH_LINE,
     COMPLEX_TABLE_LINE,
 };
-use super::transform::{core_2, pow2_zp_cutoff, transform_with_tables, StageTables};
+use super::transform::{core_2, pow2_zp_cutoff, transform, transform_with_tables, StageTables};
 use super::twiddles::{with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
 use super::Tuning;
 
@@ -80,17 +80,26 @@ fn convolve_raw(
     if n == 0 {
         return;
     }
-    // Stage tables are fetched once for all three transforms. A transform of one point is the
-    // identity (`pow2_zp_cutoff(1) == 0`), and its `tw` need hold no tables.
-    let tables = (!n.is_power_of_two()).then(|| StageTables::of(n, tw));
-    let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(n), StageTables::zp_cutoff);
+    // A transform of one point is the identity (`pow2_zp_cutoff(1) == 0`), and its `tw` need hold
+    // no tables.
+    let pow2 = n.is_power_of_two();
+    let cutoff = if pow2 { pow2_zp_cutoff(n) } else { StageTables::of(n, tw).zp_cutoff() };
+    // Each branch passes `zp` as a constant: one transform call taking it at run time inlines a
+    // single network with both top passes behind the flag, and that measured 7% slower on cyclic
+    // 1024-point convolutions (NEON). Branching on `pow2`, not on an `Option` of the stage tables
+    // `cutoff` read, measured 6% faster on linear 1024-point ones, so the non-power-of-two
+    // zero-padded path fetches its tables again.
     let forward = |src: &[Complex], dst: &mut [Complex]| {
-        let zp = cutoff > 0 && src.len() <= cutoff;
-        load_complex_padded(src, dst, if zp { cutoff } else { n });
-        match &tables {
-            _ if n < 2 => {}
-            None => core_2::<FftForward>(dst, tw.top_rad2(), tw.core_even(), tuning, zp),
-            Some(tables) => transform_with_tables::<FftForward>(dst, tables, tuning, zp),
+        if cutoff > 0 && src.len() <= cutoff {
+            load_complex_padded(src, dst, cutoff);
+            if pow2 {
+                core_2::<FftForward>(dst, tw.top_rad2(), tw.core_even(), tuning, true);
+            } else {
+                transform_with_tables::<FftForward>(dst, &StageTables::of(n, tw), tuning, true);
+            }
+        } else {
+            load_complex_padded(src, dst, n);
+            transform::<FftForward>(dst, tw, tuning);
         }
     };
     forward(a, res);
@@ -103,11 +112,7 @@ fn convolve_raw(
         }
         None => pointwise_run::<true>(res, &[], 1.0 / n as f64),
     }
-    match &tables {
-        _ if n < 2 => {}
-        None => core_2::<FftBackward>(res, tw.top_rad2(), tw.core_even(), tuning, false),
-        Some(tables) => transform_with_tables::<FftBackward>(res, tables, tuning, false),
-    }
+    transform::<FftBackward>(res, tw, tuning);
 }
 
 /// A linear or cyclic convolution of two [`Complex`] sequences (or of one with itself) via
