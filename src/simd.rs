@@ -1284,7 +1284,142 @@ impl Lanes for Neon {
         }
         true
     }
+    // Fused radix-16 leaf: `pass_4(q=4)` + 4-point butterflies over each 16-point block, one complex
+    // `(re, im)` per register. Same op graph as `double_layer(q=4)` + `narrow_radix4` up to product
+    // fusion (`bound.rs` models a FMA as a rounded product then a rounded sum): `bfly4_core` adds,
+    // with `x ± i y` as `fma(x, swap(y), ±1)`, exact like the add it replaces; `cmul`/`cmul_conj`
+    // as `fma(z, (c, c), fl(swap(z) * (∓s, ±s)))`; the compile-time `ROOT16` roots of `leaf_16_fast`
+    // on AVX2. The `j = 0` twiddles are exactly `1` and skipped (`z * 1 = z`).
+    #[inline(always)]
+    unsafe fn leaf_16_fast(x: *mut Complex, n: usize, inv: bool) -> bool {
+        use core::arch::aarch64::*;
+        debug_assert!(n.is_multiple_of(16));
+        let rot = vld1q_f64(if !inv { NEON_ROT_FWD.as_ptr() } else { NEON_ROT_INV.as_ptr() });
+        // `w = w16^(k j)` for `j = 1..4`, `k = 1..4`, as `(c, c)` and `(-s, s)` (forward) or `(s, -s)`.
+        let mut wc = [vdupq_n_f64(0.0); 9];
+        let mut ws = [vdupq_n_f64(0.0); 9];
+        let mut t = 0;
+        while t < 9 {
+            let w = NEON_LEAF16_ROOTS[t];
+            wc[t] = vdupq_n_f64(w.re);
+            let s = vld1q_f64([-w.im, w.im].as_ptr());
+            ws[t] = if !inv { s } else { vnegq_f64(s) };
+            t += 1;
+        }
+        // `z * w` (forward) or `z * conj(w)` (backward).
+        #[inline(always)]
+        unsafe fn tw(z: float64x2_t, c: float64x2_t, s: float64x2_t) -> float64x2_t {
+            vfmaq_f64(vmulq_f64(vextq_f64::<1>(z, z), s), z, c)
+        }
+        // Forward `bfly4_core`: `(x0 + x2) ± (x1 + x3)`, `(x0 - x2) ± (-i)(x1 - x3)`.
+        #[inline(always)]
+        unsafe fn fwd4(
+            x0: float64x2_t,
+            x1: float64x2_t,
+            x2: float64x2_t,
+            x3: float64x2_t,
+            rot: float64x2_t,
+        ) -> (float64x2_t, float64x2_t, float64x2_t, float64x2_t) {
+            let (t0, t2) = (vaddq_f64(x0, x2), vsubq_f64(x0, x2));
+            let (t1, d) = (vaddq_f64(x1, x3), vsubq_f64(x1, x3));
+            let ds = vextq_f64::<1>(d, d);
+            (vaddq_f64(t0, t1), vsubq_f64(t0, t1), vfmaq_f64(t2, ds, rot), vfmsq_f64(t2, ds, rot))
+        }
+        // Backward `bfly4_core`: `(x0 ± x1) ± (x2 + x3)`, `(x0 - x1) ± i (x2 - x3)`.
+        #[inline(always)]
+        unsafe fn inv4(
+            x0: float64x2_t,
+            x1: float64x2_t,
+            x2: float64x2_t,
+            x3: float64x2_t,
+            rot: float64x2_t,
+        ) -> (float64x2_t, float64x2_t, float64x2_t, float64x2_t) {
+            let (t0, t1) = (vaddq_f64(x0, x1), vsubq_f64(x0, x1));
+            let (t2, d) = (vaddq_f64(x2, x3), vsubq_f64(x2, x3));
+            let ds = vextq_f64::<1>(d, d);
+            (vaddq_f64(t0, t2), vfmaq_f64(t1, ds, rot), vsubq_f64(t0, t2), vfmsq_f64(t1, ds, rot))
+        }
+        let mut p = x as *mut f64;
+        let end = p.add(2 * n);
+        while p < end {
+            let ld = |k: usize| vld1q_f64(p.add(2 * k));
+            let mut v = [vdupq_n_f64(0.0); 16];
+            let mut k = 0;
+            while k < 16 {
+                v[k] = ld(k);
+                k += 1;
+            }
+            if !inv {
+                let mut j = 0;
+                while j < 4 {
+                    let (y0, y1, y2, y3) = fwd4(v[j], v[4 + j], v[8 + j], v[12 + j], rot);
+                    v[j] = y0;
+                    if j == 0 {
+                        (v[4], v[8], v[12]) = (y1, y2, y3);
+                    } else {
+                        let b = 3 * (j - 1);
+                        v[4 + j] = tw(y1, wc[b + 1], ws[b + 1]);
+                        v[8 + j] = tw(y2, wc[b], ws[b]);
+                        v[12 + j] = tw(y3, wc[b + 2], ws[b + 2]);
+                    }
+                    j += 1;
+                }
+                let mut a = 0;
+                while a < 16 {
+                    let (y0, y1, y2, y3) = fwd4(v[a], v[a + 1], v[a + 2], v[a + 3], rot);
+                    vst1q_f64(p.add(2 * a), y0);
+                    vst1q_f64(p.add(2 * a + 2), y1);
+                    vst1q_f64(p.add(2 * a + 4), y2);
+                    vst1q_f64(p.add(2 * a + 6), y3);
+                    a += 4;
+                }
+            } else {
+                let mut a = 0;
+                while a < 16 {
+                    (v[a], v[a + 1], v[a + 2], v[a + 3]) = inv4(v[a], v[a + 1], v[a + 2], v[a + 3], rot);
+                    a += 4;
+                }
+                let mut j = 0;
+                while j < 4 {
+                    let (x1, x2, x3) = if j == 0 {
+                        (v[4], v[8], v[12])
+                    } else {
+                        let b = 3 * (j - 1);
+                        (tw(v[4 + j], wc[b + 1], ws[b + 1]), tw(v[8 + j], wc[b], ws[b]), tw(v[12 + j], wc[b + 2], ws[b + 2]))
+                    };
+                    let (y0, y1, y2, y3) = inv4(v[j], x1, x2, x3, rot);
+                    vst1q_f64(p.add(2 * j), y0);
+                    vst1q_f64(p.add(2 * j + 8), y1);
+                    vst1q_f64(p.add(2 * j + 16), y2);
+                    vst1q_f64(p.add(2 * j + 24), y3);
+                    j += 1;
+                }
+            }
+            p = p.add(32);
+        }
+        true
+    }
 }
+
+// `x + rot * swap(d)` is `x - i d` (forward) or `x + i d` (backward) for `d = (re, im)`.
+#[cfg(target_arch = "aarch64")]
+const NEON_ROT_FWD: [f64; 2] = [1.0, -1.0];
+#[cfg(target_arch = "aarch64")]
+const NEON_ROT_INV: [f64; 2] = [-1.0, 1.0];
+
+// `w16^(k j)` at `3 (j - 1) + (k - 1)` for `j, k = 1..4` (`w16^m = -w16^(m - 8)` past `ROOT16`).
+#[cfg(target_arch = "aarch64")]
+const NEON_LEAF16_ROOTS: [Complex; 9] = {
+    use super::transform::ROOT16;
+    let mut out = [Complex::ZERO; 9];
+    let mut t = 0;
+    while t < 9 {
+        let m = (t / 3 + 1) * (t % 3 + 1);
+        out[t] = if m < 8 { ROOT16[m] } else { Complex::new(-ROOT16[m - 8].re, -ROOT16[m - 8].im) };
+        t += 1;
+    }
+    out
+};
 
 // --- WebAssembly simd128 backend (2 f64 lanes) ---
 
