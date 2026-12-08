@@ -274,8 +274,11 @@ impl<'t> SpectrumPlan<'t> {
     /// Invert `s` and read coefficients `[from..from + out.len())`: exact on linear/span plans
     /// where `from + out.len() <= self.len()` and no term reaches `self.len()` past `from` (what
     /// wraps lands below `from`), and on cyclic plans for any `[from..from + out.len())` within
-    /// `0..n`. A spectrum a non-finite input or scale poisoned writes non-finite values (NaN when
-    /// no term reaches it).
+    /// `0..n`. A poisoned spectrum, one a non-finite input or scale or a magnitude that risks
+    /// overflow entered (its [`error_bound`](Spectrum::error_bound) is `+Inf`), writes NaN when no
+    /// term reaches it. One some term still reaches is inverted approximately: it may write finite
+    /// values (a finite input past the overflow limit inverts close to its exact values) or
+    /// non-finite ones.
     pub fn invert_band(&self, s: Spectrum<'_>, from: usize, out: &mut [Complex]) {
         let nan = Complex::new(f64::NAN, f64::NAN);
         self.invert_band_with(s, from, out, Complex::ZERO, nan, |src, dst, inv| {
@@ -497,16 +500,18 @@ impl Spectrum<'_> {
         self.reach
     }
 
-    /// Whether this spectrum is identically zero (fresh or cleared). A spectrum a non-finite
-    /// input or scale poisoned is never zero, even when no term reaches it: its
-    /// [`error_bound`](Self::error_bound) is `+Inf`, the exact inversions refuse it, and
-    /// [`SpectrumPlan::invert`] writes non-finite values.
+    /// Whether this spectrum is identically zero (fresh or cleared). A poisoned spectrum, one a
+    /// non-finite input or scale or a magnitude that risks overflow entered, is never zero, even
+    /// when no term reaches it (say after adding it with scale `0.0`): its
+    /// [`error_bound`](Self::error_bound) is `+Inf`, the exact inversions refuse it, and when no
+    /// term reaches it [`SpectrumPlan::invert`] writes NaN.
     #[inline(always)]
     pub fn is_zero(&self) -> bool {
         self.reach == 0 && self.err.is_finite()
     }
 
-    // No term reaches it, so its points are stale, but a non-finite input or scale poisoned it:
+    // No term reaches it, so its points are stale, but a non-finite input or scale or an
+    // overflow-risk magnitude poisoned it:
     // every accumulation keeps it poisoned and inversion writes NaN.
     #[inline(always)]
     fn is_poisoned_zero(&self) -> bool {

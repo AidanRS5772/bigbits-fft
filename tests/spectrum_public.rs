@@ -236,6 +236,18 @@ fn test_finite_spectrum_past_the_ceiling_still_inverts_approximately() {
         assert!((out[0] - huge).abs() <= huge * 1e-12 && (out[1] + huge).abs() <= huge * 1e-12, "{out:?}");
         assert!(out[2].abs() <= huge * 1e-12 && out[3].abs() <= huge * 1e-12, "{out:?}");
     }
+
+    // Its poison still spreads with no non-finite value involved: a skipped term (scale 0) leaves
+    // a finite spectrum a poisoned zero, as `is_zero` and `invert_band` document.
+    let mut b = buf(&plan);
+    let s = plan.forward_real(&[huge], &mut b);
+    let mut acc_buf = buf(&plan);
+    let mut acc = plan.forward_i64(&[5, 6], &mut acc_buf);
+    acc.add_shifted(&s, 0, 0.0, Sign::Plus);
+    assert!(!acc.is_zero() && acc.reach() == 0 && acc.error_bound().is_infinite());
+    let mut out = [0.0f64; 4];
+    plan.invert_real(acc, &mut out);
+    assert!(out.iter().all(|v| v.is_nan()), "{out:?}");
 }
 
 // API-H3: `UnprovenSpectrum { len }` reports the band that was asked for, not the plan's length.
