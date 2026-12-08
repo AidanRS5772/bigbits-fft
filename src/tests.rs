@@ -6,7 +6,7 @@ use crate::dev::{
     FftSpectrum, SliceFftTwiddles, FFT_ODD_PARTS,
 };
 use crate::simd::{cap_lanes, max_nan, root_dd, round_ties_even, Complex};
-use crate::twiddles::CACHE_FETCHES;
+use crate::twiddles::{Tables, CACHE_FETCHES};
 use crate::{Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -590,6 +590,103 @@ fn test_lent_tables_leave_cache_alone() {
         fft::<FftForward>(&mut b, &cached, &t);
         assert_eq!(a, b, "lent vs cached forward mismatch at n={n}");
     }
+}
+
+// Every entry of `lent` against `cached`, bit for bit: each mismatch is pushed to `diffs` as
+// "`what` n=`n` `table`[`index`]: lent `bits` cached `bits`". Returns how many entries it compared.
+fn diff_tables(lent: &impl Tables, cached: &impl Tables, n: usize, what: &str, diffs: &mut Vec<String>) -> usize {
+    let mut compared = 0;
+    let mut diff = |table: &str, lent: &[Complex], cached: &[Complex]| {
+        compared += lent.len();
+        if cached.len() < lent.len() {
+            diffs.push(format!("{what} n={n} {table}: lent {} points, cached {}", lent.len(), cached.len()));
+            return;
+        }
+        for (i, (l, c)) in lent.iter().zip(cached).enumerate() {
+            let (l, c) = ((l.re.to_bits(), l.im.to_bits()), (c.re.to_bits(), c.im.to_bits()));
+            if l != c {
+                diffs.push(format!("{what} n={n} {table}[{i}]: lent {l:016x?} cached {c:016x?}"));
+            }
+        }
+    };
+    let (outer, _) = crate::twiddles::stages(n);
+    for (radix, len, _) in outer.into_iter().filter(|&(radix, _, _)| radix != 0) {
+        diff(&format!("stage({radix}, {len})"), lent.stage(radix, len), cached.stage(radix, len));
+    }
+    diff("top_rad2", lent.top_rad2(), cached.top_rad2());
+    // The cache keeps one growing `core_even` for every size; a size reads its own prefix of it.
+    diff("core_even", lent.core_even(), cached.core_even());
+    compared
+}
+
+// `(mismatches, entries compared)` over the sweep, in this order against the process cache.
+fn table_sweep_diffs() -> (Vec<String>, usize) {
+    use crate::twiddles::{dyn_product_tables, ProductLent};
+    let (mut diffs, mut compared) = (Vec::new(), 0);
+    let fft_tables = |n: usize, diffs: &mut Vec<String>| {
+        let cached = dyn_fft_table(n);
+        let mut buf = vec![Complex::new(f64::NAN, f64::NAN); crate::size::fft_table_points(n)];
+        diff_tables(&SliceFftTwiddles::build(n, &mut buf), &cached, n, "fft", diffs)
+    };
+    // Small sizes first, then sizes that grow the cache's `core_even` past them (even and odd
+    // `log2` cores, odd parts whose stages small sizes already cached), then the small ones again
+    // against the grown prefix.
+    let small = test_sizes(1 << 12, 0);
+    let large: &[usize] = if cfg!(debug_assertions) {
+        &[1 << 14, 3 << 14, 1 << 15, 45 << 11, 1 << 16, 27 << 13, 1 << 17]
+    } else {
+        &[1 << 14, 3 << 14, 1 << 15, 45 << 11, 1 << 16, 27 << 13, 1 << 17, 7 << 16, 1 << 19, 1 << 20, 5 << 18, 1 << 21]
+    };
+    for &n in small.iter().chain(large).chain(&small) {
+        compared += fft_tables(n, &mut diffs);
+    }
+    // `Product`'s cached tables (`Product::new`) against `ProductLent` (`Product::new_in`), the same
+    // order: half-length transforms `m = 2 * o * 2^a`.
+    let product_m: Vec<usize> = test_sizes(1 << 12, 1).into_iter().chain([1 << 15, 3 << 14, 45 << 11, 1 << 17]).collect();
+    for &m in product_m.iter().chain(&test_sizes(1 << 12, 1)) {
+        let (cached, recombine) = dyn_product_tables(m);
+        let mut words = vec![0u64; crate::size::product_table_words(2 * m).unwrap()];
+        let lent = ProductLent::build(2 * m, &mut words);
+        compared += diff_tables(&lent.complex, &cached, m, "product", &mut diffs) + lent.recombine.len();
+        for (i, (l, c)) in lent.recombine.iter().zip(recombine.iter()).enumerate() {
+            let (l, c) = ((l.re.to_bits(), l.im.to_bits()), (c.re.to_bits(), c.im.to_bits()));
+            if l != c {
+                diffs.push(format!("product m={m} recombine[{i}]: lent {l:016x?} cached {c:016x?}"));
+            }
+        }
+        if lent.recombine.len() != recombine.len() {
+            diffs.push(format!("product m={m} recombine: lent {} points, cached {}", lent.recombine.len(), recombine.len()));
+        }
+    }
+    (diffs, compared)
+}
+
+// The process cache shares tables between sizes: one `core_even` grown by whichever sizes come
+// first, each built by its own size's root oracle, and stage/`top_rad2`/recombine tables built by
+// the first size that needs them. Lent tables are built for one size alone (and an odd-`log2`
+// core's `core_even` from its `top_rad2`). Both must hold the same bits. The sweep runs in a fresh
+// process, so its order (small, large, small again) is the cache's; where no process can be
+// spawned (WASI) it runs here on whatever the cache holds.
+#[test]
+fn test_cached_tables_match_lent_bit_for_bit() {
+    const CHILD: &str = "BIGBITS_FFT_FRESH_CACHE";
+    const NAME: &str = "tests::test_cached_tables_match_lent_bit_for_bit";
+    if std::env::var_os(CHILD).is_none() {
+        let spawned = std::env::current_exe().and_then(|exe| {
+            let args = ["--exact", NAME, "--include-ignored", "--test-threads=1", "--nocapture"];
+            std::process::Command::new(exe).args(args).env(CHILD, "1").output()
+        });
+        if let Ok(out) = spawned {
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "fresh-cache sweep failed:\n{log}");
+            return;
+        }
+    }
+    let (diffs, compared) = table_sweep_diffs();
+    println!("cached vs lent tables: {compared} entries compared, {} differ", diffs.len());
+    assert!(compared > 1 << 17, "the sweep compared only {compared} entries");
+    let shown = diffs.iter().take(40).cloned().collect::<Vec<_>>().join("\n");
+    assert!(diffs.is_empty(), "{} cached entries differ from lent tables:\n{shown}", diffs.len());
 }
 
 fn assert_tables_aligned(tw: &impl crate::twiddles::Tables, n: usize, what: &str) {
