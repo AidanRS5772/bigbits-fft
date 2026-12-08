@@ -1848,6 +1848,9 @@ macro_rules! impl_avx2_lanes {
                 let bias_b = _mm256_set1_epi64x(1i64 << 19);
                 let bias_hi = _mm256_set1_epi64x((1i64 << 3) | (1i64 << 19) | (1i64 << 35));
 
+                #[repr(C, align(32))]
+                struct Words<T>([T; 4]);
+                let (mut los, mut his) = (Words([0u64; 4]), Words([0i64; 4]));
                 let mut c = *carry;
                 let mut k = 0;
                 let sign = _mm256_set1_pd(-0.0);
@@ -1889,13 +1892,19 @@ macro_rules! impl_avx2_lanes {
                         bias_hi,
                     );
 
-                    let (lo01, lo23) = (_mm256_castsi256_si128(lo_v), _mm256_extracti128_si256::<1>(lo_v));
-                    let (hi01, hi23) = (_mm256_castsi256_si128(hi_v), _mm256_extracti128_si256::<1>(hi_v));
+                    // Two vector stores and eight scalar loads (forwarded from the stores) feed the
+                    // carry chain: load ports, not the `vextracti128` / `vpextrq` shuffles on p0/p5
+                    // the transpose above already crowds (PERF2-L1). The loads are volatile, or LLVM
+                    // folds them back into those extracts.
+                    _mm256_store_si256(los.0.as_mut_ptr() as *mut __m256i, lo_v);
+                    _mm256_store_si256(his.0.as_mut_ptr() as *mut __m256i, hi_v);
+                    let (lp, hp) = (los.0.as_ptr(), his.0.as_ptr());
+                    let word = |i: usize| (lp.add(i).read_volatile(), hp.add(i).read_volatile());
                     let dst = out.add(k);
-                    *dst = carry_limb((_mm_cvtsi128_si64(lo01) as u64, _mm_cvtsi128_si64(hi01)), &mut c);
-                    *dst.add(1) = carry_limb((_mm_extract_epi64::<1>(lo01) as u64, _mm_extract_epi64::<1>(hi01)), &mut c);
-                    *dst.add(2) = carry_limb((_mm_cvtsi128_si64(lo23) as u64, _mm_cvtsi128_si64(hi23)), &mut c);
-                    *dst.add(3) = carry_limb((_mm_extract_epi64::<1>(lo23) as u64, _mm_extract_epi64::<1>(hi23)), &mut c);
+                    *dst = carry_limb(word(0), &mut c);
+                    *dst.add(1) = carry_limb(word(1), &mut c);
+                    *dst.add(2) = carry_limb(word(2), &mut c);
+                    *dst.add(3) = carry_limb(word(3), &mut c);
                     k += 4;
                 }
                 *carry = c;
