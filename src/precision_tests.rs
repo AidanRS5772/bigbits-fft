@@ -888,9 +888,9 @@ fn test_recombination_stays_within_mu() {
                 each_backend(|_, on| {
                     let mut got = za.clone();
                     if sqr {
-                        recombine::<true>(&mut got, &[], lent.recombine, roots);
+                        recombine::<true>(&mut got, &[], lent.recombine, &roots);
                     } else {
-                        recombine::<false>(&mut got, &zb, lent.recombine, roots);
+                        recombine::<false>(&mut got, &zb, lent.recombine, &roots);
                     }
                     let ratio = got.iter().zip(&want).map(|(&g, &w)| dc_dist(g, w)).sum::<f64>() / allowed;
                     assert!(ratio <= 1.0, "recombination at m={m} (sqr {sqr}, {on}): {ratio} of 8 mu |Za| |Zb|");
