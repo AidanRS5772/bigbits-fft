@@ -5,7 +5,7 @@ use super::size::{
     complex_scratch_points, fft_table_points, find_fft_size, plan_shape, FftError, Shape, COMPLEX_SCRATCH_LINE,
     COMPLEX_TABLE_LINE,
 };
-use super::transform::transform;
+use super::transform::{core_2, pow2_zp_cutoff, transform, transform_with_tables, StageTables};
 use super::twiddles::{with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
 use super::Tuning;
 
@@ -39,11 +39,13 @@ unsafe fn pointwise_on<V: Lanes, const SQR: bool>(a: &mut [Complex], b: &[Comple
 
 by_arch!(fn pointwise_run<const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) => pointwise_on);
 
+// Copy `src` into `dst` and zero `dst[src.len()..zero_to]` (the points a zero-padded forward
+// transform still reads; it reads none at or past its cutoff).
 #[inline(always)]
-fn load_complex_padded(src: &[Complex], dst: &mut [Complex]) {
-    debug_assert!(src.len() <= dst.len());
+fn load_complex_padded(src: &[Complex], dst: &mut [Complex], zero_to: usize) {
+    debug_assert!(src.len() <= zero_to && zero_to <= dst.len());
     dst[..src.len()].copy_from_slice(src);
-    dst[src.len()..].fill(Complex::ZERO);
+    dst[src.len()..zero_to].fill(Complex::ZERO);
 }
 
 /// Low-level cyclic complex convolution of `a` and `b` at `res.len()` points (for `dev`).
@@ -63,6 +65,9 @@ pub fn fft_sqr_convolution(a: &[Complex], res: &mut [Complex], tw: &impl FftTwid
     convolve_raw(a, None, res, tw, &mut [], tuning);
 }
 
+// Cyclic convolution at `res.len()` points. An operand no longer than the forward transform's
+// zero-padding cutoff runs the zero-padded top pass (as `Product` and `SpectrumPlan` do), so only
+// `cutoff` points are loaded or zeroed and the top pass reads none of the known zeros past them.
 fn convolve_raw(
     a: &[Complex],
     b: Option<&[Complex]>,
@@ -75,14 +80,34 @@ fn convolve_raw(
     if n == 0 {
         return;
     }
-    load_complex_padded(a, res);
-    transform::<FftForward>(res, tw, tuning);
+    // A transform of one point is the identity (`pow2_zp_cutoff(1) == 0`), and its `tw` need hold
+    // no tables.
+    let pow2 = n.is_power_of_two();
+    let cutoff = if pow2 { pow2_zp_cutoff(n) } else { StageTables::of(n, tw).zp_cutoff() };
+    // Each branch passes `zp` as a constant: one transform call taking it at run time inlines a
+    // single network with both top passes behind the flag, and that measured 7% slower on cyclic
+    // 1024-point convolutions (NEON). Branching on `pow2`, not on an `Option` of the stage tables
+    // `cutoff` read, measured 6% faster on linear 1024-point ones, so the non-power-of-two
+    // zero-padded path fetches its tables again.
+    let forward = |src: &[Complex], dst: &mut [Complex]| {
+        if cutoff > 0 && src.len() <= cutoff {
+            load_complex_padded(src, dst, cutoff);
+            if pow2 {
+                core_2::<FftForward>(dst, tw.top_rad2(), tw.core_even(), tuning, true);
+            } else {
+                transform_with_tables::<FftForward>(dst, &StageTables::of(n, tw), tuning, true);
+            }
+        } else {
+            load_complex_padded(src, dst, n);
+            transform::<FftForward>(dst, tw, tuning);
+        }
+    };
+    forward(a, res);
     match b {
         Some(b) => {
             debug_assert!(scratch.len() >= n);
             let s = &mut scratch[..n];
-            load_complex_padded(b, s);
-            transform::<FftForward>(s, tw, tuning);
+            forward(b, s);
             pointwise_run::<false>(res, s, 1.0 / n as f64);
         }
         None => pointwise_run::<true>(res, &[], 1.0 / n as f64),
@@ -92,6 +117,10 @@ fn convolve_raw(
 
 /// A linear or cyclic convolution of two [`Complex`] sequences (or of one with itself) via
 /// double-precision FFTs.
+///
+/// The [`Shape`] picks the kind: [`Shape::Linear`] (`a + b - 1` coefficients), [`Shape::Span`]
+/// (`len` coefficients; an alias of `Linear { a: len, b: 1 }`, planned and run the same way), or
+/// [`Shape::Cyclic`] (`n` coefficients, wrapping modulo `n`).
 ///
 /// ```
 /// use bigbits_fft::{Complex, Convolution, Shape, Tuning};
@@ -111,7 +140,7 @@ fn convolve_raw(
 #[derive(Clone, Copy, Debug)]
 pub struct Convolution<'t> {
     shape: Shape,
-    // Transform length `n`, or `0` for an empty linear shape.
+    // Transform length `n`, or `0` for an empty linear or span shape.
     size: usize,
     len: usize,
     lent: Option<SliceFftTwiddles<'t>>,
@@ -142,14 +171,16 @@ impl Convolution<'static> {
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the linear upper bound on [`table_len`](Self::table_len):
     /// `TABLE_SLOPE * N + TABLE_EXTRA` `Complex` entries hold tables for operands of at most `N`
     /// points each (or `2 N` cyclic points). The slope is even: `TABLE_SLOPE * L / 2 + TABLE_EXTRA`
-    /// for `L = a + b` (linear) or `L = n` (cyclic). Proved at compile time.
+    /// for `L = a + b` (linear; `L = len + 1` for `Span { len }`, its alias `Linear { a: len, b: 1 }`)
+    /// or `L = n` (cyclic). Proved at compile time.
     pub const TABLE_SLOPE: usize = 2 * COMPLEX_TABLE_LINE.0;
     /// See [`TABLE_SLOPE`](Self::TABLE_SLOPE).
     pub const TABLE_EXTRA: usize = COMPLEX_TABLE_LINE.1;
 
     /// With [`SCRATCH_EXTRA`](Self::SCRATCH_EXTRA), the linear upper bound on [`scratch_len`](Self::scratch_len):
     /// `SCRATCH_SLOPE * N + SCRATCH_EXTRA` `Complex` entries hold scratch for operands of at most
-    /// `N` points each (or `2 N` cyclic points). Proved at compile time.
+    /// `N` points each (or `2 N` cyclic points; `Span { len }` counts as `Linear { a: len, b: 1 }`).
+    /// Proved at compile time.
     pub const SCRATCH_SLOPE: usize = 2 * COMPLEX_SCRATCH_LINE.0;
     /// See [`SCRATCH_SLOPE`](Self::SCRATCH_SLOPE).
     pub const SCRATCH_EXTRA: usize = COMPLEX_SCRATCH_LINE.1;
@@ -170,12 +201,14 @@ impl<'t> Convolution<'t> {
         self.shape
     }
 
-    /// Number of output coefficients produced (`a + b - 1` for linear, `n` for cyclic).
+    /// Number of output coefficients produced (`a + b - 1` for `Linear { a, b }`, `len` for
+    /// `Span { len }`, `n` for `Cyclic { n }`).
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Whether the plan produces no coefficients (an empty linear shape).
+    /// Whether the plan produces no coefficients (a `Linear` shape with an empty side, or
+    /// `Span { len: 0 }`).
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -187,7 +220,7 @@ impl<'t> Convolution<'t> {
     }
 
     /// Whether this plan convolves sequences of `x` and `y` points: for cyclic shapes, `x <= n && y <= n`;
-    /// for linear shapes, empty sequences or any pair with `x + y - 1 <= self.len()`.
+    /// for linear and span shapes, empty sequences or any pair with `x + y - 1 <= self.len()`.
     pub fn takes(&self, x: usize, y: usize) -> bool {
         match self.shape {
             Shape::Linear { .. } | Shape::Span { .. } => x == 0 || y == 0 || x.saturating_add(y) - 1 <= self.len,
@@ -196,14 +229,22 @@ impl<'t> Convolution<'t> {
     }
 
     /// Convolve `x` and `y` into `out` (length [`len`](Self::len)), using `scratch` (at least
-    /// [`scratch_len`](Self::scratch_len); neither needs to be zeroed).
+    /// [`scratch_len`](Self::scratch_len); neither needs to be zeroed). A linear or span plan given
+    /// shorter sequences writes exact zeros to `out[x.len() + y.len() - 1..]` (all of `out` when
+    /// either is empty). Panics unless [`takes`](Self::takes)`(x.len(), y.len())`, `out` has `len()`
+    /// entries and `scratch` at least `scratch_len()`.
     pub fn mul(&self, x: &[Complex], y: &[Complex], out: &mut [Complex], scratch: &mut [Complex]) {
         assert!(self.takes(x.len(), y.len()), "a convolution of {:?} does not take sequences of {} and {}", self.shape, x.len(), y.len());
         self.run(x, Some(y), out, scratch);
     }
 
-    /// Convolve `x` with itself into `out` (length [`len`](Self::len)), using `scratch` (at least
-    /// [`scratch_len`](Self::scratch_len); a square touches only the transform size of it).
+    /// Convolve `x` with itself into `out` (length [`len`](Self::len)), using `scratch`: it must
+    /// hold at least [`scratch_len`](Self::scratch_len) entries, as for [`mul`](Self::mul), though a
+    /// square uses at most the transform size of them (none when `len()` is the transform size), and
+    /// neither needs to be zeroed. A linear or span plan writes exact zeros to
+    /// `out[2 * x.len() - 1..]` (all of `out` when `x` is empty). Panics unless
+    /// [`takes`](Self::takes)`(x.len(), x.len())`, `out` has `len()` entries and `scratch` at least
+    /// `scratch_len()`.
     pub fn sqr(&self, x: &[Complex], out: &mut [Complex], scratch: &mut [Complex]) {
         assert!(self.takes(x.len(), x.len()), "a convolution of {:?} does not take a square of {}", self.shape, x.len());
         self.run(x, None, out, scratch);
@@ -220,6 +261,13 @@ impl<'t> Convolution<'t> {
             return;
         }
         let n = self.size;
+        // The coefficients the convolution can make non-zero: all of a cyclic one, `x + y - 1` of a
+        // linear one (`takes` holds them within `len`); the rest are written as exact zeros.
+        let used = match self.shape {
+            Shape::Cyclic { .. } => self.len,
+            Shape::Linear { .. } | Shape::Span { .. } => x.len() + y.map_or(x.len(), <[Complex]>::len) - 1,
+        };
+        debug_assert!(used <= self.len && self.len <= n);
         let scratch = align_slice(scratch);
         with_tables!(self.lent, n, |tw| {
             if self.len == n {
@@ -227,8 +275,9 @@ impl<'t> Convolution<'t> {
             } else {
                 let (buf_a, rest) = scratch.split_at_mut(n);
                 convolve_raw(x, y, buf_a, tw, &mut rest[..n], &self.tuning);
-                out.copy_from_slice(&buf_a[..self.len]);
+                out[..used].copy_from_slice(&buf_a[..used]);
             }
         });
+        out[used..].fill(Complex::ZERO);
     }
 }
