@@ -119,7 +119,106 @@ pub(crate) const ANCHOR_BLOCK: usize = 64;
 struct RootOracle {
     n: usize,
     levels: usize,
-    digits: [[MaybeUninit<DdC>; ANCHOR_BLOCK]; ORACLE_LEVELS],
+    digits: [DigitRow; ORACLE_LEVELS],
+}
+
+// One oracle level's digits `g^d` (`d < 64`) split by part, so `V::N` digits load as one vector per part.
+struct DigitRow([[MaybeUninit<f64>; ANCHOR_BLOCK]; 4]);
+
+// `DigitRow` part order: `(re.hi, re.lo, im.hi, im.lo)`.
+type DdLanes<V> = ((V, V), (V, V));
+
+impl DigitRow {
+    #[inline(always)]
+    unsafe fn get(&self, d: usize) -> DdC {
+        let p = &self.0;
+        let part = |k: usize| p[k][d].assume_init();
+        DdC { re: Dd { hi: part(0), lo: part(1) }, im: Dd { hi: part(2), lo: part(3) } }
+    }
+
+    #[inline(always)]
+    unsafe fn set(&mut self, d: usize, z: DdC) {
+        let p = &mut self.0;
+        p[0][d].write(z.re.hi);
+        p[1][d].write(z.re.lo);
+        p[2][d].write(z.im.hi);
+        p[3][d].write(z.im.lo);
+    }
+
+    #[inline(always)]
+    unsafe fn load<V: Lanes>(&self, d: usize) -> DdLanes<V> {
+        let p = |k: usize| self.0[k].as_ptr().add(d) as *const f64;
+        ((V::load(p(0)), V::load(p(1))), (V::load(p(2)), V::load(p(3))))
+    }
+
+    #[inline(always)]
+    unsafe fn store<V: Lanes>(&mut self, d: usize, ((rh, rl), (ih, il)): DdLanes<V>) {
+        let p = &mut self.0;
+        rh.store(p[0].as_mut_ptr().add(d) as *mut f64);
+        rl.store(p[1].as_mut_ptr().add(d) as *mut f64);
+        ih.store(p[2].as_mut_ptr().add(d) as *mut f64);
+        il.store(p[3].as_mut_ptr().add(d) as *mut f64);
+    }
+}
+
+// `Dd::mul_on` lane for lane (`x * o`): the same IEEE operations and an exact `two_prod`, so each
+// lane holds the scalar product's bits on every backend.
+#[inline(always)]
+fn dd_mul_v<V: Lanes>((hi, lo): (V, V), o: Dd) -> (V, V) {
+    let (p, e) = V::two_prod(hi, V::splat(o.hi));
+    let t = e.vadd(hi.vmul(V::splat(o.lo)).vadd(lo.vmul(V::splat(o.hi))));
+    let s = p.vadd(t);
+    (s, t.vsub(s.vsub(p)))
+}
+
+// `Dd::add` lane for lane.
+#[inline(always)]
+fn dd_add_v<V: Lanes>((ah, al): (V, V), (bh, bl): (V, V)) -> (V, V) {
+    let (s, e) = two_sum_v(ah, bh);
+    let (t, f) = two_sum_v(al, bl);
+    let u = e.vadd(t);
+    let s1 = s.vadd(u);
+    let e1 = u.vsub(s1.vsub(s));
+    let w = e1.vadd(f);
+    let s2 = s1.vadd(w);
+    (s2, w.vsub(s2.vsub(s1)))
+}
+
+// `DdC::mul_on` lane for lane (`x * g`).
+#[inline(always)]
+fn ddc_mul_v<V: Lanes>((re, im): DdLanes<V>, g: DdC) -> DdLanes<V> {
+    let neg = |(h, l): (V, V)| (h.vneg(), l.vneg());
+    (
+        dd_add_v(dd_mul_v(re, g.re), neg(dd_mul_v(im, g.im))),
+        dd_add_v(dd_mul_v(re, g.im), dd_mul_v(im, g.re)),
+    )
+}
+
+// `row[d] = g^d` (`d < need`) by binary doubling, `V::N` products at a time: bit for bit
+// `fill_dd_powers_on(row, DdC::ONE, g)`.
+#[inline(always)]
+unsafe fn fill_digit_row_on<V: Lanes>(row: &mut DigitRow, need: usize, mut g: DdC) {
+    debug_assert!((1..=ANCHOR_BLOCK).contains(&need));
+    row.set(0, DdC::ONE);
+    let mut s = 1;
+    while s < need {
+        let lim = s.min(need - s);
+        let whole = lim - lim % V::N;
+        let mut i = 0;
+        while i < whole {
+            let z = ddc_mul_v::<V>(row.load::<V>(i), g);
+            row.store::<V>(s + i, z);
+            i += V::N;
+        }
+        while i < lim {
+            row.set(s + i, row.get(i).mul_on::<V>(g));
+            i += 1;
+        }
+        s *= 2;
+        if s < need {
+            g = g.mul_on::<V>(g);
+        }
+    }
 }
 
 // Fill `dst[k] = seed * g^k` (`k < dst.len()`) by binary doubling.
@@ -143,26 +242,20 @@ pub(crate) unsafe fn fill_dd_powers_on<V: Lanes>(dst: &mut [MaybeUninit<DdC>], s
 }
 
 #[inline(always)]
-unsafe fn fill_oracle_digits_on<V: Lanes>(
-    n: usize,
-    levels: usize,
-    digits: &mut [[MaybeUninit<DdC>; ANCHOR_BLOCK]; ORACLE_LEVELS],
-) {
+unsafe fn fill_oracle_digits_on<V: Lanes>(n: usize, levels: usize, digits: &mut [DigitRow; ORACLE_LEVELS]) {
     let mut weight = 1usize;
     for row in digits.iter_mut().take(levels) {
         let need = n.div_ceil(weight).min(ANCHOR_BLOCK);
         if need > 1 {
-            fill_dd_powers_on::<V>(&mut row[..need], DdC::ONE, root_dd_on::<V>(weight, n));
+            fill_digit_row_on::<V>(row, need, root_dd_on::<V>(weight, n));
         } else {
-            row[0].write(DdC::ONE);
+            row.set(0, DdC::ONE);
         }
         weight = weight.saturating_mul(ANCHOR_BLOCK);
     }
 }
 
-by_arch!(
-    fn fill_oracle_digits<>(n: usize, levels: usize, digits: &mut [[MaybeUninit<DdC>; ANCHOR_BLOCK]; ORACLE_LEVELS]) => fill_oracle_digits_on
-);
+by_arch!(fn fill_oracle_digits<>(n: usize, levels: usize, digits: &mut [DigitRow; ORACLE_LEVELS]) => fill_oracle_digits_on);
 
 impl RootOracle {
     fn init(slot: &mut MaybeUninit<Self>, n: usize) -> &Self {
@@ -193,7 +286,7 @@ impl RootOracle {
             let d = idx % ANCHOR_BLOCK;
             idx /= ANCHOR_BLOCK;
             if d != 0 {
-                let rd = row[d].assume_init();
+                let rd = row.get(d);
                 acc = Some(match acc {
                     None => rd,
                     Some(a) => a.mul_on::<V>(rd),
@@ -435,6 +528,44 @@ const fn core_split(core: usize) -> (bool, usize) {
     (odd_log, if odd_log { core / 2 } else { core })
 }
 
+// `dst[j] = -i * src[j]` (`j < len`; the ranges are disjoint).
+#[inline(always)]
+unsafe fn rotate_on<V: Lanes>(src: *const Complex, dst: *mut Complex, len: usize) {
+    let whole = len - len % V::N;
+    let mut j = 0;
+    while j < whole {
+        let (re, im) = V::load_complex(src.add(j));
+        V::store_complex(dst.add(j), im, re.vneg());
+        j += V::N;
+    }
+    while j < len {
+        *dst.add(j) = rot_neg_i(*src.add(j));
+        j += 1;
+    }
+}
+
+// The second octant of a first quadrant `dst[0..q]` (`q` even, `dst[..q/2]` filled): `w^(q/2)` and
+// `w^(q/2 + j) = -conj(i * w^(q/2 - j))`, i.e. `(-im, -re)` of the mirrored entry.
+#[inline(always)]
+unsafe fn reflect_octant_on<V: Lanes>(dst: &mut [Complex]) {
+    let gen = dst.len() / 2;
+    debug_assert!(dst.len() == 2 * gen && gen >= 1);
+    let dp = dst.as_mut_ptr();
+    *dp.add(gen) = Complex { re: FRAC_1_SQRT_2, im: -FRAC_1_SQRT_2 };
+    // Reads `dst[gen - j - l]` (`>= 1`) as it writes `dst[gen + j + l]` (`l < V::N`).
+    let mut j = 1;
+    while j + V::N <= gen {
+        let (re, im) = V::load_complex_rev(dp.add(gen - j));
+        V::store_complex(dp.add(gen + j), im.vneg(), re.vneg());
+        j += V::N;
+    }
+    while j < gen {
+        let z = *dp.add(gen - j);
+        *dp.add(gen + j) = Complex { re: -z.im, im: -z.re };
+        j += 1;
+    }
+}
+
 // Fill first quadrant `dst[0..q]` with `w_{4q}^0 .. w_{4q}^{q-1}` using octant reflection when `q` is even.
 #[inline(always)]
 unsafe fn fill_quadrant_on<V: Lanes>(oracle: &RootOracle, order: usize, dst: &mut [Complex]) {
@@ -444,30 +575,50 @@ unsafe fn fill_quadrant_on<V: Lanes>(oracle: &RootOracle, order: usize, dst: &mu
     let gen = if even { q / 2 } else { q };
     fill_roots_on::<V>(oracle, order, 1, &mut dst[..gen]);
     if even {
-        let dp = dst.as_mut_ptr();
-        *dp.add(gen) = Complex { re: FRAC_1_SQRT_2, im: -FRAC_1_SQRT_2 };
-        let mut j = 1;
-        while j < gen {
-            let z = *dp.add(gen - j);
-            *dp.add(gen + j) = Complex { re: -z.im, im: -z.re };
-            j += 1;
-        }
+        reflect_octant_on::<V>(dst);
     }
 }
 
-// Fill outer stage `(radix, len)` using first-quadrant rotation when `4 | len`.
+// Fill outer stage `(radix, len)`: each leg from the oracle, or (`4 | len`) the first quadrant from
+// it and every leg from that quadrant (`stage_legs`). One `fill_roots_on` call site keeps the
+// function small (PERF-H2).
 #[inline(always)]
 unsafe fn fill_stage_on<V: Lanes>(oracle: &RootOracle, radix: usize, len: usize, dst: &mut [Complex]) {
     let m = len / radix;
     debug_assert!(dst.len() == (radix - 1) * m);
-    if !len.is_multiple_of(4) {
-        for (k, leg) in dst.chunks_exact_mut(m).enumerate() {
-            fill_roots_on::<V>(oracle, len, k + 1, leg);
-        }
-        return;
-    }
+    let quarter = len.is_multiple_of(4);
     let q = len / 4;
-    fill_quadrant_on::<V>(oracle, len, &mut dst[..q]);
+    let (jobs, gen) = match (quarter, q.is_multiple_of(2)) {
+        (false, _) => (radix - 1, m),
+        (true, true) => (1, q / 2),
+        (true, false) => (1, q),
+    };
+    let mut k = 0;
+    while k < jobs {
+        fill_roots_on::<V>(oracle, len, k + 1, &mut dst[k * m..k * m + gen]);
+        k += 1;
+    }
+    if quarter {
+        if gen < q {
+            reflect_octant_on::<V>(&mut dst[..q]);
+        }
+        stage_legs(radix, len, dst);
+    }
+}
+
+by_arch!(fn fill_stage<>(oracle: &RootOracle, radix: usize, len: usize, dst: &mut [Complex]) => fill_stage_on);
+
+// Every leg `k` (`w_len^(k j)`, `j < m = len / radix`) of an outer stage with `4 | len` from its
+// first quadrant `dst[0..q]` (`q = len / 4`): strided copies, quarter turns and sign flips.
+#[inline(always)]
+unsafe fn stage_legs_on<V: Lanes>(radix: usize, len: usize, dst: &mut [Complex]) {
+    let (m, q) = (len / radix, len / 4);
+    // The safe `stage_legs` wrapper writes through raw pointers: real asserts (O(1) per stage).
+    assert!(
+        matches!(radix, 3 | 5 | 7) && len > 0 && len.is_multiple_of(4 * radix) && dst.len() >= (radix - 1) * m,
+        "radix-{radix} stage of {len} points lent {}",
+        dst.len()
+    );
     let dp = dst.as_mut_ptr();
     // Legs `k = radix - 1 ..= 3` live at `(k - 1) * m >= 2m > 7m/4 >= q`, disjoint from `dst[0..q]`.
     let mut k = radix - 1;
@@ -507,24 +658,19 @@ unsafe fn fill_stage_on<V: Lanes>(oracle: &RootOracle, radix: usize, len: usize,
         rem = rem.wrapping_add(q);
         quad -= 1;
     }
+    // Leg 1 past the first quadrant: `w^(q + j) = -i * w^j`.
     if m > q {
-        let tail = m - q;
-        let mut j = 0;
-        while j < tail {
-            let z = *dp.add(j);
-            *dp.add(q + j) = Complex { re: z.im, im: -z.re };
-            j += 1;
-        }
+        rotate_on::<V>(dp, dp.add(q), m - q);
     }
 }
 
-by_arch!(fn fill_stage<>(oracle: &RootOracle, radix: usize, len: usize, dst: &mut [Complex]) => fill_stage_on);
+by_arch!(#[inline(never)] fn stage_legs<>(radix: usize, len: usize, dst: &mut [Complex]) => stage_legs_on);
 
 // Fill top radix-2 layer (`w_{core}^0 .. w_{core}^{core/2 - 1}`) using octant + quadrant symmetry.
 #[inline(always)]
 unsafe fn fill_top_rad2_on<V: Lanes>(oracle: &RootOracle, core: usize, dst: &mut [Complex]) {
     let h = core / 2;
-    debug_assert!(core >= 2 && core.is_power_of_two() && dst.len() == h);
+    assert!(core >= 2 && core.is_power_of_two() && dst.len() == h, "top radix-2 layer of {core} lent {}", dst.len());
     if h == 1 {
         dst[0] = Complex::ONE;
         return;
@@ -532,60 +678,105 @@ unsafe fn fill_top_rad2_on<V: Lanes>(oracle: &RootOracle, core: usize, dst: &mut
     let q = h / 2;
     fill_quadrant_on::<V>(oracle, core, &mut dst[..q]);
     let dp = dst.as_mut_ptr();
-    let mut j = 0;
-    while j < q {
-        let z = *dp.add(j);
-        *dp.add(q + j) = Complex { re: z.im, im: -z.re };
-        j += 1;
-    }
+    rotate_on::<V>(dp, dp.add(q), q);
 }
 
 by_arch!(fn fill_top_rad2<>(oracle: &RootOracle, core: usize, dst: &mut [Complex]) => fill_top_rad2_on);
 
-// Derive `w2, w3` and subsampled lower radix-4 levels from `q_top` (whose `w1` is populated) down to `have_size`.
-fn finish_core_even_down(have_size: usize, q_top: usize, dst: &mut [Complex]) {
-    let mut q = q_top;
-    loop {
-        let (w1, rest) = dst[q - 4..4 * q - 4].split_at_mut(q);
-        let (w2, w3) = rest.split_at_mut(q);
-        let (h, p1, p2, p3) = (q / 2, w1.as_ptr(), w2.as_mut_ptr(), w3.as_mut_ptr());
-        unsafe {
-            let mut j = 0;
-            while j < h {
-                let z = *p1.add(2 * j);
-                *p2.add(j) = z;
-                *p2.add(h + j) = Complex { re: z.im, im: -z.re };
-                j += 1;
-            }
-            let (s1, s2) = (q.div_ceil(3), (2 * q).div_ceil(3));
-            let mut j = 0;
-            while j < s1 {
-                *p3.add(j) = *p1.add(3 * j);
-                j += 1;
-            }
-            while j < s2 {
-                let z = *p1.add(3 * j - q);
-                *p3.add(j) = Complex { re: z.im, im: -z.re };
-                j += 1;
-            }
-            while j < q {
-                let z = *p1.add(3 * j - 2 * q);
-                *p3.add(j) = Complex { re: -z.re, im: -z.im };
-                j += 1;
-            }
+#[inline(always)]
+fn rot_neg_i(z: Complex) -> Complex {
+    Complex { re: z.im, im: -z.re }
+}
+
+#[inline(always)]
+fn negated(z: Complex) -> Complex {
+    Complex { re: -z.re, im: -z.im }
+}
+
+// One radix-4 core layer of quarter size `q` (`q = 4^k`, so `q % 3 == 1` and `q % 12 == 4`) from its
+// `w1 = w^j` (`w = w_{4q}`, `j < q`): `w2[j] = w^(2j)`, `w3[j] = w^(3j)` and, unless `prev` is null,
+// the next layer's `w1[j] = w^(4j)`. One pass over `w1`, each entry read once: `w1[i]` is `w2[i/2]`
+// and `-i * w1[i] = w2[q/2 + i/2]` (even `i`); by `i % 3` it is `w3[i/3]` (0), `-i * w1[i] =
+// w3[(i + q)/3]` (2) or `-w1[i] = w3[(i + 2q)/3]` (1); and `prev[i/4]` (`4 | i`). Copies and sign
+// flips only, so the bits are the old three-pass derivation's.
+#[inline(always)]
+unsafe fn derive_core_layer(q: usize, w1: *const Complex, w2: *mut Complex, w3: *mut Complex, prev: *mut Complex) {
+    debug_assert!(q >= 4 && q % 12 == 4);
+    let (h, blocks) = (q / 2, q / 12);
+    let (rot_at, neg_at) = (w3.add(q.div_ceil(3)), w3.add((2 * q).div_ceil(3)));
+    let mut b = 0;
+    while b < blocks {
+        let src = w1.add(12 * b);
+        let z = |k: usize| *src.add(k);
+        let (lo2, hi2) = (w2.add(6 * b), w2.add(h + 6 * b));
+        let mut c = 0;
+        while c < 6 {
+            let v = z(2 * c);
+            *lo2.add(c) = v;
+            *hi2.add(c) = rot_neg_i(v);
+            c += 1;
         }
-        if q <= have_size {
-            break;
+        let (d0, d1, d2) = (w3.add(4 * b), rot_at.add(4 * b), neg_at.add(4 * b));
+        let mut c = 0;
+        while c < 4 {
+            *d0.add(c) = z(3 * c);
+            *d1.add(c) = rot_neg_i(z(3 * c + 2));
+            *d2.add(c) = negated(z(3 * c + 1));
+            c += 1;
         }
-        let prev = q / 4;
-        let (lo, hi) = dst.split_at_mut(q - 4);
-        let w1_hi = &hi[..q];
-        for (j, slot) in lo[prev - 4..2 * prev - 4].iter_mut().enumerate() {
-            *slot = w1_hi[4 * j];
+        if !prev.is_null() {
+            let p = prev.add(3 * b);
+            *p = z(0);
+            *p.add(1) = z(4);
+            *p.add(2) = z(8);
         }
-        q = prev;
+        b += 1;
+    }
+    // The last four entries `i = q - 4 .. q` (`q - 4 = 12 * blocks`).
+    let mut i = 12 * blocks;
+    while i < q {
+        let v = *w1.add(i);
+        if i % 2 == 0 {
+            *w2.add(i / 2) = v;
+            *w2.add(h + i / 2) = rot_neg_i(v);
+        }
+        match i % 3 {
+            0 => *w3.add(i / 3) = v,
+            2 => *w3.add((i + q) / 3) = rot_neg_i(v),
+            _ => *w3.add((i + 2 * q) / 3) = negated(v),
+        }
+        if i % 4 == 0 && !prev.is_null() {
+            *prev.add(i / 4) = v;
+        }
+        i += 1;
     }
 }
+
+// Derive `w2, w3` and subsampled lower radix-4 levels from `q_top` (whose `w1` is populated) down to
+// `have_size` (layers of size `<= have_size` are kept). The safe `finish_core_even_down` wrapper
+// writes through raw pointers, so its bounds are real asserts (O(1) per table).
+#[inline(always)]
+unsafe fn finish_core_even_down_on<V: Lanes>(have_size: usize, q_top: usize, dst: &mut [Complex]) {
+    assert!(
+        q_top >= 4 && q_top.is_power_of_two() && q_top.trailing_zeros().is_multiple_of(2) && have_size >= 4,
+        "even core from {q_top} down to {have_size}: not powers of four of at least 4"
+    );
+    assert!(dst.len() >= 4 * q_top - 4, "even core of {} points lent {}", 4 * q_top, dst.len());
+    let base = dst.as_mut_ptr();
+    let mut q = q_top;
+    loop {
+        let more = q > have_size;
+        let w1 = base.add(q - 4);
+        let prev = if more { base.add(q / 4 - 4) } else { core::ptr::null_mut() };
+        derive_core_layer(q, w1, w1.add(q), w1.add(2 * q), prev);
+        if !more {
+            break;
+        }
+        q /= 4;
+    }
+}
+
+by_arch!(fn finish_core_even_down<>(have_size: usize, q_top: usize, dst: &mut [Complex]) => finish_core_even_down_on);
 
 // Fill radix-4 core layers from `have_size` up to `target_size` (powers of 4 >= 4).
 #[inline(always)]
@@ -596,7 +787,7 @@ unsafe fn fill_core_even_on<V: Lanes>(oracle: &RootOracle, have_size: usize, tar
     }
     let q_top = target_size / 4;
     fill_quadrant_on::<V>(oracle, target_size, &mut dst[q_top - 4..2 * q_top - 4]);
-    finish_core_even_down(have_size, q_top, dst);
+    finish_core_even_down_on::<V>(have_size, q_top, dst);
 }
 
 by_arch!(fn fill_core_even<>(oracle: &RootOracle, have_size: usize, target_size: usize, dst: &mut [Complex]) => fill_core_even_on);
@@ -713,6 +904,10 @@ unsafe fn fill_recombine_tw_on<V: Lanes>(oracle: &RootOracle, m: usize, dst: &mu
 
 by_arch!(fn fill_recombine_tw<>(oracle: &RootOracle, m: usize, dst: &mut [Complex]) => fill_recombine_tw_on);
 
+// The generators as they were before PERF-H2, held bit for bit against the ones above.
+#[cfg(all(test, feature = "std"))]
+mod legacy;
+
 // --- Lent twiddle tables (zero allocation, `no_std` and `std` `*_in` constructors) ---
 
 /// Twiddle tables for one complex transform built in caller-lent memory: its `n - 1` roots, each
@@ -734,11 +929,17 @@ impl core::fmt::Debug for SliceFftTwiddles<'_> {
 impl<'t> SliceFftTwiddles<'t> {
     /// Build twiddle tables for a transform of `n` points inside `buf` (at least
     /// `Convolution::table_len` of a cyclic `n`: `n - 1` points and a few to align them; need not be
-    /// zeroed).
+    /// zeroed). Panics, before building anything, if `buf` is shorter or no transform has `n` points.
     pub fn build(n: usize, buf: &'t mut [Complex]) -> Self {
         if n <= 1 {
             return SliceFftTwiddles { tw: &[], outer: [(0, 0, 0); MAX_STAGES], top_rad2: (0, 0), core_even: (0, 0) };
         }
+        let need = fft_table_points(n);
+        assert!(buf.len() >= need, "a transform of {n} points takes {need} table points and was lent {}", buf.len());
+        assert!(
+            size_parts(n).is_some() && n as u64 <= super::size::ORACLE_MAX_SIZE,
+            "no table has {n} points"
+        );
         let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
         let oracle = RootOracle::init(&mut oracle_slot, n);
         Self::build_with(oracle, n, buf)
