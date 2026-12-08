@@ -24,7 +24,7 @@ fn bench_complex_fft(c: &mut Criterion) {
     let t = Tuning::default();
     let mut planner = FftPlanner::<f64>::new();
 
-    for n in [256usize, 1024, 4096, 12_288, 20_480, 28_672, 36_864, 65_536, 262_144] {
+    for n in [256usize, 1024, 4096, 12_288, 20_480, 25_600, 27_648, 28_672, 36_864, 65_536, 262_144] {
         let input = make_complex(n);
         let tw = dyn_fft_table(n);
         let mut buf = input.clone();

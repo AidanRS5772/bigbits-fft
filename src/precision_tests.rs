@@ -22,7 +22,7 @@ use crate::spectrum::{twist_factors_for_test, RunTwists};
 use crate::tests::{boundary, conv_by, schoolbook, test_sizes};
 use crate::transform::{
     bfly3_core, bfly4_core, bfly5_core, bfly7_core, core_2, frequency, pow2_zp_cutoff, transform_with_tables,
-    turned_bits, StageTables, COS_PI_8, R3_S1, R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3, ROOT16,
+    turned_bits, unfuse_pairs, StageTables, COS_PI_8, R3_S1, R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3, ROOT16,
     ROOT4, ROOT8, SIN_PI_8, SQRT1_2,
 };
 use crate::twiddles::{exact_roots, stages, FftBackward, FftDir, FftForward, ProductLent, SliceFftTwiddles, Tables};
@@ -829,6 +829,50 @@ fn test_zero_padded_forward_is_bit_identical() {
                 y.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>()
             };
             assert!(run(true) == run(false), "zero-padded forward differs at n={n} with {cap} lanes");
+        });
+    }
+}
+
+// The fused radix-9 pass (`pass_9`, odd parts 9, 27 and 45) is the two radix-3 passes it replaces,
+// bit for bit: forward (plain and zero-padded) and backward, on every backend (AVX2+FMA's
+// `pass_9_fast` included), over cores narrower than a vector (which run unfused) to inner legs past
+// `PASS9_MAX_H` (unfused again). Odd part 25 (unfused) checks the stage sequencing around the pairs.
+#[test]
+fn test_fused_outer_pairs_are_bit_identical() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let sizes: Vec<usize> = test_sizes(if RELEASE { 1 << 19 } else { 1 << 12 }, 0)
+        .into_iter()
+        .filter(|&n| [9, 25, 27, 45].contains(&(n >> n.trailing_zeros())))
+        .collect();
+    assert!(sizes.len() >= 16);
+    for n in sizes {
+        let mut buf = vec![Complex::ZERO; fft_table_points(n)];
+        let tw = SliceFftTwiddles::build(n, &mut buf);
+        let tables = StageTables::of(n, &tw);
+        let cutoff = tables.zp_cutoff();
+        let x: Vec<Complex> = (0..n)
+            .map(|_| Complex::new(rng.gen_range(-32768i32..32768) as f64, rng.gen_range(-32768i32..32768) as f64))
+            .collect();
+        let mut padded = x.clone();
+        padded[cutoff..].fill(Complex::ZERO);
+        let bits = |y: &[Complex]| y.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>();
+        each_backend(|cap, _| {
+            for leaf in [4, 30] {
+                let t = Tuning::default().with_leaf_log(leaf);
+                let run = |unfused: bool| {
+                    unfuse_pairs(unfused);
+                    let (mut f, mut z, mut b) = (x.clone(), padded.clone(), x.clone());
+                    transform_with_tables::<FftForward>(&mut f, &tables, &t, false);
+                    transform_with_tables::<FftForward>(&mut z, &tables, &t, true);
+                    transform_with_tables::<FftBackward>(&mut b, &tables, &t, false);
+                    unfuse_pairs(false);
+                    (bits(&f), bits(&z), bits(&b))
+                };
+                let (fused, apart) = (run(false), run(true));
+                assert!(fused.0 == apart.0, "fused forward differs at n={n} with {cap} lanes, leaf_log {leaf}");
+                assert!(fused.1 == apart.1, "fused zero-padded forward differs at n={n} with {cap} lanes, leaf_log {leaf}");
+                assert!(fused.2 == apart.2, "fused backward differs at n={n} with {cap} lanes, leaf_log {leaf}");
+            }
         });
     }
 }

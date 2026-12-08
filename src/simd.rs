@@ -784,6 +784,22 @@ pub(crate) trait Lanes: Copy {
     ) -> bool {
         false
     }
+    // Two fused radix-3 outer stages (`transform::pass_9`; inner leg `leg / 3` a whole number of
+    // vectors). A backend whose `pass_odd_fast` replaces `pass_3` must override this with that
+    // kernel's op graph, or its fused and unfused results would differ.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_9_fast<const ZP: bool>(
+        _buf: *mut Complex,
+        _total: usize,
+        _len: usize,
+        _leg: usize,
+        _tw: *const Complex,
+        _tw_in: *const Complex,
+        _inv: bool,
+    ) -> bool {
+        false
+    }
     #[inline(always)]
     unsafe fn scale_and_accumulate_4<const CHECK: bool>(
         _coefs: *const f64,
@@ -1890,6 +1906,119 @@ unsafe fn avx2_odd_loop<const R: usize, const ZP: bool, const PF: bool>(
     }
 }
 
+// One radix-3 butterfly of the fused radix-9 pass on two AoS points per register, in registers:
+// the op graph of `avx2_odd_step::<3, SAFE, ZP>` (twiddle `k` at `w + (k - 1) * stride` `f64`s), so
+// `pass_9_fast` is bit-identical to two `pass_odd_fast::<3>` passes.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_bfly3_aos<const SAFE: bool, const ZP: bool>(
+    x: &mut [core::arch::x86_64::__m256d; 3],
+    w: *const f64,
+    stride: usize,
+    inv: bool,
+) {
+    use super::transform::R3_S1;
+    use core::arch::x86_64::*;
+    let (w1, w2) = (w, w.add(stride));
+    let (t1, t2) = if ZP {
+        (x[1], x[1])
+    } else {
+        let (mut xa, mut xb) = (x[1], x[2]);
+        if inv {
+            xa = avx2_cmul_aos::<SAFE>(xa, w1, true);
+            xb = avx2_cmul_aos::<SAFE>(xb, w2, true);
+        }
+        (_mm256_add_pd(xa, xb), _mm256_sub_pd(xa, xb))
+    };
+    let y0 = _mm256_add_pd(x[0], t1);
+    let m1 = _mm256_fnmadd_pd(_mm256_set1_pd(0.5), t1, x[0]);
+    let m2 = _mm256_mul_pd(_mm256_permute_pd::<0x5>(t2), avx2_alt_sign(R3_S1, inv));
+    let (mut ya, mut yb) = (_mm256_add_pd(m1, m2), _mm256_sub_pd(m1, m2));
+    if !inv {
+        ya = avx2_cmul_aos::<SAFE>(ya, w1, false);
+        yb = avx2_cmul_aos::<SAFE>(yb, w2, false);
+    }
+    *x = [y0, ya, yb];
+}
+
+// The fused radix-9 pass (`transform::pass_9`) at `f64` offset `off`: 9 AoS registers, columns
+// (outer stage, `stride = 2 * leg`) then rows (inner stage, `inner = 2 * leg / 3`), rows first backward.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn avx2_pass9_step<const SAFE: bool, const ZP: bool>(
+    p: *mut f64,
+    (tw, tw_in): (*const f64, *const f64),
+    stride: usize,
+    inner: usize,
+    inv: bool,
+) {
+    use core::arch::x86_64::*;
+    let mut x = [[_mm256_setzero_pd(); 3]; 3];
+    for (b, row) in x.iter_mut().enumerate() {
+        if !ZP || b < 2 {
+            for (a, v) in row.iter_mut().enumerate() {
+                *v = _mm256_loadu_pd(p.add(b * stride + a * inner));
+            }
+        }
+    }
+    if inv {
+        for row in &mut x {
+            avx2_bfly3_aos::<SAFE, false>(row, tw_in, inner, inv);
+        }
+    }
+    for a in 0..3 {
+        let mut col = [x[0][a], x[1][a], x[2][a]];
+        avx2_bfly3_aos::<SAFE, ZP>(&mut col, tw.add(a * inner), stride, inv);
+        (x[0][a], x[1][a], x[2][a]) = (col[0], col[1], col[2]);
+    }
+    if !inv {
+        for row in &mut x {
+            avx2_bfly3_aos::<SAFE, false>(row, tw_in, inner, inv);
+        }
+    }
+    for (b, row) in x.iter().enumerate() {
+        for (a, v) in row.iter().enumerate() {
+            _mm256_storeu_pd(p.add(b * stride + a * inner), *v);
+        }
+    }
+}
+
+// `avx2_odd_loop`'s two steps per 64 bytes, for the fused radix-9 pass.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx2_pass9_loop<const ZP: bool>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    tw: *const Complex,
+    tw_in: *const Complex,
+    inv: bool,
+) {
+    let (stride, inner) = (2 * leg, 2 * (leg / 3));
+    let (tw_f, tw_in_f) = (tw as *const f64, tw_in as *const f64);
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block) as *mut f64;
+        let mut off = 0;
+        while off < inner {
+            let tws = |o: usize| (tw_f.add(o), tw_in_f.add(o));
+            avx2_pass9_step::<false, ZP>(base.add(off), tws(off), stride, inner, inv);
+            avx2_pass9_step::<true, ZP>(base.add(off + 4), tws(off + 4), stride, inner, inv);
+            off += 8;
+        }
+        if ZP {
+            break;
+        }
+        block += len;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 macro_rules! impl_avx2_lanes {
     ($name:ident $(, { $($extra:tt)* })?) => {
@@ -2361,6 +2490,21 @@ impl_avx2_lanes!(Avx2, {
         } else {
             avx2_odd_loop::<R, ZP, false>(buf, total, len, leg, tw, whole, inv, 0);
         }
+        true
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_9_fast<const ZP: bool>(
+        buf: *mut Complex,
+        total: usize,
+        len: usize,
+        leg: usize,
+        tw: *const Complex,
+        tw_in: *const Complex,
+        inv: bool,
+    ) -> bool {
+        debug_assert!((leg / 3).is_multiple_of(4) && (!ZP || (!inv && total == len)));
+        avx2_pass9_loop::<ZP>(buf, total, len, leg, tw, tw_in, inv);
         true
     }
 });
