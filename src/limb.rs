@@ -54,8 +54,14 @@ type Cached = (super::twiddles::DynFftTwiddles, &'static [Complex]);
 #[cfg(not(feature = "std"))]
 type Cached = core::convert::Infallible;
 
+// The tables a cached `plan` runs on: those its spectra hold, else (when they were all made by a lent
+// plan, which `same` accepts alongside) fetched now. `None` on a lent plan, which runs on its own.
+fn plan_tables(plan: &SpectrumPlan<'_>, held: Option<Cached>) -> Option<Cached> {
+    held.or_else(|| plan.fetch())
+}
+
 // Run `$body` with `$tw` (complex tables) and `$rec` (recombine roots) bound to `$plan`'s lent tables
-// or, on a cached plan, to the ones a spectrum holds (`$cached`).
+// or, on a cached plan, to the ones a spectrum holds (`$cached`, from `plan_tables`).
 macro_rules! on_tables {
     ($plan:expr, $cached:expr, |$tw:ident, $rec:ident| $body:expr) => {
         match (&$plan.lent, $cached) {
@@ -69,7 +75,7 @@ macro_rules! on_tables {
                 $body
             }
             #[allow(unreachable_patterns)]
-            _ => unreachable!("a spectrum of a cached plan holds its tables"),
+            _ => unreachable!("a cached plan runs on the tables `plan_tables` holds"),
         }
     };
 }
@@ -330,10 +336,12 @@ const fn lines(len: usize) -> (u128, u128) {
     )
 }
 
-// The lines, proved. A linear plan of `len` limbs takes a size `find_product_plan_for(len + 1, _)`
-// admits, whose tables are within `PRODUCT_TABLE_LINE` of `len + 1` limbs, which is the table line
-// exactly, and whose scratch `2 N + ALIGN_WORDS` within `PRODUCT_SCRATCH_LINE`, so its spectrum
-// `N + ALIGN_WORDS` within the spectrum line. A cyclic plan of every `m` is under both with `len = m`.
+// The lines, proved here (not in `size.rs`'s block, as the design had it), beside the plans they
+// bound, from the product lines `size.rs` proves. A linear plan of `len` limbs takes a size
+// `find_product_plan_for(len + 1, _)` admits, whose tables are within `PRODUCT_TABLE_LINE` of
+// `len + 1` limbs, which is the table line exactly, and whose scratch `2 N + ALIGN_WORDS` within
+// `PRODUCT_SCRATCH_LINE`, so its spectrum `N + ALIGN_WORDS` within the spectrum line. A cyclic plan
+// of every `m` is under both with `len = m`.
 const _: () = {
     let (table, scratch) = (PRODUCT_TABLE_LINE, PRODUCT_SCRATCH_LINE);
     assert!(SpectrumPlan::TABLE_SLOPE.is_multiple_of(2) && SpectrumPlan::SPECTRUM_SLOPE.is_multiple_of(2));
@@ -539,10 +547,12 @@ impl<'t> SpectrumPlan<'t> {
     /// 192-bit two's complement, so that `sum_j (lo[j] + mid[j] B + hi[j] B^2) B^j = V` exactly.
     ///
     /// On a linear plan `V` is that window of the product (or sum of products) `s` stands for, less
-    /// what spills out of the digits below `4 from` (under `2^34` units of `B^from`); a band to the
-    /// plan's top (`from + len = len()`) holds all of it from `from` on, so [`invert`](Self::invert)
-    /// of [`len`](Self::len) limbs gives the whole value. On a cyclic plan the window is of its
-    /// residue's digits modulo `B^m - 1`.
+    /// what spills out of the digits below `4 from` (under `2^34` units of `B^from`).
+    /// [`invert`](Self::invert) of [`len`](Self::len) limbs gives the whole value. With `from > 0`
+    /// a band to the plan's top (`from + len = len()`) holds all of it from `from` on only when no
+    /// term of `s` reaches past digit `4 (len() + 1)`: the band rule lets one reach to
+    /// `4 (from + len() + 1)`, and its digits past the window are not in `V` (what wraps lands
+    /// below `4 from`). On a cyclic plan the window is of its residue's digits modulo `B^m - 1`.
     ///
     /// # Errors
     ///
@@ -555,8 +565,8 @@ impl<'t> SpectrumPlan<'t> {
     ///
     /// If `lo`, `mid` and `hi` differ in length; if `s` is another plan's, or an operand's bare
     /// forward transform (multiply it first); if `from + lo.len()` is past [`len`](Self::len); or,
-    /// on a linear plan, if a term of `s` reaches past digit `4 (from + len + 1)`, where what wraps
-    /// would land in the band.
+    /// on a linear plan, if a term of `s` reaches past digit `4 (from + len() + 1)` (the plan's
+    /// [`len`](Self::len)), where what wraps would land in the band.
     pub fn invert_band(&self, s: Spectrum<'_>, from: usize, lo: &mut [u64], mid: &mut [u64], hi: &mut [u64]) -> Result<(), FftError> {
         let len = lo.len();
         assert!(mid.len() == len && hi.len() == len, "a band's limbs differ in length: {}, {}, {}", len, mid.len(), hi.len());
@@ -618,8 +628,8 @@ impl<'t> SpectrumPlan<'t> {
     ///
     /// If `s` is another plan's, or an operand's bare forward transform (multiply it first); if
     /// `from + out.len()` is past [`len`](Self::len) `+ 1` (past `len` on a cyclic plan); or, on a
-    /// linear plan, if a term of `s` reaches past digit `4 (from + len + 1)`, where what wraps
-    /// would land in the band.
+    /// linear plan, if a term of `s` reaches past digit `4 (from + len() + 1)` (the plan's
+    /// [`len`](Self::len)), where what wraps would land in the band.
     pub fn invert_carried(&self, s: Spectrum<'_>, from: usize, out: &mut [u64]) -> Result<i64, FftError> {
         let len = out.len();
         let end = from.saturating_add(len);
@@ -646,8 +656,8 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     // The asserts every inversion makes after its plan and range checks (`bigbits-ntt`'s): on a
-    // linear plan no term of `s` reaches digit `4 (from + len + 1)`, so what wraps lands below the
-    // band; and `s` is not a bare forward.
+    // linear plan no term of `s` reaches past digit `4 (from + len() + 1)`, so what wraps lands
+    // below the band; and `s` is not a bare forward.
     fn check_band(&self, s: &Spectrum<'_>, from: usize) {
         if !self.cyclic {
             let clean = from.saturating_add(self.len + 1).saturating_mul(4);
@@ -684,7 +694,7 @@ impl<'t> SpectrumPlan<'t> {
                 points[at] = Complex::new(points[at].re + delta.re, points[at].im + delta.im);
             }
         }
-        on_tables!(self, cached, |tw, _rec| Packed::new(m, tw).backward(points, &self.tuning));
+        on_tables!(self, plan_tables(self, cached), |tw, _rec| Packed::new(m, tw).backward(points, &self.tuning));
         Ok(Some((points, check, bound, unproven)))
     }
 
@@ -891,7 +901,7 @@ impl Spectrum<'_> {
         if self.refused() {
             return;
         }
-        self.cached = self.cached.or(x.cached);
+        self.cached = plan_tables(self.plan, self.cached.or(x.cached).or(y.cached));
         let (plan, acc) = (self.plan, &mut *self.points);
         on_tables!(plan, self.cached, |tw, rec| {
             let roots = exact_roots(tw, acc.len());
@@ -966,7 +976,7 @@ impl Spectrum<'_> {
         if self.refused() {
             return;
         }
-        self.cached = self.cached.or(x.cached);
+        self.cached = plan_tables(self.plan, self.cached.or(x.cached).or(y.cached));
         let mut slot = MaybeUninit::uninit();
         let twists = if e != 0 { Some(RunTwists::init(&mut slot, plan.digits / 2, e, s, plan.tuning.twist_run)) } else { None };
         // 0: one digit alone; 1: scaled by `s`, exactly; 2: twisted, `s` folded into the twists.
@@ -1462,6 +1472,55 @@ mod tests {
             assert_eq!(out, [0; 4]);
         });
         assert_eq!(got, 0);
+    }
+
+    // Plans made alike combine whether their tables are lent or cached: a cached plan's accumulator or
+    // inversion over spectra a lent plan made fetches the tables none of them holds (once, then kept),
+    // and a lent plan never fetches. Every mix gives the same limbs.
+    #[test]
+    fn test_lent_and_cached_plans_mix() {
+        let t = Tuning::default();
+        let fetches = |f: &mut dyn FnMut()| {
+            CACHE_FETCHES.with(|c| c.set(0));
+            f();
+            CACHE_FETCHES.with(|c| c.get())
+        };
+        let (a, b) = ([5u64, 7, 1 << 63], [u64::MAX, 3]);
+        let mut want = schoolbook(&a, &b);
+        want.resize(6, 0);
+        for cyclic in [false, true] {
+            let (len, w) = (6, 30);
+            let mut tables = vec![0u64; if cyclic { SpectrumPlan::cyclic_table_len(len, w) } else { SpectrumPlan::table_len(len, w) }.unwrap()];
+            let lent = if cyclic { SpectrumPlan::cyclic_in(len, w, &mut tables, &t) } else { SpectrumPlan::new_in(len, w, &mut tables, &t) }.unwrap();
+            let cached = if cyclic { SpectrumPlan::cyclic(len, w, &t) } else { SpectrumPlan::new(len, w, &t) }.unwrap();
+            let kinds = [&lent, &cached];
+            for (i, j, k) in (0..8).map(|n| (n & 1, (n >> 1) & 1, (n >> 2) & 1)) {
+                let (ops, acc, inv) = (kinds[i], kinds[j], kinds[k]);
+                let mut words = vec![0u64; 3 * cached.spectrum_len()];
+                let mut parts = words.chunks_exact_mut(cached.spectrum_len());
+                let (xs, ys, zs) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+                let mut out = [0u64; 6];
+                let mut prod = [0u64; 6];
+                let got = fetches(&mut || {
+                    let (x, y) = (ops.forward(&a, &mut *xs), ops.forward(&b, &mut *ys));
+                    let mut sum = acc.zeroed(&mut *zs);
+                    sum.mul_add(&x, &y);
+                    sum.mul_add_shifted(&x, &y, 64, Sign::Plus);
+                    sum.mul_add_shifted(&x, &y, 64, Sign::Minus);
+                    assert_eq!(inv.invert_carried(sum, 0, &mut out), Ok(0), "{cyclic} {i}{j}{k}");
+                });
+                assert_eq!(out, want[..], "cyclic {cyclic}: operands {i}, accumulator {j}, inversion {k}");
+                // Forwards on a cached plan fetch theirs; an accumulator on one fetches only when its
+                // operands hold none, and keeps them for the inversion; a lent plan fetches nothing.
+                let expect = if i == 1 { 2 } else { j + usize::from(j == 0 && k == 1) };
+                assert_eq!(got, expect, "cyclic {cyclic}: operands {i}, accumulator {j}, inversion {k}");
+                // A product of a lent plan's operands, in place, inverted by a cached plan.
+                let (mut x, y) = (ops.forward(&a, &mut *xs), ops.forward(&b, &mut *ys));
+                x.mul_assign(&y);
+                assert_eq!(inv.invert_carried(x, 0, &mut prod), Ok(0));
+                assert_eq!(prod, want[..]);
+            }
+        }
     }
 
     // Lent tables and storage at every word offset 0..7 from a 64-byte boundary, linear and cyclic:

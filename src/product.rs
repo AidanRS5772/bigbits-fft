@@ -813,30 +813,6 @@ pub(crate) fn forward_packed<T: FftTwiddles>(p: &Packed<'_, T>, x: &[u64], z: &m
     }
 }
 
-// The backward half of a product: the backward transform of `za` (`4 Zc`), then its scale and carry
-// into `limbs` and the top limb. `bound`: the checked call's operand bound (below 1), or 0.
-#[inline(always)]
-fn backward_scale<const ERR: bool, T: FftTwiddles>(
-    p: &Packed<'_, T>,
-    za: &mut [Complex],
-    limbs: &mut [u64],
-    bound: f64,
-    guaranteed: bool,
-    tuning: &Tuning,
-) -> Option<(u64, f64)> {
-    let m = za.len();
-    p.backward(za, tuning);
-    let mut dist = 0.0;
-    if ERR {
-        Some(scale_and_round_accumulate(za, 4 * m, limbs, guaranteed))
-    } else if bound < 0.5 {
-        Some((scale_and_accumulate::<false>(za, 4 * m, limbs, &mut dist), 0.0))
-    } else {
-        let top = scale_and_accumulate::<true>(za, 4 * m, limbs, &mut dist);
-        (bound + dist < 1.0).then_some((top, 0.0))
-    }
-}
-
 // The transforms, recombination and scale of a product `product_core` could not finish without them.
 fn product_transform<const ERR: bool>(
     Operands { a, b, checked, guaranteed }: Operands<'_>,
@@ -848,18 +824,54 @@ fn product_transform<const ERR: bool>(
     tuning: &Tuning,
 ) -> Option<(u64, f64)> {
     let m = za.len();
-    let p = Packed::new(m, tw);
-    let decomposed = checked.is_some();
-    forward_packed(&p, a, za, decomposed, tuning);
+    let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
+    let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(m), StageTables::zp_cutoff);
+    let fill = |zp: bool| if zp { cutoff } else { m };
+    let forward = |z: &mut [Complex], zp: bool| match &tables {
+        None => super::transform::core_2::<FftForward>(z, tw.top_rad2(), tw.core_even(), tuning, zp),
+        Some(tables) => transform_with_tables::<FftForward>(z, tables, tuning, zp),
+    };
+    let zp_a = 2 * a.len() <= cutoff;
+    let check = checked.is_some();
+    let bound = match checked {
+        Some(bound) => {
+            za[2 * a.len()..fill(zp_a)].fill(Complex::ZERO);
+            if let Some(b) = b {
+                zb_buf[2 * b.len()..fill(2 * b.len() <= cutoff)].fill(Complex::ZERO);
+            }
+            bound
+        }
+        None => {
+            decompose_packed::<false>(a, za, fill(zp_a));
+            0.0
+        }
+    };
+    forward(za, zp_a);
     let roots = exact_roots(tw, m);
     match b {
         Some(b) => {
-            forward_packed(&p, b, zb_buf, decomposed, tuning);
+            let zp_b = 2 * b.len() <= cutoff;
+            if !check {
+                decompose_packed::<false>(b, zb_buf, fill(zp_b));
+            }
+            forward(zb_buf, zp_b);
             recombine::<false>(za, zb_buf, rec_tw, &roots);
         }
         None => recombine::<true>(za, &[], rec_tw, &roots),
     }
-    backward_scale::<ERR, _>(&p, za, limbs, checked.unwrap_or(0.0), guaranteed, tuning)
+    match &tables {
+        None => super::transform::core_2::<FftBackward>(za, tw.top_rad2(), tw.core_even(), tuning, false),
+        Some(tables) => transform_with_tables::<FftBackward>(za, tables, tuning, false),
+    }
+    let mut dist = 0.0;
+    if ERR {
+        Some(scale_and_round_accumulate(za, 4 * m, limbs, guaranteed))
+    } else if bound < 0.5 {
+        Some((scale_and_accumulate::<false>(za, 4 * m, limbs, &mut dist), 0.0))
+    } else {
+        let top = scale_and_accumulate::<true>(za, 4 * m, limbs, &mut dist);
+        (bound + dist < 1.0).then_some((top, 0.0))
+    }
 }
 
 // --- Public Level 1 API: `Product<'t>` ---
