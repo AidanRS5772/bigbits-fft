@@ -1304,6 +1304,13 @@ fn test_spectrum_constants_cover_derivations() {
         ("MUL_SHIFT_ACC_TERM", MUL_SHIFT_ACC_TERM, comp3(gamma, beta_w, cmadd_term)),
         ("SQR_SHIFT_FRESH", SQR_SHIFT_FRESH, comp3(csqr_g, beta_w, gamma)),
         ("SQR_SHIFT_ACC_TERM", SQR_SHIFT_ACC_TERM, comp3(csqr_g, beta_w, cmadd_term)),
+        // Post-scaled (`!is_prescaled`): `fl(pw * s)` adds `u`; `fl(fl(pw * s) + a)` adds `2u + u^2` to the term.
+        ("SHIFT_POST_FRESH", crate::bound::SHIFT_POST_FRESH, comp3(beta_w, gamma, 1.0)),
+        ("SHIFT_POST_ACC_TERM", crate::bound::SHIFT_POST_ACC_TERM, comp3(beta_w, gamma, 2.0 + U)),
+        ("MUL_SHIFT_POST_FRESH", crate::bound::MUL_SHIFT_POST_FRESH, comp2(comp3(gamma, beta_w, gamma), 1.0)),
+        ("MUL_SHIFT_POST_ACC_TERM", crate::bound::MUL_SHIFT_POST_ACC_TERM, comp2(comp3(gamma, beta_w, gamma), 2.0 + U)),
+        ("SQR_SHIFT_POST_FRESH", crate::bound::SQR_SHIFT_POST_FRESH, comp2(comp3(csqr_g, beta_w, gamma), 1.0)),
+        ("SQR_SHIFT_POST_ACC_TERM", crate::bound::SQR_SHIFT_POST_ACC_TERM, comp2(comp3(csqr_g, beta_w, gamma), 2.0 + U)),
     ];
     for (name, committed, derived) in checks {
         let got = to_u(committed);
@@ -1348,6 +1355,295 @@ fn test_twist_roots_within_beta_w_and_bit_identical() {
         }
     }
     println!("spectrum twist roots: worst {worst:.4} of BETA_W");
+}
+
+// `x * 2^e`, rounded once (to the subnormal grid if it lands there; `x` finite).
+fn ldexp(x: f64, e: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let (mut m, mut e) = (x, e);
+    while m.abs() >= 2.0 {
+        m *= 0.5;
+        e += 1;
+    }
+    while m.abs() < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    let pow2 = |k: i32| f64::from_bits(((1023 + k) as u64) << 52);
+    if e > 1023 {
+        m.signum() * f64::INFINITY
+    } else if e >= -1022 {
+        m * pow2(e)
+    } else if e >= -1022 - 60 {
+        (m * pow2(-1022)) * pow2(e + 1022)
+    } else {
+        0.0 * m
+    }
+}
+
+// `2^k` exactly (`f64::powi` rounds through `1 / 2^-k` past `2^-1023` in debug builds).
+fn p2(k: i32) -> f64 {
+    ldexp(1.0, k)
+}
+
+// `(m, e)` with `x = m * 2^e` exactly and `1 <= |m| < 2` (`x` finite, nonzero).
+fn frexp(x: f64) -> (f64, i32) {
+    let (mut m, mut e) = (x, 0);
+    while m.abs() >= 2.0 {
+        m *= 0.5;
+        e += 1;
+    }
+    while m.abs() < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    (m, e)
+}
+
+fn ldexp_ddc(z: DdC, e: i32) -> DdC {
+    DdC { re: Dd { hi: ldexp(z.re.hi, e), lo: ldexp(z.re.lo, e) }, im: Dd { hi: ldexp(z.im.hi, e), lo: ldexp(z.im.lo, e) } }
+}
+
+#[test]
+fn test_twist_roots_post_scaled_within_bound() {
+    // Scales outside `is_prescaled` multiply the unit-modulus twist after rounding (`SHIFT_POST_*`).
+    // `w = fl(fl(t * base) * s)`: twist error `BETA_W`, then one rounding `u` (`SHIFT_POST_FRESH - GAMMA`).
+    let limit = (crate::bound::SHIFT_POST_FRESH - GAMMA) as f64 / 65_536.0 * U;
+    let mut worst = 0.0f64;
+    for &n in &[2usize, 8, 12, 64, 192, 320] {
+        for d in [1usize, n / 3 + 1, n - 1] {
+            if d % n == 0 {
+                continue;
+            }
+            let scales =
+                [f64::from_bits(1), f64::from_bits(7), 1.5 * p2(-1030), p2(-700), -1.25 * p2(-501), 1.75 * p2(600), 1.75 * p2(1022)];
+            for scale in scales {
+                let (ms, es) = frexp(scale);
+                for twist_run in [16usize, 256] {
+                    each_backend(|_, on| {
+                        for (slot, &w) in twist_factors_for_test(n, d, scale, twist_run).iter().enumerate() {
+                            let e = ((d as u128 * frequency(n, slot) as u128) % n as u128) as usize;
+                            let (sin_fx, cos_fx) = fx_sin_cos(e, n);
+                            let (re_hi, im_hi) = (fx_to_f64(cos_fx), fx_to_f64(-sin_fx));
+                            let s = Dd { hi: ms, lo: 0.0 };
+                            let ex_dd = ldexp_ddc(
+                                DdC {
+                                    re: Dd { hi: re_hi, lo: fx_to_f64(cos_fx - fx_of(re_hi)) }.mul_on::<f64>(s),
+                                    im: Dd { hi: im_hi, lo: fx_to_f64(-sin_fx - fx_of(im_hi)) }.mul_on::<f64>(s),
+                                },
+                                es,
+                            );
+                            let bound = scale.abs() * limit * SLACK + f64::from_bits(2);
+                            let err = dc_dist(w, ex_dd);
+                            assert!(
+                                err <= bound,
+                                "post-scaled twist n={n}, d={d}, scale={scale:e}, slot={slot}, run={twist_run}, {on}: {err:e} > {bound:e}"
+                            );
+                            worst = worst.max(err / bound);
+                        }
+                    });
+                }
+            }
+        }
+    }
+    println!("spectrum post-scaled twist roots: worst {worst:.4} of bound");
+}
+
+// Asserts `out` is within `s.error_bound()` of `want` (or that `s` is poisoned).
+fn check_spectrum_vs(plan: &SpectrumPlan<'_>, s: crate::Spectrum<'_>, want: &[DdC], tag: &str) -> f64 {
+    let bound = s.error_bound();
+    let mut out = vec![Complex::ZERO; want.len()];
+    plan.invert(s, &mut out);
+    if !bound.is_finite() {
+        return 0.0;
+    }
+    let nan_max = |m: f64, e: f64| if e.is_nan() || m.is_nan() { f64::NAN } else { m.max(e) };
+    let err = out.iter().zip(want).map(|(&g, &w)| dc_dist(g, w)).fold(0.0, nan_max);
+    assert!(err <= bound * SLACK + f64::from_bits(2), "{tag}: err {err:e} > bound {bound:e}");
+    if bound > 0.0 { err / bound } else { 0.0 }
+}
+
+#[test]
+fn test_spectrum_extreme_scale_n1_counterexamples() {
+    let t = Tuning::default();
+    let p1 = SpectrumPlan::new(Shape::Span { len: 1 }, &t).unwrap();
+    let w = p1.spectrum_len();
+    let c = |re: f64| Complex::new(re, 0.0);
+    let want = |re: f64| [DdC { re: Dd { hi: re, lo: 0.0 }, im: Dd::ZERO }];
+    each_backend(|_, on| {
+        let (mut b0, mut b1, mut b2) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+        // COR-C2: `3 * 2^-550 * 2^-530` underflows to 0, and `2^1500` scales the lost value to `3 * 2^420`.
+        // `check_spectrum_vs` skips a non-finite bound, so every case that must stay certified asserts a finite one.
+        let finite = |s: &crate::Spectrum<'_>, tag: &str| {
+            assert!(s.error_bound().is_finite(), "{tag}: bound {:e} should be finite", s.error_bound());
+        };
+        let mut s = p1.forward(&[c(3.0 * p2(-550))], &mut b0);
+        s.scale(p2(-530));
+        s.scale(p2(1000));
+        // Mid-chain the bound is finite (about 1) and must cover the lost `3 * 2^-80`.
+        let mut mid = p1.zeroed(&mut b1);
+        mid.copy_from(&s);
+        let tag = format!("COR-C2 scale chain at 2^470, {on}");
+        finite(&mid, &tag);
+        check_spectrum_vs(&p1, mid, &want(3.0 * p2(-80)), &tag);
+        // The last `2^500` lifts the bound past the overflow ceiling: it may only poison, never certify 0.
+        s.scale(p2(500));
+        check_spectrum_vs(&p1, s, &want(3.0 * p2(420)), &format!("COR-C2 scale chain, {on}"));
+
+        // COR-C2 through `add_linear`'s unshifted power-of-two arms, fresh and accumulating.
+        for fresh in [true, false] {
+            let x = p1.forward(&[c(3.0 * p2(-550))], &mut b0);
+            let mut acc = if fresh { p1.zeroed(&mut b1) } else { p1.forward(&[c(p2(-1000))], &mut b1) };
+            acc.add_shifted(&x, 0, p2(-530), Sign::Plus);
+            acc.scale(p2(1000));
+            acc.scale(p2(60));
+            let base = if fresh { 0.0 } else { p2(60) };
+            let want = [DdC { re: Dd { hi: base, lo: 0.0 }.add(Dd { hi: 3.0 * p2(-20), lo: 0.0 }), im: Dd::ZERO }];
+            let tag = format!("COR-C2 add_shifted fresh={fresh}, {on}");
+            finite(&acc, &tag);
+            check_spectrum_vs(&p1, acc, &want, &tag);
+        }
+
+        // COR-C3: `x * y = 2^-1076` underflows before the scale `2^1000` lifts it to `2^-76`.
+        let v = p2(-538);
+        for sqr in [false, true] {
+            let sx = p1.forward(&[c(v)], &mut b0);
+            let sy = p1.forward(&[c(v)], &mut b1);
+            let mut acc = p1.zeroed(&mut b2);
+            if sqr {
+                acc.sqr_add_shifted(&sx, 0, p2(1000), Sign::Plus);
+            } else {
+                acc.mul_add_shifted(&sx, &sy, 0, p2(1000), Sign::Plus);
+            }
+            let tag = format!("COR-C3 sqr={sqr}, {on}");
+            finite(&acc, &tag);
+            check_spectrum_vs(&p1, acc, &want(p2(-76)), &tag);
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShiftOp {
+    Add,
+    Mul,
+    Sqr,
+}
+
+#[test]
+fn test_shifted_extreme_scales_against_dd_reference() {
+    let mut rng = StdRng::seed_from_u64(0xC4);
+    let mut shapes: Vec<Shape> = vec![Shape::Cyclic { n: 8 }, Shape::Cyclic { n: 192 }];
+    for n in [2usize, 4, 8, 12, 16, 64] {
+        shapes.push(Shape::Span { len: n });
+        shapes.push(Shape::Linear { a: n / 2, b: n - n / 2 + 1 });
+    }
+    let scales = [
+        f64::from_bits(1),
+        f64::from_bits(5),
+        p2(-1060),
+        1.5 * p2(-1022),
+        1.25 * p2(-800),
+        1.5 * p2(-501),
+        p2(-500),
+        -0.75,
+        1.0,
+        3.0 * p2(499),
+        p2(500),
+        -1.5 * p2(501),
+        1.3 * p2(700),
+        p2(1000),
+        f64::MAX,
+    ];
+    // Input exponents `(e_x, e_y)`: tiny operands underflow in `cmul` before a huge scale lifts them.
+    let exps = [(-1000i32, -538i32), (-538, -538), (-300, 0), (0, 0), (200, 150)];
+    let (mut worst, mut checked, mut poisoned) = (0.0f64, 0usize, 0usize);
+    for &shape in &shapes {
+        let plan = SpectrumPlan::new(shape, &Tuning::default()).unwrap();
+        let (len, cyclic) = match shape {
+            Shape::Cyclic { n } => (n, true),
+            _ => (plan.len(), false),
+        };
+        let size = SpectrumPlan::cyclic_len(len).unwrap();
+        let (lx, ly) = if cyclic { (len, len / 2 + 1) } else { ((len / 3).max(1), (len / 4).max(1)) };
+        let mant = |rng: &mut StdRng, k: usize| -> Vec<Complex> {
+            let mut m = || if rng.gen() { rng.gen_range(0.5..1.0) } else { -rng.gen_range(0.5..1.0) };
+            (0..k).map(|_| Complex::new(m(), m())).collect()
+        };
+        let (xm, ym) = (mant(&mut rng, lx), mant(&mut rng, ly));
+        let (xd, yd): (Vec<DdC>, Vec<DdC>) = (xm.iter().map(|&z| ddc(z)).collect(), ym.iter().map(|&z| ddc(z)).collect());
+        let mut tx = vec![DDC_ZERO; size];
+        tx[..lx].copy_from_slice(&xd);
+        let (txy, txx) = (dd_conv(&xd, &yd, Some(size)), dd_conv(&xd, &xd, Some(size)));
+        let mut shifts: Vec<usize> = if cyclic { vec![1, size - 1, size / 3 + 1, 2 * size + 5] } else { vec![1, 2, 3] };
+        shifts.retain(|&s| s % size != 0);
+        for &(ex, ey) in &exps {
+            let x: Vec<Complex> = xm.iter().map(|z| Complex::new(ldexp(z.re, ex), ldexp(z.im, ex))).collect();
+            let y: Vec<Complex> = ym.iter().map(|z| Complex::new(ldexp(z.re, ey), ldexp(z.im, ey))).collect();
+            for op in [ShiftOp::Add, ShiftOp::Mul, ShiftOp::Sqr] {
+                let (term, e_in, reach) = match op {
+                    ShiftOp::Add => (&tx, ex, lx),
+                    ShiftOp::Mul => (&txy, ex + ey, lx + ly - 1),
+                    ShiftOp::Sqr => (&txx, 2 * ex, 2 * lx - 1),
+                };
+                for &shift in &shifts {
+                    if !cyclic && reach + shift > len {
+                        continue;
+                    }
+                    for &scale in &scales {
+                        // Two terms: fresh `+scale * T` at `shift`, then accumulated `-scale2 * T` at `shift2`.
+                        let scale2 = scale * 0.375;
+                        let shift2 = if cyclic { shift + 1 } else { shift - 1 };
+                        let mut want = vec![DDC_ZERO; size];
+                        for (s, sh, sign) in [(scale, shift, 1.0), (scale2, shift2, -1.0)] {
+                            if s == 0.0 || (sh % size == 0 && sh != 0) {
+                                continue;
+                            }
+                            let (ms, es) = frexp(s * sign);
+                            let m = DdC { re: Dd { hi: ms, lo: 0.0 }, im: Dd::ZERO };
+                            for (k, &v) in term.iter().enumerate() {
+                                let slot = (k + sh) % size;
+                                want[slot] = dc_add(want[slot], ldexp_ddc(v.mul(m), es + e_in));
+                            }
+                        }
+                        let want = &want[..len];
+                        each_backend(|_, on| {
+                            for twist_run in [16usize, 256] {
+                                let plan = SpectrumPlan::new(shape, &Tuning::default().with_twist_run(twist_run)).unwrap();
+                                let w = plan.spectrum_len();
+                                let mut store = vec![Complex::ZERO; 3 * w];
+                                let (s0, rest) = store.split_at_mut(w);
+                                let (s1, s2) = rest.split_at_mut(w);
+                                let (sx, sy) = (plan.forward(&x, s0), plan.forward(&y, s1));
+                                let mut acc = plan.zeroed(s2);
+                                let tag =
+                                    format!("{shape:?} {op:?} e=({ex},{ey}) shift={shift} scale={scale:e} run={twist_run} {on}");
+                                for (s, sh, sign) in [(scale, shift, Sign::Plus), (scale2, shift2, Sign::Minus)] {
+                                    if sh % size == 0 && sh != 0 {
+                                        continue;
+                                    }
+                                    match op {
+                                        ShiftOp::Add => acc.add_shifted(&sx, sh, s, sign),
+                                        ShiftOp::Mul => acc.mul_add_shifted(&sx, &sy, sh, s, sign),
+                                        ShiftOp::Sqr => acc.sqr_add_shifted(&sx, sh, s, sign),
+                                    }
+                                }
+                                if acc.error_bound().is_finite() {
+                                    checked += 1;
+                                } else {
+                                    poisoned += 1;
+                                }
+                                worst = worst.max(check_spectrum_vs(&plan, acc, want, &tag));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1000, "too few finite-bound cases checked ({checked}, {poisoned} poisoned)");
+    println!("shifted extreme scales: worst {worst:.4} of bound over {checked} cases ({poisoned} poisoned)");
 }
 
 fn dd_conv(a: &[DdC], b: &[DdC], cyclic: Option<usize>) -> Vec<DdC> {
