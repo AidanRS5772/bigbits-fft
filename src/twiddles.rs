@@ -18,7 +18,7 @@ use super::simd::{align_slice, as_complex_mut, by_arch, root_dd_on, two_sum_v, C
 use super::size::{fft_table_points, product_table_words, recombine_tw_len, size_parts, FFT_ODD_PARTS, ORACLE_LEVELS};
 #[cfg(feature = "std")]
 use super::size::MAX_TWOS;
-use super::transform::{fft_radix, turned_bits};
+use super::transform::{fft_radix, turned_bits, ODD_MAX};
 #[cfg(feature = "std")]
 use std::sync::{atomic::{AtomicPtr, Ordering}, Mutex, OnceLock};
 
@@ -514,12 +514,67 @@ unsafe fn fill_roots_on<V: Lanes>(oracle: &RootOracle, order: usize, step: usize
     }
 }
 
-// The head of `n`'s first outer stage table (`w_n^j` for `j < ANCHOR_BLOCK`). Empty for pow2.
-pub(crate) fn exact_roots(tw: &impl Tables, n: usize) -> &[Complex] {
-    match fft_radix(n) {
-        2 => &[],
-        radix => &tw.stage(radix, n)[..(n / radix).min(ANCHOR_BLOCK)],
+// Block roots `Product` recombination reads: `w_n^r` for `r <= (odd - 1) / 2` (`odd <= ODD_MAX`).
+pub(crate) const BLOCK_ROOTS: usize = ODD_MAX / 2 + 1;
+
+// Where `w_n^r` (`n` even and not a power of two, `0 < r < n / 2`) sits in `n`'s outer stage
+// tables, up to an exact symmetry: `(stage, at, conj, neg)` with
+// `w_n^r = (-1)^neg conj^conj(tw.stage(stage)[at])`. Leg `k` of a `(radix, len, leg)` stage holds
+// `w_len^(k j) = w_n^(k j n / len)` at `(k - 1) leg + j` (`j < leg`); the targets are `w_n^r`,
+// `w_n^(n - r) = conj(w_n^r)`, `w_n^(r + n/2) = -w_n^r` and `w_n^(n/2 - r) = -conj(w_n^r)`.
+// `test_block_roots_are_table_entries` checks every odd part and power of two holds every `r`.
+pub(crate) fn block_root_slot(n: usize, r: usize) -> Option<(usize, usize, bool, bool)> {
+    debug_assert!(n.is_multiple_of(2) && 0 < r && r < n / 2);
+    let (outer, _) = stages(n);
+    let half = n / 2;
+    for (stage, &(radix, len, leg)) in outer.iter().enumerate() {
+        if radix == 0 {
+            break;
+        }
+        let step = n / len;
+        for (e, conj, neg) in [(r, false, false), (n - r, true, false), (r + half, false, true), (half - r, true, true)] {
+            if !e.is_multiple_of(step) {
+                continue;
+            }
+            let e = e / step;
+            for k in 1..radix {
+                if e.is_multiple_of(k) && e / k < leg {
+                    return Some((stage, (k - 1) * leg + e / k, conj, neg));
+                }
+            }
+        }
     }
+    None
+}
+
+// `w_n^r` for `r <= (odd - 1) / 2` (`odd`: `n`'s odd part; `1` past it, and for a power of two),
+// each an outer stage table entry up to an exact sign or conjugation (`block_root_slot`), so within
+// `beta` like every table root. Usually the head of the first stage's first leg; a short leg
+// (`n = 2 odd` with a first radix of 5 or 7) reads further legs or later stages.
+pub(crate) fn exact_roots(tw: &impl Tables, n: usize) -> [Complex; BLOCK_ROOTS] {
+    let mut roots = [Complex::ONE; BLOCK_ROOTS];
+    let radix = fft_radix(n);
+    if radix == 2 {
+        return roots;
+    }
+    let (part, _) = size_parts(n).expect("a transform size is an odd part in `FFT_ODD_PARTS` times a power of two");
+    let half_odd = (FFT_ODD_PARTS[part] - 1) / 2;
+    let first = tw.stage(radix, n);
+    let head = (n / radix).min(half_odd + 1);
+    roots[..head].copy_from_slice(&first[..head]);
+    for (r, root) in roots.iter_mut().enumerate().take(half_odd + 1).skip(head) {
+        *root = match block_root_slot(n, r) {
+            Some((stage, at, conj, neg)) => {
+                let (radix, len, _) = stages(n).0[stage];
+                let w = tw.stage(radix, len)[at];
+                let w = if conj { Complex { re: w.re, im: -w.im } } else { w };
+                if neg { Complex { re: -w.re, im: -w.im } } else { w }
+            }
+            // Unreachable (`test_block_roots_are_table_entries`); still a root within `beta`.
+            None => root_dd_on::<f64>(r, n).round(),
+        };
+    }
+    roots
 }
 
 // `(odd_log2, even_size)` split of a power-of-two core.

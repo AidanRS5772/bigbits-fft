@@ -141,6 +141,8 @@ pub(crate) fn is_prescaled(abs_s: f64) -> bool {
 // Recombination `mu = ||M||_2 / 2` (larger of mul 9.7328u, sqr 8.7567u; `recombine_range` unfused):
 // mul `M = [[2 sqrt2 + 5, 2 sqrt2 + 5], [4 sqrt2 + 2, 6 sqrt2 + 2 + BETA_W]] u`,
 // sqr `M = [[sqrt5 + 5, 3 sqrt2 + 2], [3 sqrt2 + 2, sqrt5 + 4 sqrt2 + 2 + BETA_W]] u`.
+// `BETA_W` charges the twiddle `fl(rec_tw * w_m^r)` of two table roots each within `beta`: `rec_tw`
+// and the block root `w_m^r`, an outer stage entry up to an exact sign or conjugation (`exact_roots`).
 pub(crate) const MU: u64 = 637_853;
 
 // Non-pow2 `1 / (4m)` scaling: `2u + u^2`, rounded up.

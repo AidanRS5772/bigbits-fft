@@ -2,7 +2,7 @@
 //! half-length stages'-order real-FFT packing.
 
 use super::simd::{
-    abs_f64, align_slice, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, magic_unbias_i64, root_dd_on, round_ties_even,
+    abs_f64, align_slice, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, magic_unbias_i64, round_ties_even,
     Complex, Lanes, ALIGN, ROUND_MAGIC,
 };
 use super::size::{
@@ -245,6 +245,7 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
     let odd = FFT_ODD_PARTS[part];
     let core = 1usize << twos;
     let pure_pow2 = odd == 1;
+    debug_assert!(roots.len() > (odd - 1) / 2, "recombination of {m} points lent {} block roots", roots.len());
 
     // Self-conjugate endpoints in block 0: slot 0 (`w = +1`) and slot 1 (`w = -1`).
     let (a0, a1) = (za[0], za[1]);
@@ -267,7 +268,7 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
     for r in 1..=(odd - 1) / 2 {
         let fwd_off = RESIDUE_BLOCKS[part][r] as usize * core;
         let rev_off = RESIDUE_BLOCKS[part][odd - r] as usize * core + core - 1;
-        let bt = roots.get(r).copied().unwrap_or_else(|| root_dd_on::<V>(r, m).round());
+        let bt = roots[r];
         if core >= V::N {
             recombine_range::<V, SQR, true>(ap, bp, tp, fwd_off, rev_off, 0, core, bt);
         } else {
@@ -276,7 +277,7 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
     }
 }
 
-// `roots`: `w_m^j` for its `j` (`exact_roots`), so block twiddles are read, not computed.
+// `roots`: `w_m^r` for every `r <= (odd - 1) / 2` (`exact_roots`), so block twiddles are read, not computed.
 by_arch!(pub(crate) fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
 
 // Diagnostic `ERR == true` path (`dev::product_raw`): exact scale-and-round + carry, tracking max rounding error.
@@ -554,7 +555,7 @@ fn product_transform<const ERR: bool>(
         }
     };
     forward(za, zp_a);
-    let roots = if tables.is_some() { exact_roots(tw, m) } else { &[] };
+    let roots = exact_roots(tw, m);
     match b {
         Some(b) => {
             let zp_b = 2 * b.len() <= cutoff;
@@ -562,9 +563,9 @@ fn product_transform<const ERR: bool>(
                 decompose_packed::<false>(b, zb_buf, fill(zp_b));
             }
             forward(zb_buf, zp_b);
-            recombine::<false>(za, zb_buf, rec_tw, roots);
+            recombine::<false>(za, zb_buf, rec_tw, &roots);
         }
-        None => recombine::<true>(za, &[], rec_tw, roots),
+        None => recombine::<true>(za, &[], rec_tw, &roots),
     }
     match &tables {
         None => super::transform::core_2::<FftBackward>(za, tw.top_rad2(), tw.core_even(), tuning, false),
@@ -899,6 +900,41 @@ mod tests {
                 // The diagnostic path proves nothing either, and must not panic on it.
                 let (_, err) = scale_and_round_accumulate(&x, SCALE, &mut out, false);
                 assert!((err - 0.4).abs() < 1e-12, "{n_out}+{extra}: err {err}");
+            }
+        }
+    }
+
+    // PERF-M3: every block root recombination reads is an outer stage table entry up to an exact
+    // sign or conjugation, not a per-call `root_dd_on`, and so within `beta` of `w_m^r`. At `m = 90`
+    // the first stage's first leg holds 18 of the 23 roots `r <= 22`; the rest are further legs.
+    #[test]
+    fn test_block_roots_are_table_entries() {
+        use crate::bound::BETA;
+        use crate::simd::root_dd;
+        use crate::twiddles::{block_root_slot, BLOCK_ROOTS};
+        let beta = BETA as f64 / 65_536.0 * f64::EPSILON / 2.0;
+        for &odd in &FFT_ODD_PARTS[1..] {
+            for twos in 1..=24 {
+                let m = odd << twos;
+                for r in 1..=(odd - 1) / 2 {
+                    assert!(block_root_slot(m, r).is_some(), "w_{m}^{r} is in no stage table");
+                }
+                if twos > 3 {
+                    continue;
+                }
+                let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
+                let lent = ProductLent::build(2 * m, &mut words);
+                let roots = exact_roots(&lent.complex, m);
+                for (r, &w) in roots.iter().enumerate() {
+                    if r > (odd - 1) / 2 {
+                        assert_eq!(w, Complex::ONE, "padding root {r} of {m}");
+                        continue;
+                    }
+                    let want = root_dd(r, m);
+                    let err = ((w.re - want.re.hi) - want.re.lo).hypot((w.im - want.im.hi) - want.im.lo);
+                    assert!(err <= beta, "w_{m}^{r}: error {err:e} past beta {beta:e}");
+                }
+                assert_eq!(roots.len(), BLOCK_ROOTS);
             }
         }
     }
