@@ -1600,10 +1600,14 @@ fn test_quad_fast_kernels_match_generic_bit_for_bit() {
                 for zp in [false, true] {
                     let mut rows = rows.clone();
                     if zp {
-                        rows[2 * len..].fill(Complex::ZERO);
+                        // Rows 2 and 3 are unread under `ZP`: NaN makes any read show.
+                        rows[2 * len..].fill(Complex::new(f64::NAN, f64::NAN));
                     }
                     let fwd = |fast| quad_kernel::<FftForward>(&rows, &tw, len, zp, in_place, fast);
-                    assert!(agree(name, &fwd(true), &fwd(false)), "{name} forward, len {len}, zp {zp}, in place {in_place}");
+                    let (fast, generic) = (fwd(true), fwd(false));
+                    let finite = |v: &[Complex]| v.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+                    assert!(finite(&fast) && finite(&generic), "{name} forward read a ZP row, len {len}, in place {in_place}");
+                    assert!(agree(name, &fast, &generic), "{name} forward, len {len}, zp {zp}, in place {in_place}");
                     if !zp {
                         let bwd = |fast| quad_kernel::<FftBackward>(&rows, &tw, len, false, in_place, fast);
                         assert!(agree(name, &bwd(true), &bwd(false)), "{name} backward, len {len}, in place {in_place}");
@@ -1634,8 +1638,10 @@ fn test_pass_16_matches_pass_4_bit_for_bit() {
             let tables = StageTables::of(n, &tw);
             let x = awkward_vec(n, 9300 + n as u64);
             let zp_len = if n.is_power_of_two() { pow2_zp_cutoff(n) } else { tables.zp_cutoff() };
-            let mut x_zp = complex_vec(n, 9400 + n as u64);
-            x_zp[zp_len..].fill(Complex::ZERO);
+            // A zero-padded forward transform never reads past `zp_len`, and production callers
+            // leave stale scratch there: NaN makes any read show in the outputs.
+            let mut x_zp = awkward_vec(n, 9400 + n as u64);
+            x_zp[zp_len..].fill(Complex::new(f64::NAN, f64::NAN));
             for t in &tunings {
                 if t.leaf_log != 4 && n < 1 << 16 {
                     continue;
@@ -1660,6 +1666,8 @@ fn test_pass_16_matches_pass_4_bit_for_bit() {
                     let (fused_f, fused_b) = run(true, input, zp);
                     let (plain_f, plain_b) = run(false, input, zp);
                     let at = format!("{name}, n {n}, leaf_log {}, zp {zp}", t.leaf_log);
+                    let finite = |v: &[Complex]| v.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+                    assert!(finite(&fused_f) && finite(&plain_f), "a zero-padded pass read the padding: {at}");
                     assert!(same_bits(&fused_f, &plain_f), "forward differs: {at}");
                     assert!(same_bits(&fused_b, &plain_b), "backward differs: {at}");
                 }

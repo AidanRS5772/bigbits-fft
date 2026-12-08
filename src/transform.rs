@@ -566,53 +566,57 @@ unsafe fn pass_16<V: Lanes, D: FftDir, const ZP: bool>(
     let big = 4 * q;
     let cols = if q < SWEEP_COLS { q } else { SWEEP_COLS };
     let (w_big, w_small) = (quad_tw(core_even, big), quad_tw(core_even, q));
-    // Row `r` of the chunk at column `j0`: `x[r q + j0..]` in memory, `buf[r cols..]` in the buffer.
-    let row = |r: usize, j0: usize| x.add(r * q + j0);
-    let brow = |r: usize| buf.add(r * cols);
     let mut j0 = 0;
     while j0 < q {
-        // The level of quarter `4 q`: butterfly rows `a, a + 4, a + 8, a + 12` at twiddle `a q + j0`.
-        let big_level = |a: usize, to_buf: bool| {
-            let mem = [row(a, j0), row(a + 4, j0), row(a + 8, j0), row(a + 12, j0)];
-            let tmp = [brow(a), brow(a + 4), brow(a + 8), brow(a + 12)];
-            let w = w_big.map(|w| w.add(a * q + j0));
-            if to_buf {
-                if ZP {
-                    quad_run::<V, D, true>(mem.map(|p| p as *const Complex), tmp, w, cols);
-                } else {
-                    quad_run::<V, D, false>(mem.map(|p| p as *const Complex), tmp, w, cols);
-                }
-            } else {
-                quad_run::<V, D, false>(tmp.map(|p| p as *const Complex), mem, w, cols);
-            }
-        };
-        // The level of quarter `q` in block `b`: butterfly rows `4 b..4 b + 4` at twiddle `j0`.
-        let small_level = |b: usize, to_buf: bool| {
-            let mem = [row(4 * b, j0), row(4 * b + 1, j0), row(4 * b + 2, j0), row(4 * b + 3, j0)];
-            let tmp = [brow(4 * b), brow(4 * b + 1), brow(4 * b + 2), brow(4 * b + 3)];
-            let w = w_small.map(|w| w.add(j0));
-            if to_buf {
-                quad_run::<V, D, false>(mem.map(|p| p as *const Complex), tmp, w, cols);
-            } else {
-                quad_run::<V, D, false>(tmp.map(|p| p as *const Complex), mem, w, cols);
-            }
-        };
+        // Chunk row `r`: `x[r q + j0..]` in memory, `buf[r cols..]` in the buffer. The level of
+        // quarter `4 q` butterflies rows `a, a + 4, a + 8, a + 12` at twiddle `a q + j0`; the level
+        // of quarter `q` in block `b`, rows `4 b..4 b + 4` at twiddle `j0`.
+        let (rows, chunk) = (x.add(j0), w_big.map(|w| w.add(j0)));
         if !D::INV {
             for a in 0..4 {
-                big_level(a, true);
+                let w = chunk.map(|w| w.add(a * q));
+                sweep_quad::<V, D, ZP>(rows, buf, [a, a + 4, a + 8, a + 12], q, cols, w, true);
             }
             for b in 0..4 {
-                small_level(b, false);
+                let w = w_small.map(|w| w.add(j0));
+                sweep_quad::<V, D, false>(rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, w, false);
             }
         } else {
             for b in 0..4 {
-                small_level(b, true);
+                let w = w_small.map(|w| w.add(j0));
+                sweep_quad::<V, D, false>(rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, w, true);
             }
             for a in 0..4 {
-                big_level(a, false);
+                let w = chunk.map(|w| w.add(a * q));
+                sweep_quad::<V, D, false>(rows, buf, [a, a + 4, a + 8, a + 12], q, cols, w, false);
             }
         }
         j0 += cols;
+    }
+}
+
+// One butterfly level of a `pass_16` chunk on rows `r` (row `r[k]` at `rows + r[k] q` in memory
+// and at `buf + r[k] cols` in the buffer), twiddles `w`: memory to buffer (`to_buf`, reading only
+// rows `r[0..2]` under `ZP`) or buffer to memory. A function and not a closure: a closure does not
+// inherit the `#[target_feature]` of the `by_arch!` wrapper it is inlined into, so generic x86-64
+// builds would compile the AVX2 kernel inside it as out-of-line intrinsic calls.
+#[inline(always)]
+unsafe fn sweep_quad<V: Lanes, D: FftDir, const ZP: bool>(
+    rows: *mut Complex,
+    buf: *mut Complex,
+    r: [usize; 4],
+    q: usize,
+    cols: usize,
+    w: [*const Complex; 3],
+    to_buf: bool,
+) {
+    let mem = [rows.add(r[0] * q), rows.add(r[1] * q), rows.add(r[2] * q), rows.add(r[3] * q)];
+    let tmp = [buf.add(r[0] * cols), buf.add(r[1] * cols), buf.add(r[2] * cols), buf.add(r[3] * cols)];
+    if to_buf {
+        quad_run::<V, D, ZP>(mem.map(|p| p as *const Complex), tmp, w, cols);
+    } else {
+        debug_assert!(!ZP);
+        quad_run::<V, D, false>(tmp.map(|p| p as *const Complex), mem, w, cols);
     }
 }
 
