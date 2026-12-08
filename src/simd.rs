@@ -263,14 +263,6 @@ pub(crate) fn up_mul_nonneg(a: f64, b: f64) -> f64 {
     f64::from_bits(bits + u64::from(nz & (bits < 0x7FF0_0000_0000_0000)))
 }
 
-#[inline(always)]
-pub(crate) fn up_div_pos(a: f64, b: f64) -> f64 {
-    debug_assert!((a.is_nan() || (a >= 0.0 && a.to_bits() >> 63 == 0)) && b > 0.0 && b.is_finite());
-    let q = a / b;
-    let bits = q.to_bits();
-    f64::from_bits(bits + u64::from((a.to_bits() != 0) & (bits < 0x7FF0_0000_0000_0000)))
-}
-
 // `sqrt(x)` rounded upward: the least `f64` `r` with `r * r >= x` exactly (`+Inf` on a negative or
 // non-finite `x`, `0` on `±0`). Every target and build returns the same bits: a correctly rounded
 // hardware square root plus one exact check where there is one, a Newton search otherwise.
