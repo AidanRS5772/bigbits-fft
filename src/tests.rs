@@ -234,8 +234,9 @@ fn test_lane_caps_select_every_backend() {
         if avx512 {
             assert_eq!(mode_at(8), 8, "AVX-512F");
         }
-        // Generic builds route AVX-512F CPUs to the AVX2+FMA kernels (PERF2-L4).
-        let native = if cfg!(target_feature = "avx512f") {
+        // Uncapped is the widest backend the build dispatches: AVX-512F at run time only in generic
+        // builds (which route it to the AVX2+FMA kernels in production, PERF2-L4).
+        let widest = if cfg!(target_feature = "avx512f") || (!fixed && avx512) {
             8
         } else if fma {
             4
@@ -244,10 +245,13 @@ fn test_lane_caps_select_every_backend() {
         } else {
             1
         };
-        assert_eq!(mode_at(usize::MAX), native, "native");
+        assert_eq!(mode_at(usize::MAX), widest, "uncapped");
+        let production = if cfg!(target_feature = "avx512f") { widest } else { widest.min(4) };
+        assert_eq!(crate::simd::routed(widest), production, "production");
+        assert_eq!(mode_at(production), production, "production backend under its own cap");
     }
     // `backends()` (what the per-backend tests loop over) lists each distinct backend once, the
-    // production one last.
+    // uncapped one last.
     let listed: Vec<usize> = crate::simd::backends().iter().map(|&(cap, _)| mode_at(cap)).collect();
     let mut want: Vec<usize> = [1, 2, 3, 4, 8].into_iter().filter(|&mode| mode_at(mode) == mode).collect();
     let native = mode_at(usize::MAX);
@@ -255,6 +259,36 @@ fn test_lane_caps_select_every_backend() {
     want.push(native);
     assert_eq!(listed, want, "backends()");
     cap_lanes(usize::MAX);
+}
+
+// PERF2-L4 / COR-L3: tests that loop over a fixed caps list (`[1, 2, 4, usize::MAX]`, `[1, usize::MAX]`)
+// meant lane counts with `usize::MAX` as the widest backend. Routing AVX-512F CPUs to AVX2+FMA in
+// production must not change what those caps select, or such lists silently stop running AVX-512.
+#[test]
+fn test_fixed_cap_lists_keep_their_backends() {
+    use crate::simd::{capped, routed};
+    // The lane-count caps as they were before PERF2-L4 (3 = AVX2 unfused has 4 lanes).
+    let before = |widest: usize, cap: usize| {
+        let lanes = if widest == 3 { 4 } else { widest };
+        if lanes <= cap {
+            widest
+        } else if lanes == 8 && cap >= 4 {
+            4
+        } else {
+            1
+        }
+    };
+    for widest in [1, 2, 3, 4, 8] {
+        for cap in [1, 2, 4, usize::MAX] {
+            cap_lanes(cap);
+            assert_eq!(capped(widest), before(widest, cap), "cap {cap} with widest backend {widest}");
+        }
+    }
+    cap_lanes(usize::MAX);
+    for mode in [1, 2, 3, 4] {
+        assert_eq!(routed(mode), mode);
+    }
+    assert_eq!(routed(8), if cfg!(target_feature = "avx512f") { 8 } else { 4 });
 }
 
 // Exactly `r * r >= y` for positive finite `r` and `y`, in integers.

@@ -36,7 +36,7 @@ const SLACK: f64 = 1.0 + 1.0 / (1u64 << 40) as f64;
 const BETA_U: f64 = BETA as f64 / 65_536.0;
 
 // Runs `f` under every backend this CPU runs: scalar, then NEON / `simd128`, or AVX2 unfused, AVX2+FMA
-// and AVX-512F, with the production one last as `cap == usize::MAX`.
+// and AVX-512F, with the uncapped (widest) one last as `cap == usize::MAX`.
 fn each_backend(mut f: impl FnMut(usize, &'static str)) {
     for (cap, name) in backends() {
         cap_lanes(cap);

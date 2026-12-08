@@ -865,7 +865,7 @@ fn widest_mode() -> usize {
 // reports AVX-512F only with AVX2+FMA). Builds compiled with avx512f (`Vector = Avx512`) still run it,
 // which is why `bound.rs` keeps charging its two literal radix-2 bottom layers to every backend.
 #[inline(always)]
-const fn routed(widest: usize) -> usize {
+pub(crate) const fn routed(widest: usize) -> usize {
     if widest == 8 && !cfg!(target_feature = "avx512f") {
         4
     } else {
@@ -874,7 +874,7 @@ const fn routed(widest: usize) -> usize {
 }
 
 // Active dispatch mode, numbered as `widest_mode`: 8 only on an AVX-512F CPU, 4 only with AVX2+FMA,
-// 3 only with AVX2.
+// 3 only with AVX2. Production runs `routed(widest)`; tests run `capped(widest)`.
 #[inline(always)]
 pub(crate) fn dispatch_mode() -> usize {
     let widest = widest_mode();
@@ -900,19 +900,22 @@ std::thread_local! {
     static LANES_CAP: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
 }
 
-// Test-only backend choice for this thread: `usize::MAX` (the default) is the production choice; a
-// mode number of `widest_mode` (8, 4, 3, 2 or 1) forces that backend where this CPU runs it, else the
-// widest one below it. A cap of 8 reaches the AVX-512 kernels that generic builds no longer dispatch.
+// Test-only backend choice for this thread: `usize::MAX` (the default) is the widest backend this build
+// dispatches on this CPU, as it always was, so a fixed caps list ending in `usize::MAX` keeps reaching
+// the AVX-512 kernels on AVX-512F CPUs that generic builds route to AVX2+FMA in production (cap 4 is
+// that production choice there). A mode number of `widest_mode` (8, 4, 3, 2 or 1) forces that backend
+// where this CPU runs it, else the widest one below it; a cap of 8 also reaches AVX-512 under builds
+// fixed at AVX2+FMA.
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn cap_lanes(cap: usize) {
     LANES_CAP.with(|c| c.set(cap));
 }
 
 #[cfg(all(test, feature = "std"))]
-fn capped(widest: usize) -> usize {
+pub(crate) fn capped(widest: usize) -> usize {
     let cap = LANES_CAP.with(|c| c.get());
     if cap == usize::MAX {
-        return routed(widest);
+        return widest;
     }
     let runs = |mode: usize| match mode {
         1 => true,
@@ -934,7 +937,7 @@ fn avx512_under_fixed_avx2() -> bool {
 }
 
 // Test-only: every backend this CPU runs, as `(cap, name)` for `cap_lanes`, in ascending order with
-// the production choice last as `usize::MAX`.
+// the uncapped (widest) one last as `usize::MAX`. The production choice is always among them.
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn backends() -> std::vec::Vec<(usize, &'static str)> {
     let name = |mode: usize| match mode {
