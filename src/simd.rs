@@ -208,30 +208,36 @@ pub(crate) fn max_nan(a: f64, b: f64) -> f64 {
     }
 }
 
-// Pure-core IEEE-754 round-to-nearest-even (bit-identical to `f64::round_ties_even` on finites).
+// Pure-core IEEE-754 round-to-nearest-even, bit-identical to `f64::round_ties_even` (which `core`
+// lacks) on every finite and infinite input, and NaN for NaN.
 #[inline(always)]
 pub(crate) fn round_ties_even(x: f64) -> f64 {
-    let bits = x.to_bits();
-    let sign = bits & (1u64 << 63);
-    let abs = bits & !(1u64 << 63);
-    // |x| >= 2^52, infinity, or NaN: already an integer or non-finite.
-    if abs >= (1023 + 52) << 52 {
-        return x;
+    // `FRINTN` is roundToIntegralTiesToEven; NEON is in the AArch64 baseline.
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a register-only NEON operation.
+    unsafe {
+        use core::arch::aarch64::{vdup_n_f64, vget_lane_f64, vrndn_f64};
+        vget_lane_f64::<0>(vrndn_f64(vdup_n_f64(x)))
     }
-    let exp = (abs >> 52) as i32 - 1023;
-    if exp < 0 {
-        // |x| < 1.0: ties at exact 0.5 round to 0.0 (even).
-        return f64::from_bits(sign | if abs > (1022u64 << 52) { 1023u64 << 52 } else { 0 });
+    #[cfg(not(target_arch = "aarch64"))]
+    round_ties_even_soft(x)
+}
+
+// `round_ties_even` from IEEE `+`/`-` alone (tested on every target).
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline(always)]
+pub(crate) fn round_ties_even_soft(x: f64) -> f64 {
+    const TWO_52: f64 = 4_503_599_627_370_496.0;
+    let a = abs_f64(x);
+    // False for NaN; `|x| >= 2^52` and the infinities are already integers.
+    if a < TWO_52 {
+        // `a + 2^52` lies in `[2^52, 2^53)`, whose ulp is 1: the sum rounds `a` to an integer, ties
+        // to even, and the subtraction is exact. The sign is `x`'s (`-0.3` -> `-0.0`).
+        let r = (a + TWO_52) - TWO_52;
+        f64::from_bits(r.to_bits() | (x.to_bits() & (1u64 << 63)))
+    } else {
+        x
     }
-    let frac_bits = 52 - exp as u32;
-    let half = 1u64 << (frac_bits - 1);
-    let mask = (1u64 << frac_bits) - 1;
-    let frac = abs & mask;
-    let mut out = abs & !mask;
-    if frac > half || (frac == half && (out & (1u64 << frac_bits)) != 0) {
-        out += 1u64 << frac_bits;
-    }
-    f64::from_bits(sign | out)
 }
 
 // IEEE-754 magic rounding bias `3 * 2^51`: for `|x| < 2^51`, `x + ROUND_MAGIC` rounds to even
@@ -714,8 +720,10 @@ pub(crate) trait Lanes: Copy {
         }
         (ps[0], es[0])
     }
-    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends.
+    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends, while the halves
+    // are at most `TOP_RADIX8_REACH` log2 levels past `leaf_log` (`core_block`).
     const TOP_RADIX8: bool = false;
+    const TOP_RADIX8_REACH: u32 = 0;
     // Store the `N` lanes of `re` (memory order, as `load` reads them) as `N` consecutive
     // `Complex { re, im: 0.0 }`. The default suits backends whose `store_complex` lane order is
     // memory order (scalar, NEON, Wasm); AVX2 and AVX-512 permute complex lanes and override it.
@@ -738,6 +746,13 @@ pub(crate) trait Lanes: Copy {
             j += 1;
         }
         (Self::load(tmp.as_ptr()), or_abs)
+    }
+    // Store `magic_unbias_i64` of each lane of `a`, then of `b`, at `dst[..N]` and `dst[N..2N]` in
+    // `store_complex(_, a, b)` order (`a` lane `j` of the `j`th `Complex`). `false`: no kernel, the
+    // caller unbiases through `store_complex`.
+    #[inline(always)]
+    unsafe fn store_unbiased_i64_pair(_dst: *mut i64, _a: Self, _b: Self) -> bool {
+        false
     }
     #[inline(always)]
     unsafe fn narrow_radix4(_x: *mut Complex, _n: usize, _inv: bool) -> bool {
@@ -1142,6 +1157,9 @@ impl Lanes for Neon {
     const N: usize = 2;
     const HAS_FMA: bool = true;
     const TOP_RADIX8: bool = true;
+    // Measured on the M1 with `leaf_log` 12: the fused pass saves 8-12% of a transform through
+    // `2^17` points (halves of `2^16`, 1 MiB) and costs 10-15% at `2^19` and `2^21`.
+    const TOP_RADIX8_REACH: u32 = 4;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Neon(core::arch::aarch64::vdupq_n_f64(x)) }
@@ -1186,6 +1204,15 @@ impl Lanes for Neon {
         let v = vld1q_s64(src);
         let a = vreinterpretq_u64_s64(vabsq_s64(v));
         (Neon(vcvtq_f64_s64(v)), vgetq_lane_u64::<0>(a) | vgetq_lane_u64::<1>(a))
+    }
+    // `store_complex` keeps NEON lanes in memory order, so each half is one integer subtract.
+    #[inline(always)]
+    unsafe fn store_unbiased_i64_pair(dst: *mut i64, a: Self, b: Self) -> bool {
+        use core::arch::aarch64::*;
+        let bits = vdupq_n_s64(ROUND_MAGIC_BITS);
+        vst1q_s64(dst, vsubq_s64(vreinterpretq_s64_f64(a.0), bits));
+        vst1q_s64(dst.add(2), vsubq_s64(vreinterpretq_s64_f64(b.0), bits));
+        true
     }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
@@ -1276,7 +1303,210 @@ impl Lanes for Neon {
         }
         true
     }
+    // 4 limbs per step: the AVX2 kernel's scale, magic-bias round to unsigned 52-bit digits, digit
+    // packing (lanes = limbs `k`, `k + 1`) and carry, with the `CHECK` distance kept in vectors.
+    #[inline(always)]
+    unsafe fn scale_and_accumulate_4<const CHECK: bool>(
+        coefs: *const f64,
+        out: *mut u64,
+        n_limbs: usize,
+        inv_s: f64,
+        carry: &mut i64,
+        dist: &mut f64,
+    ) -> bool {
+        use super::product::carry_limb;
+        use core::arch::aarch64::*;
+        debug_assert!(n_limbs.is_multiple_of(4));
+        let inv = vdupq_n_f64(inv_s);
+        let magic = vdupq_n_f64(ROUND_MAGIC);
+        // Two limbs from 8 coefficients at `p`: `(lo, hi)` per lane, as `limb_value` of the digits.
+        #[inline(always)]
+        unsafe fn pair<const CHECK: bool>(
+            p: *const f64,
+            inv: float64x2_t,
+            magic: float64x2_t,
+            dmax: &mut float64x2_t,
+        ) -> (uint64x2_t, uint64x2_t) {
+            let x = [vld1q_f64(p), vld1q_f64(p.add(2)), vld1q_f64(p.add(4)), vld1q_f64(p.add(6))];
+            let v = [0, 1, 2, 3].map(|i| vfmaq_f64(magic, x[i], inv));
+            if CHECK {
+                for i in 0..4 {
+                    let d = vabsq_f64(vsubq_f64(vmulq_f64(x[i], inv), vsubq_f64(v[i], magic)));
+                    *dmax = vmaxq_f64(*dmax, d);
+                }
+            }
+            // `u_k = d_k + 2^51` (`d_k` the signed digit); lanes: limb `k`, limb `k + 1`.
+            let mask52 = vdupq_n_u64((1u64 << 52) - 1);
+            let r = v.map(|v| vandq_u64(vreinterpretq_u64_f64(v), mask52));
+            let (u0, u1) = (vtrn1q_u64(r[0], r[2]), vtrn2q_u64(r[0], r[2]));
+            let (u2, u3) = (vtrn1q_u64(r[1], r[3]), vtrn2q_u64(r[1], r[3]));
+            // The bias of the packed `u_k` is `2^51 + ((1 << 3) + (1 << 19) + (1 << 35)) 2^64`.
+            let low16 = |u: uint64x2_t| vshlq_n_u64::<16>(vandq_u64(u, vdupq_n_u64(0xFFFF)));
+            let a = vaddq_u64(u0, low16(u1));
+            let b = vsubq_u64(vaddq_u64(vsraq_n_u64::<16>(u2, u1), low16(u3)), vdupq_n_u64(1 << 19));
+            let b2 = vsraq_n_u64::<32>(b, a);
+            let lo = vorrq_u64(vandq_u64(a, vdupq_n_u64(0xFFFF_FFFF)), vshlq_n_u64::<32>(b2));
+            let hi = vsubq_u64(vsraq_n_u64::<32>(vshrq_n_u64::<16>(u3), b2), vdupq_n_u64((1 << 3) | (1 << 19) | (1 << 35)));
+            (lo, hi)
+        }
+        let mut c = *carry;
+        let (mut d0, mut d1) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+        let mut k = 0;
+        while k < n_limbs {
+            let p = coefs.add(4 * k);
+            let (lo0, hi0) = pair::<CHECK>(p, inv, magic, &mut d0);
+            let (lo1, hi1) = pair::<CHECK>(p.add(8), inv, magic, &mut d1);
+            let dst = out.add(k);
+            *dst = carry_limb((vgetq_lane_u64::<0>(lo0), vgetq_lane_u64::<0>(hi0) as i64), &mut c);
+            *dst.add(1) = carry_limb((vgetq_lane_u64::<1>(lo0), vgetq_lane_u64::<1>(hi0) as i64), &mut c);
+            *dst.add(2) = carry_limb((vgetq_lane_u64::<0>(lo1), vgetq_lane_u64::<0>(hi1) as i64), &mut c);
+            *dst.add(3) = carry_limb((vgetq_lane_u64::<1>(lo1), vgetq_lane_u64::<1>(hi1) as i64), &mut c);
+            k += 4;
+        }
+        *carry = c;
+        if CHECK {
+            // `FMAX` propagates NaN, and so does `max_nan`.
+            let m = vmaxq_f64(d0, d1);
+            *dist = max_nan(*dist, max_nan(vgetq_lane_f64::<0>(m), vgetq_lane_f64::<1>(m)));
+        }
+        true
+    }
+    // Fused radix-16 leaf: `pass_4(q=4)` + 4-point butterflies over each 16-point block, one complex
+    // `(re, im)` per register. Same op graph as `double_layer(q=4)` + `narrow_radix4` up to product
+    // fusion (`bound.rs` models a FMA as a rounded product then a rounded sum): `bfly4_core` adds,
+    // with `x ± i y` as `fma(x, swap(y), ±1)`, exact like the add it replaces; `cmul`/`cmul_conj`
+    // as `fma(z, (c, c), fl(swap(z) * (∓s, ±s)))`; the compile-time `ROOT16` roots of `leaf_16_fast`
+    // on AVX2. The `j = 0` twiddles are exactly `1` and skipped (`z * 1 = z`).
+    #[inline(always)]
+    unsafe fn leaf_16_fast(x: *mut Complex, n: usize, inv: bool) -> bool {
+        use core::arch::aarch64::*;
+        debug_assert!(n.is_multiple_of(16));
+        let rot = vld1q_f64(if !inv { NEON_ROT_FWD.as_ptr() } else { NEON_ROT_INV.as_ptr() });
+        // `w = w16^(k j)` for `j = 1..4`, `k = 1..4`, as `(c, c)` and `(-s, s)` (forward) or `(s, -s)`.
+        let mut wc = [vdupq_n_f64(0.0); 9];
+        let mut ws = [vdupq_n_f64(0.0); 9];
+        let mut t = 0;
+        while t < 9 {
+            let w = NEON_LEAF16_ROOTS[t];
+            wc[t] = vdupq_n_f64(w.re);
+            let s = vld1q_f64([-w.im, w.im].as_ptr());
+            ws[t] = if !inv { s } else { vnegq_f64(s) };
+            t += 1;
+        }
+        // `z * w` (forward) or `z * conj(w)` (backward).
+        #[inline(always)]
+        unsafe fn tw(z: float64x2_t, c: float64x2_t, s: float64x2_t) -> float64x2_t {
+            vfmaq_f64(vmulq_f64(vextq_f64::<1>(z, z), s), z, c)
+        }
+        // Forward `bfly4_core`: `(x0 + x2) ± (x1 + x3)`, `(x0 - x2) ± (-i)(x1 - x3)`.
+        #[inline(always)]
+        unsafe fn fwd4(
+            x0: float64x2_t,
+            x1: float64x2_t,
+            x2: float64x2_t,
+            x3: float64x2_t,
+            rot: float64x2_t,
+        ) -> (float64x2_t, float64x2_t, float64x2_t, float64x2_t) {
+            let (t0, t2) = (vaddq_f64(x0, x2), vsubq_f64(x0, x2));
+            let (t1, d) = (vaddq_f64(x1, x3), vsubq_f64(x1, x3));
+            let ds = vextq_f64::<1>(d, d);
+            (vaddq_f64(t0, t1), vsubq_f64(t0, t1), vfmaq_f64(t2, ds, rot), vfmsq_f64(t2, ds, rot))
+        }
+        // Backward `bfly4_core`: `(x0 ± x1) ± (x2 + x3)`, `(x0 - x1) ± i (x2 - x3)`.
+        #[inline(always)]
+        unsafe fn inv4(
+            x0: float64x2_t,
+            x1: float64x2_t,
+            x2: float64x2_t,
+            x3: float64x2_t,
+            rot: float64x2_t,
+        ) -> (float64x2_t, float64x2_t, float64x2_t, float64x2_t) {
+            let (t0, t1) = (vaddq_f64(x0, x1), vsubq_f64(x0, x1));
+            let (t2, d) = (vaddq_f64(x2, x3), vsubq_f64(x2, x3));
+            let ds = vextq_f64::<1>(d, d);
+            (vaddq_f64(t0, t2), vfmaq_f64(t1, ds, rot), vsubq_f64(t0, t2), vfmsq_f64(t1, ds, rot))
+        }
+        let mut p = x as *mut f64;
+        let end = p.add(2 * n);
+        while p < end {
+            let ld = |k: usize| vld1q_f64(p.add(2 * k));
+            let mut v = [vdupq_n_f64(0.0); 16];
+            let mut k = 0;
+            while k < 16 {
+                v[k] = ld(k);
+                k += 1;
+            }
+            if !inv {
+                let mut j = 0;
+                while j < 4 {
+                    let (y0, y1, y2, y3) = fwd4(v[j], v[4 + j], v[8 + j], v[12 + j], rot);
+                    v[j] = y0;
+                    if j == 0 {
+                        (v[4], v[8], v[12]) = (y1, y2, y3);
+                    } else {
+                        let b = 3 * (j - 1);
+                        v[4 + j] = tw(y1, wc[b + 1], ws[b + 1]);
+                        v[8 + j] = tw(y2, wc[b], ws[b]);
+                        v[12 + j] = tw(y3, wc[b + 2], ws[b + 2]);
+                    }
+                    j += 1;
+                }
+                let mut a = 0;
+                while a < 16 {
+                    let (y0, y1, y2, y3) = fwd4(v[a], v[a + 1], v[a + 2], v[a + 3], rot);
+                    vst1q_f64(p.add(2 * a), y0);
+                    vst1q_f64(p.add(2 * a + 2), y1);
+                    vst1q_f64(p.add(2 * a + 4), y2);
+                    vst1q_f64(p.add(2 * a + 6), y3);
+                    a += 4;
+                }
+            } else {
+                let mut a = 0;
+                while a < 16 {
+                    (v[a], v[a + 1], v[a + 2], v[a + 3]) = inv4(v[a], v[a + 1], v[a + 2], v[a + 3], rot);
+                    a += 4;
+                }
+                let mut j = 0;
+                while j < 4 {
+                    let (x1, x2, x3) = if j == 0 {
+                        (v[4], v[8], v[12])
+                    } else {
+                        let b = 3 * (j - 1);
+                        (tw(v[4 + j], wc[b + 1], ws[b + 1]), tw(v[8 + j], wc[b], ws[b]), tw(v[12 + j], wc[b + 2], ws[b + 2]))
+                    };
+                    let (y0, y1, y2, y3) = inv4(v[j], x1, x2, x3, rot);
+                    vst1q_f64(p.add(2 * j), y0);
+                    vst1q_f64(p.add(2 * j + 8), y1);
+                    vst1q_f64(p.add(2 * j + 16), y2);
+                    vst1q_f64(p.add(2 * j + 24), y3);
+                    j += 1;
+                }
+            }
+            p = p.add(32);
+        }
+        true
+    }
 }
+
+// `x + rot * swap(d)` is `x - i d` (forward) or `x + i d` (backward) for `d = (re, im)`.
+#[cfg(target_arch = "aarch64")]
+const NEON_ROT_FWD: [f64; 2] = [1.0, -1.0];
+#[cfg(target_arch = "aarch64")]
+const NEON_ROT_INV: [f64; 2] = [-1.0, 1.0];
+
+// `w16^(k j)` at `3 (j - 1) + (k - 1)` for `j, k = 1..4` (`w16^m = -w16^(m - 8)` past `ROOT16`).
+#[cfg(target_arch = "aarch64")]
+const NEON_LEAF16_ROOTS: [Complex; 9] = {
+    use super::transform::ROOT16;
+    let mut out = [Complex::ZERO; 9];
+    let mut t = 0;
+    while t < 9 {
+        let m = (t / 3 + 1) * (t % 3 + 1);
+        out[t] = if m < 8 { ROOT16[m] } else { Complex::new(-ROOT16[m - 8].re, -ROOT16[m - 8].im) };
+        t += 1;
+    }
+    out
+};
 
 // --- WebAssembly simd128 backend (2 f64 lanes) ---
 

@@ -5,7 +5,7 @@ use crate::dev::{
     fft_transform_order, find_fft_size, find_product_digits, product_raw, FftBackward, FftForward,
     FftSpectrum, SliceFftTwiddles, FFT_ODD_PARTS,
 };
-use crate::simd::{cap_lanes, max_nan, root_dd, round_ties_even, Complex};
+use crate::simd::{cap_lanes, max_nan, root_dd, round_ties_even, round_ties_even_soft, Complex};
 use crate::twiddles::{Tables, CACHE_FETCHES};
 use crate::{Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
@@ -85,6 +85,12 @@ pub(crate) fn test_sizes(max: usize, min_twos: u32) -> Vec<usize> {
 
 #[test]
 fn test_round_ties_even_matches_std() {
+    for round_ties_even in [round_ties_even, round_ties_even_soft] {
+        round_ties_even_matches_std(round_ties_even);
+    }
+}
+
+fn round_ties_even_matches_std(round_ties_even: fn(f64) -> f64) {
     let cases: &[f64] = &[
         0.0,
         0.25,
@@ -116,6 +122,19 @@ fn test_round_ties_even_matches_std() {
     for _ in 0..10_000 {
         let x: f64 = rng.gen_range(-1e15..1e15);
         assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "random mismatch at {x:?}");
+    }
+    // Random bit patterns (every exponent, subnormals and both signs), and halfway points by exponent.
+    for _ in 0..100_000 {
+        let x = f64::from_bits(rng.gen());
+        if !x.is_nan() {
+            assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "bits mismatch at {x:?}");
+        }
+    }
+    for e in 0..54 {
+        let half = (1u64 << e) as f64 - 0.5;
+        for x in [half, half + 1.0, -half, -half - 1.0] {
+            assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "halfway mismatch at {x:?}");
+        }
     }
 }
 
@@ -1252,7 +1271,7 @@ fn test_any_tuning_gives_the_same_results() {
     }
     assert_eq!(base.with_any_named("prefetch_from", None).unwrap().prefetch_from, None);
     assert_eq!(format!("{:?}", base.with_line(256)), "Tuning::preset(1).with_line(256)");
-    assert_eq!(format!("{:?}", base.with_leaf_log(12)), "Tuning::preset(1) leaf_log=12");
+    assert_eq!(format!("{:?}", base.with_leaf_log(8)), "Tuning::preset(1) leaf_log=8");
 
     // Every tuning must produce identical limbs and closely matching spectra/convolutions.
     let (a, b) = (limbs(400, 12), limbs(350, 13));
@@ -1462,4 +1481,82 @@ fn test_spectrum_expanded_operations_and_edge_cases() {
         rep.square();
     }
     assert_eq!(rep.reach(), usize::MAX);
+}
+
+// PERF-M8: every SIMD `Lanes::scale_and_accumulate_4` (NEON on AArch64; AVX2 with and without FMA on
+// x86-64 when the CPU has it) against an `i128` oracle: limbs, carry and `CHECK` distance, over
+// digits up to `|d| < 2^50` (the bound's limit), signed fractions, and exact ties (to even).
+#[test]
+fn test_simd_scale_and_accumulate_matches_i128() {
+    use crate::simd::Lanes;
+    fn check<V: Lanes>(name: &str) {
+        let mut rng = StdRng::seed_from_u64(77);
+        const SCALE: f64 = 64.0;
+        for case in 0..400 {
+            let limbs = 4 * (1 + case % 6);
+            let top = match case % 4 {
+                0 => 1i64 << 50,
+                1 => 1 << 17,
+                2 => 1 << 33,
+                _ => 2,
+            };
+            let mut coefs = vec![0.0f64; 4 * limbs];
+            let mut digits = vec![0i64; 4 * limbs];
+            let mut want_dist = 0.0f64;
+            for (c, d) in coefs.iter_mut().zip(&mut digits) {
+                let n = rng.gen_range(1 - top..top);
+                // A fraction in (-1/2, 1/2), or an exact tie, which rounds to even.
+                let frac = match rng.gen_range(0..8) {
+                    0 => 0.5,
+                    1 => -0.5,
+                    2 => 0.0,
+                    _ => rng.gen_range(-31i32..=31) as f64 / 64.0,
+                };
+                let s = n as f64 + frac;
+                if s.abs() >= (1u64 << 50) as f64 {
+                    continue;
+                }
+                *d = round_ties_even(s) as i64;
+                want_dist = want_dist.max((s - *d as f64).abs());
+                *c = s * SCALE;
+            }
+            let carry = rng.gen_range(-(1i64 << 40)..(1i64 << 40));
+            let mut want_carry = carry as i128;
+            let want: Vec<u64> = digits
+                .chunks_exact(4)
+                .map(|d| {
+                    let v = d.iter().rev().fold(0i128, |acc, &x| (acc << 16) + x as i128) + want_carry;
+                    want_carry = v >> 64;
+                    v as u64
+                })
+                .collect();
+            for check in [false, true] {
+                let mut out = vec![0u64; limbs];
+                let (mut c, mut dist) = (carry, 0.0f64);
+                // SAFETY: `coefs` holds `4 * limbs` values and `out` `limbs`.
+                let ran = unsafe {
+                    if check {
+                        V::scale_and_accumulate_4::<true>(coefs.as_ptr(), out.as_mut_ptr(), limbs, 1.0 / SCALE, &mut c, &mut dist)
+                    } else {
+                        V::scale_and_accumulate_4::<false>(coefs.as_ptr(), out.as_mut_ptr(), limbs, 1.0 / SCALE, &mut c, &mut dist)
+                    }
+                };
+                assert!(ran, "{name} has no kernel");
+                assert_eq!(out, want, "{name} limbs, case {case}, check {check}");
+                assert_eq!(c as i128, want_carry, "{name} carry, case {case}, check {check}");
+                if check {
+                    assert_eq!(dist, want_dist, "{name} distance, case {case}");
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    check::<crate::simd::Neon>("NEON");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        check::<crate::simd::Avx2NoFma>("AVX2 unfused");
+        if std::arch::is_x86_feature_detected!("fma") {
+            check::<crate::simd::Avx2>("AVX2+FMA");
+        }
+    }
 }

@@ -518,7 +518,7 @@
               </p>
               <ul class="arch-list">
                 <li>pass_4 (bfly4): true 3-multiply radix-4 saves 25% multiplies vs 2 radix-2 layers</li>
-                <li>top_pass_8: fuses odd-log2 top radix-2 + radix-4 on 32-reg CPUs (NEON, AVX-512) while half &le; leaf_len</li>
+                <li>top_pass_8: fuses odd-log2 top radix-2 + radix-4 on 32-reg CPUs (NEON, AVX-512) while log2(half) &le; leaf_log + TOP_RADIX8_REACH (4 on NEON, 0 on AVX-512)</li>
                 <li>core_even_block: depth-first traversal past 2^(leaf_log &amp; !1) keeps leaves cache-resident</li>
                 <li>narrow_run: bottom layers H &le; V::N run in 4 SIMD registers with ROOT4/8/16 &amp; custom narrow_radix4</li>
               </ul>
@@ -932,8 +932,8 @@ w<sub>n</sub><sup>d&middot;k</sup> = w<sub>run</sub><sup>d&middot;rev_r(l)</sup>
 
             <div class="control-row">
               <div class="field">
-                <label><code>leaf_log</code> (4..=30) <span id="t-leaf-val" style="color:var(--cyan);">11</span></label>
-                <input id="t-leaf" type="range" min="4" max="20" value="11" />
+                <label><code>leaf_log</code> (4..=30) <span id="t-leaf-val" style="color:var(--cyan);">12</span></label>
+                <input id="t-leaf" type="range" min="4" max="20" value="12" />
               </div>
               <div class="field">
                 <label><code>prefetch_from</code></label>
@@ -1062,9 +1062,11 @@ w<sub>n</sub><sup>d&middot;k</sup> = w<sub>run</sub><sup>d&middot;rev_r(l)</sup>
             </div>
             <p style="font-size:12.5px;color:var(--text-muted);margin:6px 0 0;">
               Two subtle hardware discoveries shaped <code>src/transform.rs</code>:
-              (1) Fusing <code>top_pass_8</code> above <code>leaf_log</code> caused 4&ndash;6% regression because 8 data + 4 twiddle
-              streams at power-of-two strides &ge; 16 KB aliased into the same L1 cache sets &rarr; solved by gating on
-              <code>half &le; leaf_len</code>.
+              (1) Fusing <code>top_pass_8</code> far above <code>leaf_log</code> regresses because its 8 data + 7 twiddle
+              streams at power-of-two strides &ge; <code>16 &lt;&lt; leaf_log</code> bytes alias into the same cache sets
+              &rarr; gated on <code>log2(half) &le; leaf_log + TOP_RADIX8_REACH</code>, with the halves then run depth-first.
+              The reach is 4 log2 levels on NEON (cores up to 2<sup>17</sup> points at <code>leaf_log = 12</code>; unlimited
+              reach cost 10&ndash;15% at 2<sup>19</sup> and 2<sup>21</sup> on the M1) and 0 on AVX-512 (halves must be leaves).
               (2) Even-log2 block parity is hoisted once outside the block loop in <code>cores_on</code> so small even-core
               loops avoid code-layout bloat from the fused radix-8 path.
             </p>

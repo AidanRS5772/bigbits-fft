@@ -770,13 +770,24 @@ unsafe fn leaf_even<V: Lanes, D: FftDir, const TOP_DONE: bool>(x: *mut Complex, 
     }
 }
 
-// Even-power-of-two block `n = 4^p`, depth-first past `leaf_log`.
+// Even-power-of-two block `n = 4^p`, depth-first past `leaf_log`; `TOP_DONE`: its top radix-4
+// pass was run by `top_pass_8`.
 #[inline(always)]
-unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_even: *const Complex, t: &Tuning, zp: bool) {
+unsafe fn core_even_block<V: Lanes, D: FftDir, const TOP_DONE: bool>(
+    x: *mut Complex,
+    n: usize,
+    core_even: *const Complex,
+    t: &Tuning,
+    zp: bool,
+) {
     debug_assert!(n.is_power_of_two() && n.trailing_zeros().is_multiple_of(2));
+    debug_assert!(!TOP_DONE || !zp);
     let log = n.trailing_zeros();
     let leaf_log = leaf_log(t);
     if log <= leaf_log {
+        if TOP_DONE {
+            return leaf_even::<V, D, true>(x, n, core_even);
+        }
         if !D::INV && zp {
             debug_assert!(n >= 64);
             pass_4::<V, D, true>(x, n / 4, core_even);
@@ -789,7 +800,7 @@ unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_e
     let mut at = 0;
     while at < n {
         if !D::INV {
-            let mut level = 0;
+            let mut level = TOP_DONE as u32;
             while level < levels {
                 let len = n >> (2 * level);
                 if at & (len - 1) == 0 {
@@ -806,7 +817,7 @@ unsafe fn core_even_block<V: Lanes, D: FftDir>(x: *mut Complex, n: usize, core_e
         at += leaf_len;
         if D::INV {
             let mut level = levels;
-            while level > 0 {
+            while level > TOP_DONE as u32 {
                 level -= 1;
                 let len = n >> (2 * level);
                 if at & (len - 1) == 0 {
@@ -837,16 +848,17 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
         return;
     }
     if n.trailing_zeros().is_multiple_of(2) {
-        return core_even_block::<V, D>(x, n, core_even, t, zp);
+        return core_even_block::<V, D, false>(x, n, core_even, t, zp);
     }
     if V::N > 1 && n < 2 * V::N {
         return core_block::<f64, D>(x, n, top_rad2, core_even, t, zp);
     }
     let half = n / 2;
-    // Only while the halves are leaves: above them the fused pass's eight data and four twiddle
-    // streams sit a power-of-two stride of at least `16 << leaf_log` bytes apart and share L1 sets.
-    let leaf_halves = half.trailing_zeros() <= leaf_log(t);
-    if V::TOP_RADIX8 && n / 8 >= min_q(V::N) && leaf_halves {
+    // Only while the halves are at most `TOP_RADIX8_REACH` levels past a leaf (the halves then run
+    // depth-first under the fused pass): further out, its eight data and seven twiddle streams sit a
+    // power-of-two stride of at least `16 << leaf_log` bytes apart and share cache sets.
+    let near_leaf = half.trailing_zeros() <= leaf_log(t) + V::TOP_RADIX8_REACH;
+    if V::TOP_RADIX8 && n / 8 >= min_q(V::N) && near_leaf {
         if !D::INV {
             if zp {
                 top_pass_8::<V, D, true>(x, n / 8, top_rad2, core_even);
@@ -854,8 +866,16 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
                 top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
             }
         }
-        leaf_even::<V, D, true>(x, half, core_even);
-        leaf_even::<V, D, true>(x.add(half), half, core_even);
+        if V::TOP_RADIX8_REACH == 0 {
+            // The halves are leaves: keep the depth-first loop out of this instantiation.
+            leaf_even::<V, D, true>(x, half, core_even);
+            leaf_even::<V, D, true>(x.add(half), half, core_even);
+        } else {
+            // One call site, so the depth-first loop is inlined once rather than per half.
+            for h in [x, x.add(half)] {
+                core_even_block::<V, D, true>(h, half, core_even, t, false);
+            }
+        }
         if D::INV {
             top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
         }
@@ -869,8 +889,8 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
         }
     }
     if half >= 2 * V::N || V::N == 1 {
-        core_even_block::<V, D>(x, half, core_even, t, false);
-        core_even_block::<V, D>(x.add(half), half, core_even, t, false);
+        core_even_block::<V, D, false>(x, half, core_even, t, false);
+        core_even_block::<V, D, false>(x.add(half), half, core_even, t, false);
     } else {
         narrow_tail::<V, D>(x, n, half / 2);
     }
@@ -1248,7 +1268,7 @@ unsafe fn cores_on<V: Lanes, D: FftDir>(
     let mut at = 0;
     if core.trailing_zeros().is_multiple_of(2) {
         while at < n {
-            core_even_block::<V, D>(x.add(at), core, core_even, t, false);
+            core_even_block::<V, D, false>(x.add(at), core, core_even, t, false);
             at += core;
         }
         return;
