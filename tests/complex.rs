@@ -31,8 +31,6 @@ fn complex_converts_from_and_into_pairs() {
         assert_eq!(bits(Complex::from([re, im])), bits(c));
         let a: [f64; 2] = c.into();
         assert_eq!((a[0].to_bits(), a[1].to_bits()), bits(c));
-        let t: (f64, f64) = c.into();
-        assert_eq!((t.0.to_bits(), t.1.to_bits()), bits(c));
     }
 }
 
@@ -46,24 +44,21 @@ fn complex_scalar_operators_match_componentwise_arithmetic() {
                 let mul = Complex::new(re * s, im * s);
                 let div = Complex::new(re / s, im / s);
                 assert_eq!(bits(c * s), bits(mul), "{c:?} * {s}");
-                assert_eq!(bits(s * c), bits(mul), "{s} * {c:?}");
                 assert_eq!(bits(c * s), bits(c.scale(s)), "{c:?} * {s} vs scale");
                 // Division divides each part (one rounding each), not multiplies by `1 / s`.
                 assert_eq!(bits(c / s), bits(div), "{c:?} / {s}");
-                let mut m = c;
-                m *= s;
-                assert_eq!(bits(m), bits(mul), "{c:?} *= {s}");
-                let mut d = c;
-                d /= s;
-                assert_eq!(bits(d), bits(div), "{c:?} /= {s}");
             }
         }
     }
-    // A literal scalar on either side needs no suffix.
-    assert_eq!(2.0 * Complex::new(1.0, -1.0), Complex::new(2.0, -2.0));
+    // A literal scalar needs no suffix.
+    assert_eq!(Complex::new(1.0, -1.0) * 2.0, Complex::new(2.0, -2.0));
     assert_eq!(Complex::new(1.0, -1.0) / 4.0, Complex::new(0.25, -0.25));
-    // 0.1 * 3 != 0.3, and 0.3 / 3 rounds once: no reciprocal.
-    assert_eq!((Complex::new(0.3, 0.3) / 3.0).re, 0.3 / 3.0);
+    // Division rounds once per part; it does not multiply by `1 / s`. These parts are ones where
+    // the two differ, so a reciprocal implementation fails here (and in the loop above).
+    for (x, s) in [(5.0f64, 3.0f64), (7e300, 1e300)] {
+        assert_ne!((x * (1.0 / s)).to_bits(), (x / s).to_bits(), "{x} / {s} must tell the two apart");
+        assert_eq!(bits(Complex::new(x, -x) / s), bits(Complex::new(x / s, -x / s)), "{x} / {s}");
+    }
 }
 
 #[test]

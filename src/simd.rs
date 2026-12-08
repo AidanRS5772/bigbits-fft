@@ -1,14 +1,14 @@
 //! Complex `f64` type, pure-`core` trigonometry and rounding, vector SIMD backends (`Lanes`),
 //! runtime x86-64 CPU detection in `core`, and compile-time/runtime dispatch macros.
 
-use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// A complex number in double-precision floating point (`re + i * im`), laid out as two
 /// consecutive `f64` values (`#[repr(C)]`, matching `[f64; 2]` and `num_complex::Complex<f64>`).
 ///
 /// It converts from a real `f64` (imaginary part `+0.0`), from `(re, im)` and `[re, im]`, and back
-/// into either pair. Besides complex `+`, `-`, `*` (and their assigning forms) and unary `-`, a real
-/// `f64` multiplies it from either side and divides it, rounding each part once: `c / s` divides
+/// into `[re, im]`. Besides complex `+`, `-`, `*` (and their assigning forms) and unary `-`, `c * s`
+/// and `c / s` take a real `f64` scalar `s` on the right, rounding each part once: `c / s` divides
 /// both parts by `s`; it does not multiply by `1 / s`. `Display` prints `re±imi`, such as `1.5-2i`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -120,35 +120,12 @@ impl Mul<f64> for Complex {
     }
 }
 
-/// `(s * re) + i * (s * im)`.
-impl Mul<Complex> for f64 {
-    type Output = Complex;
-    #[inline(always)]
-    fn mul(self, rhs: Complex) -> Complex {
-        Complex { re: self * rhs.re, im: self * rhs.im }
-    }
-}
-
-impl MulAssign<f64> for Complex {
-    #[inline(always)]
-    fn mul_assign(&mut self, rhs: f64) {
-        *self = self.scale(rhs);
-    }
-}
-
 /// `(re / s) + i * (im / s)`: each part divided by `s` and rounded once.
 impl Div<f64> for Complex {
     type Output = Self;
     #[inline(always)]
     fn div(self, rhs: f64) -> Self {
         Complex { re: self.re / rhs, im: self.im / rhs }
-    }
-}
-
-impl DivAssign<f64> for Complex {
-    #[inline(always)]
-    fn div_assign(&mut self, rhs: f64) {
-        *self = *self / rhs;
     }
 }
 
@@ -173,14 +150,6 @@ impl From<[f64; 2]> for Complex {
     #[inline(always)]
     fn from([re, im]: [f64; 2]) -> Self {
         Complex { re, im }
-    }
-}
-
-/// `(re, im)`.
-impl From<Complex> for (f64, f64) {
-    #[inline(always)]
-    fn from(c: Complex) -> Self {
-        (c.re, c.im)
     }
 }
 
