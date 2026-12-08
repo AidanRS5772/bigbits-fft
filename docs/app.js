@@ -458,7 +458,7 @@
       badge: "Core Subsystem",
       file: "src/preset.rs",
       section: "#tuning-nostd",
-      desc: "Compile-time target Tuning presets: leaf_log=11 & line=128 on AArch64; leaf_log=10 & line=64 on x86-64; prefetch enabled on AArch64/x86-64 and disabled on Wasm/other.",
+      desc: "Compile-time target Tuning presets: leaf_log=12 & line=128 on AArch64; leaf_log=10 & line=64 on x86-64; prefetch enabled on AArch64/x86-64 and disabled on Wasm/other.",
       uses: ["api-tuning"],
       callChain: [
         "PRESETS -> Tuning::preset(threads) -> Tuning::default()",
@@ -1102,9 +1102,9 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
     let mode = "product";
 
     const ARCH_PROPS = {
-      neon: { lanes: 2, topRadix8: true, leafLog: 11, label: "NEON (2)" },
+      neon: { lanes: 2, topRadix8: true, topRadix8Reach: 4, leafLog: 12, label: "NEON (2)" },
       avx2: { lanes: 4, topRadix8: false, leafLog: 10, label: "AVX2+FMA (4)" },
-      avx512: { lanes: 8, topRadix8: true, leafLog: 10, label: "AVX-512F (8)" },
+      avx512: { lanes: 8, topRadix8: true, topRadix8Reach: 0, leafLog: 10, label: "AVX-512F (8)" },
       wasm: { lanes: 2, topRadix8: false, leafLog: 10, label: "Wasm simd128 (2)" },
       scalar: { lanes: 1, topRadix8: false, leafLog: 10, label: "Scalar (1)" },
     };
@@ -1128,7 +1128,7 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
         oddLog &&
         arch.topRadix8 &&
         core / 8 >= minQ &&
-        trailingZeros(half) <= effLeafLog;
+        trailingZeros(half) <= effLeafLog + (arch.topRadix8Reach || 0);
 
       let evenCore = oddLog ? half : core;
       let topDone = false;
@@ -1790,7 +1790,7 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
   // ==========================================================================
 
   const PRESETS = {
-    aarch64: { leaf_log: 11, prefetch_from: 65536, prefetch_ahead: 64, line: 128 },
+    aarch64: { leaf_log: 12, prefetch_from: 65536, prefetch_ahead: 64, line: 128 },
     x86_64: { leaf_log: 10, prefetch_from: 65536, prefetch_ahead: 64, line: 64 },
     wasm: { leaf_log: 10, prefetch_from: null, prefetch_ahead: 0, line: 64 },
   };
@@ -1845,7 +1845,7 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
       impactEl.innerHTML =
         `Effective radix-4 cache leaf: <code>2<sup>${effLeaf}</sup> = ${fmtNum(leafPts)}</code> Complex points ` +
         `(<strong>${formatBytes(leafPts * 16)}</strong>). ` +
-        `Fused <code>top_pass_8</code> (on NEON/AVX-512) triggers for odd-log2 cores up to <code>${fmtNum(leafPts * 2)}</code> points. ` +
+        `Fused <code>top_pass_8</code> triggers for odd-log2 cores up to <code>${fmtNum(leafPts * 32)}</code> points on NEON (<code>TOP_RADIX8_REACH = 4</code> log2 levels past the leaf) and <code>${fmtNum(leafPts * 2)}</code> on AVX-512 (reach 0). ` +
         `Outer radix-5/7 prefetch: ${pfrom === null ? "<strong>disabled</strong>" : `active for legs &ge; <code>${fmtNum(pfrom)}</code> pts (${fmtNum(pahead)} pts ahead)`}.`;
     }
 

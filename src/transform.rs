@@ -866,8 +866,16 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
                 top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
             }
         }
-        core_even_block::<V, D, true>(x, half, core_even, t, false);
-        core_even_block::<V, D, true>(x.add(half), half, core_even, t, false);
+        if V::TOP_RADIX8_REACH == 0 {
+            // The halves are leaves: keep the depth-first loop out of this instantiation.
+            leaf_even::<V, D, true>(x, half, core_even);
+            leaf_even::<V, D, true>(x.add(half), half, core_even);
+        } else {
+            // One call site, so the depth-first loop is inlined once rather than per half.
+            for h in [x, x.add(half)] {
+                core_even_block::<V, D, true>(h, half, core_even, t, false);
+            }
+        }
         if D::INV {
             top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
         }
