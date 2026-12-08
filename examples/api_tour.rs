@@ -6,6 +6,8 @@
 //! 1. `Product`: big integers' `u64` limbs in, carried product limbs out.
 //! 2. `Convolution`: linear or cyclic complex convolution over `Complex` (`f64`).
 //!    `SpectrumPlan`: reusable complex spectra, sums of shifted/scaled products, and band inversion.
+//!
+//! And `limb`: `Product`'s packed transforms of `u64` limbs kept as spectra, as `bigbits-ntt`'s.
 
 use bigbits_fft::{
     Complex, Convolution, FftError, Product, Shape, Sign, Spectrum, SpectrumPlan, SpectrumStorage,
@@ -23,6 +25,7 @@ fn main() -> Result<(), FftError> {
     on_the_stack::<64>()?;
     on_the_stack::<512>()?;
     middle_product()?;
+    limb_spectra()?;
     refusals();
     println!("every check passed");
     Ok(())
@@ -260,6 +263,72 @@ fn middle_product() -> Result<(), FftError> {
     let full = naive_conv(&long, &short, None);
     assert!(rel_err(&band, &full[from..from + len]) < 1e-11);
     println!("SpectrumPlan: middle product band [{from}..{})", from + len);
+    Ok(())
+}
+
+fn limb_spectra() -> Result<(), FftError> {
+    use bigbits_fft::limb;
+    let t = Tuning::default();
+    // `a b + c d` on one plan: four forward transforms, two products summed in the spectrum, one
+    // carried inversion of `len + 1` limbs (the carry past them is 0 here).
+    let (a, b, c, d) = (limbs(700, 14), limbs(300, 15), limbs(500, 16), limbs(499, 17));
+    let len = a.len() + b.len() - 1;
+    let terms = limb::SpectrumPlan::term_weight(a.len(), b.len()) + limb::SpectrumPlan::term_weight(c.len(), d.len());
+    let plan = limb::SpectrumPlan::new(len, terms, &t)?;
+    assert!(plan.guaranteed() && plan.transform_len() >= 4 * (len + 1));
+    let w = plan.spectrum_len();
+    let mut store = vec![0u64; 5 * w];
+    let mut parts = store.chunks_exact_mut(w);
+    let mut next = || parts.next().unwrap();
+    let (sa, sb) = (plan.forward(&a, next()), plan.forward(&b, next()));
+    let (sc, sd) = (plan.forward(&c, next()), plan.forward(&d, next()));
+    let mut sum: limb::Spectrum = plan.zeroed(next());
+    sum.mul_add(&sa, &sb);
+    sum.mul_add(&sc, &sd);
+    assert!(sum.error_bound() < 0.5);
+    let mut out = vec![0u64; len + 1];
+    let carry = plan.invert_carried(sum, 0, &mut out)?;
+    let mut want = schoolbook(&a, &b);
+    let cd = schoolbook(&c, &d);
+    let mut k = 0u128;
+    for (i, wv) in want.iter_mut().enumerate() {
+        let s = *wv as u128 + cd.get(i).copied().unwrap_or(0) as u128 + k;
+        (*wv, k) = (s as u64, s >> 64);
+    }
+    assert_eq!((out, carry), (want, k as i64));
+
+    // A square modulo `B^m - 1` on lent tables: `m` limbs and a signed carry to fold end-around.
+    let m = limb::SpectrumPlan::cyclic_len(1000)?;
+    let weight = limb::SpectrumPlan::term_weight(m, m);
+    let mut tables = vec![0u64; limb::SpectrumPlan::cyclic_table_len(m, weight)?];
+    let cyclic = limb::SpectrumPlan::cyclic_in(m, weight, &mut tables, &t)?;
+    let x = limbs(m, 18);
+    let mut sx = cyclic.forward(&x, &mut store[..cyclic.spectrum_len()]);
+    sx.square();
+    let mut low = vec![0u64; m];
+    let carry = cyclic.invert_carried(sx, 0, &mut low)?;
+    // `x^2 = hi B^m + lo = hi + lo` (mod `B^m - 1`): compare `low + carry` with `lo + hi` from the schoolbook square.
+    let square = schoolbook(&x, &x);
+    let fold = |v: &mut Vec<u64>, add: &[u64], extra: i128| {
+        let mut k = extra;
+        for (i, wv) in v.iter_mut().enumerate() {
+            let s = *wv as i128 + add.get(i).copied().unwrap_or(0) as i128 + k;
+            (*wv, k) = (s as u64, s >> 64);
+        }
+        k
+    };
+    let (mut lhs, mut rhs) = (low, square[..m].to_vec());
+    let mut over = fold(&mut lhs, &[], carry as i128);
+    while over != 0 {
+        over = fold(&mut lhs, &[], over);
+    }
+    let mut over = fold(&mut rhs, &square[m..], 0);
+    while over != 0 {
+        over = fold(&mut rhs, &[], over);
+    }
+    let canonical = |v: Vec<u64>| if v.iter().all(|&l| l == u64::MAX) { vec![0; v.len()] } else { v };
+    assert_eq!(canonical(lhs), canonical(rhs));
+    println!("limb: a b + c d in one carried inversion; a square modulo B^{m} - 1");
     Ok(())
 }
 

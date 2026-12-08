@@ -1920,3 +1920,80 @@ fn test_spectrum_exact_guaranteed_and_checked() {
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// Limb spectra (`limb.rs`): the accumulator constant and the accumulating recombination
+// -----------------------------------------------------------------------------
+
+// `LIMB_K_ACC`, derived on the code: `recombine_acc`'s accumulator add (`cadd`, run here on `Tracked`)
+// rounds each component once, of exactly `acc + t`, so it errs by at most `u |acc + t|` a component.
+// `bound.rs` ("Limb spectra") turns one such add per term into `2 u Pi_j (1 + 2^-19)`; the committed
+// constant is `2 CMADD_ACC (1 + 2^-21)`, twice that, as the design fixes it.
+#[test]
+fn test_limb_constants_cover_derivation() {
+    use crate::bound::LIMB_K_ACC;
+    SOURCES.with(|s| s.borrow_mut().clear());
+    let input = |i: usize| {
+        let mut v = Tracked::ZERO;
+        v.lin[i] = Dd::ONE;
+        v
+    };
+    let (acc, term) = ((input(0), input(1)), (input(2), input(3)));
+    let sum = cadd::<Tracked>(acc, term);
+    let sources = SOURCES.with(|s| s.borrow().clone());
+    let mut roundings = 0.0f64;
+    for (c, out) in [sum.0, sum.1].iter().enumerate() {
+        for (i, d) in out.lin.iter().enumerate() {
+            let want = if i == c || i == c + 2 { 1.0 } else { 0.0 };
+            assert_eq!((d.hi, d.lo), (want, 0.0), "component {c} is not acc + t");
+        }
+        let used: Vec<usize> = (0..MAX_SOURCES).filter(|&o| out.err[o] != 0.0).collect();
+        assert_eq!(used.len(), 1, "component {c}: {} roundings", used.len());
+        let o = used[0];
+        assert_eq!(out.err[o].abs(), 1.0);
+        assert!(sources[o].lin.iter().zip(&out.lin).all(|(a, b)| *a == b.hi), "component {c} rounds another value");
+        roundings = roundings.max(out.err[o].abs());
+    }
+    let need = 2.0 * roundings * (1.0 + 2f64.powi(-19));
+    let got = LIMB_K_ACC as f64 / 65_536.0;
+    let committed = 2.0 * (2.0 + U) * (1.0 + 2f64.powi(-21));
+    assert!(got >= need && got >= committed, "LIMB_K_ACC {got}u below its derivation {need}u / {committed}u");
+    assert!(got < committed + 1e-4, "LIMB_K_ACC {got}u loose against {committed}u");
+}
+
+// The accumulating recombination on every backend: fresh, it is the in-place recombination bit for
+// bit (so `MU` covers it); accumulating, each component is one IEEE add of that to the accumulator.
+#[test]
+fn test_accumulating_recombination_is_one_add() {
+    use crate::product::recombine_acc;
+    let mut rng = StdRng::seed_from_u64(53);
+    for m in test_sizes(if RELEASE { 1 << 13 } else { 1 << 9 }, 1) {
+        let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
+        let lent = ProductLent::build(2 * m, &mut words);
+        let roots = exact_roots(&lent.complex, m);
+        let points = |rng: &mut StdRng| -> Vec<Complex> {
+            (0..m).map(|_| Complex::new(rng.gen_range(-1e6..1e6), rng.gen_range(-1e6..1e6))).collect()
+        };
+        let (za, zb, acc) = (points(&mut rng), points(&mut rng), points(&mut rng));
+        let bits = |z: &[Complex]| z.iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect::<Vec<_>>();
+        each_backend(|_, on| {
+            for sqr in [false, true] {
+                let mut in_place = za.clone();
+                let mut fresh = acc.clone();
+                let mut added = acc.clone();
+                if sqr {
+                    recombine::<true>(&mut in_place, &[], lent.recombine, &roots);
+                    recombine_acc::<true, true>(&mut fresh, &za, &[], lent.recombine, &roots);
+                    recombine_acc::<true, false>(&mut added, &za, &[], lent.recombine, &roots);
+                } else {
+                    recombine::<false>(&mut in_place, &zb, lent.recombine, &roots);
+                    recombine_acc::<false, true>(&mut fresh, &za, &zb, lent.recombine, &roots);
+                    recombine_acc::<false, false>(&mut added, &za, &zb, lent.recombine, &roots);
+                }
+                assert!(bits(&fresh) == bits(&in_place), "m={m} sqr={sqr} ({on}): a fresh recombination differs");
+                let want: Vec<Complex> = acc.iter().zip(&in_place).map(|(a, t)| Complex::new(a.re + t.re, a.im + t.im)).collect();
+                assert!(bits(&added) == bits(&want), "m={m} sqr={sqr} ({on}): an accumulation is not one add");
+            }
+        });
+    }
+}

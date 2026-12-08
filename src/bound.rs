@@ -42,6 +42,10 @@
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core`.
 //!
+//! Recombination (`recombine_pair`, every `recombine_range`): `MU`. Its out-of-place `ACC` variant
+//! (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an accumulator, one rounding
+//! a component (`LIMB_K_ACC`, "Limb spectra" below).
+//!
 //! A `2^t` core runs: untwiddled radix-2 (`t = 1`); top twiddled radix-2 (`t >= 3` odd);
 //! `floor(t/2) - 1` twiddled radix-4 + untwiddled radix-4 (`t >= 2`). AVX-512 (`t >= 4`) replaces
 //! the last twiddled radix-4 with two literal radix-2 layers; `K` takes the max of both sums.
@@ -725,7 +729,7 @@ const fn error_k_parts(part: usize, twos: usize) -> u64 {
 }
 
 // `K(m)` in units of `u / 2^16`, rounded up.
-const fn error_k(m: usize) -> u64 {
+pub(crate) const fn error_k(m: usize) -> u64 {
     let Some((part, twos)) = size_parts(m) else {
         panic!("not a transform size");
     };
@@ -759,7 +763,13 @@ pub(crate) const fn max_checked_norm_product(digits: usize) -> u128 {
 // Least `(digits, k_sq)` in the guaranteed range, else checked range, within table/scratch slopes.
 pub(crate) const fn find_product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     let Some(limbs) = len_a.checked_add(len_b) else { return None };
-    let p = norm_product(len_a, len_b);
+    find_product_plan_for(limbs, norm_product(len_a, len_b))
+}
+
+// Least `(digits, k_sq)` holding `limbs` limbs with `p K^2` in the guaranteed range, else in the
+// checked range, among the sizes whose tables and scratch are within `PRODUCT_*_LINE` of `limbs`.
+// `Product` passes its pair's `(4 len_a + 3)(4 len_b + 3)`, a limb spectrum its squared weight budget.
+pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usize, u128)> {
     let (table_cap, scratch_cap) = (
         PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128,
         PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128,
@@ -838,6 +848,41 @@ pub(crate) fn operand_bound(m: usize, norm_a_sq: u128, norm_b_sq: u128) -> f64 {
     let root = if root * root < p { root + 1 } else { root };
     error_bound(m, root as f64 * (1.0 + 1e-15))
 }
+
+// --- Limb spectra (`limb.rs`): the exact sum `S` ---
+//
+// A degree-2 `limb::Spectrum` is a sum of terms `T_j = x_j y_j`, each recombined from two forward
+// transforms with `Product`'s op graph (`recombine_pair`, so `MU`) and stored into a fresh
+// accumulator (`mul_assign`, `square`, a first `mul_add`) or added to it with one rounding per
+// component (`recombine_acc::<_, false>`). After the backward transform and the `1 / 4m` scale its
+// error is at most `B = S 2^-69`, with `S` exact in `u128` (saturating):
+//
+//   S = sum_j k w_j + LIMB_K_ACC sum_(j added) Pi_j,   Pi_j = w_1 + ... + w_j,
+//
+// where `k = K(m)` (`error_k`, in `2^-69` units) and `w_j = ceil(sqrt(n_x n_y)) >= ||x_j|| ||y_j||`
+// from the exact or length-bounded (`2^30 (4 len + 3)`) digit norms `n`.
+// - **Terms.** The product argument (module docs) is linear: a term's forward and recombination
+//   errors add to the 1-norm of the sum, the backward error and the scale act on the sum of the
+//   terms' 1-norms, so each term's share is the product's, `K u ||x_j|| ||y_j||`.
+// - **Adds.** `fl(acc + t)` errs by at most `u |acc + t|` a component, so the `j`-th add by at most
+//   `u ||acc_j||_1 <= u 8m Pi_j (1 + 2^-20)`: `(1 + rho_f)^2 (1 + mu) <= 1 + 2^-21` bounds a term's
+//   1-norm growth, and the earlier adds' errors `2 j u < 2^-25` (each `w >= 1`, so `S < 2^69` admits
+//   fewer than `2^26` adds). The backward transform and the scale (`(1 + rho_b)(1 + sigma) / 4m`) turn
+//   it into `2 u Pi_j (1 + 2^-19)`, which `LIMB_K_ACC = 2 CMADD_ACC (1 + 2^-21) ~ 4u` covers twice over.
+// - **Check.** `S < 2^68` (`B < 1/2`) is exact. Up to `2^69` the scale measures the window's rounding
+//   distance `d` and `fl(B + d) < 1` proves it, as `Product`'s check. Past it the inversion is
+//   refused before any transform. Every `k > 16 u` (proved below), so `S < 2^69` keeps `Pi < 2^49`
+//   and every coefficient under `2^49` (magic rounding and `limb_value` need `2^50`), a carried
+//   band's carry under `2^34`.
+// - **A priori.** A single plain term whose lengths pass `Product`'s own rule
+//   `K^2 (4 len_x + 3)(4 len_y + 3) < 2^76` is exact without `S` (which rounds each `w` up and so
+//   can reach `2^68` at that rule's edge): what makes `limb::SpectrumPlan::guaranteed` a guarantee.
+pub(crate) const LIMB_K_ACC: u64 = {
+    let k = 2 * CMADD_ACC;
+    k + (k >> 21) + 1
+};
+pub(crate) const LIMB_EXACT_S: u128 = 1 << 68;
+pub(crate) const LIMB_CHECKED_S: u128 = 1 << 69;
 
 // `Product::MAX_SQUARE_LIMBS` and `Product::MAX_CHECKED_SQUARE_LIMBS` (public contracts): the
 // longest guaranteed and the longest checked square, tied to the plan search below. The plan of

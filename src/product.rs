@@ -146,9 +146,16 @@ fn decompose_packed_slice(buf: &[u64], coefs: &mut [f64], carry: &mut bool) {
     }
 }
 
+// The balanced 16-bit digits of a trimmed, nonempty `buf`: through its highest nonzero digit, which
+// `decompose_packed` keeps unsigned so balancing never grows the digit count.
+#[inline(always)]
+pub(crate) fn digit_len(buf: &[u64]) -> usize {
+    (buf.len() - 1) * 4 + (buf[buf.len() - 1].ilog2() as usize) / 16 + 1
+}
+
 // Decompose `buf` into balanced 16-bit `f64` digits in `dst`. When `NORM`, computes exact `||a||_2^2`
 // in L1-hot 512-limb chunks (deferring zero-fill); otherwise zero-fills up to `zero_to` points.
-fn decompose_packed<const NORM: bool>(buf: &[u64], dst: &mut [Complex], zero_to: usize) -> u128 {
+pub(crate) fn decompose_packed<const NORM: bool>(buf: &[u64], dst: &mut [Complex], zero_to: usize) -> u128 {
     const CHUNK_LIMBS: usize = 512;
     debug_assert!(!buf.is_empty() && buf[buf.len() - 1] != 0 && dst.len() * 2 >= buf.len() * 4);
     debug_assert!(NORM || (zero_to >= buf.len() * 2 && zero_to <= dst.len()));
@@ -165,7 +172,7 @@ fn decompose_packed<const NORM: bool>(buf: &[u64], dst: &mut [Complex], zero_to:
         coefs[buf.len() * 4..zero_to * 2].fill(0.0);
     }
     // Keep highest nonzero digit unsigned so balancing never grows digit length.
-    let len16 = (buf.len() - 1) * 4 + (buf[buf.len() - 1].ilog2() as usize) / 16 + 1;
+    let len16 = digit_len(buf);
     let carried = if len16 == 4 * buf.len() {
         carry
     } else {
@@ -195,11 +202,37 @@ fn decompose_packed<const NORM: bool>(buf: &[u64], dst: &mut [Complex], zero_to:
     total
 }
 
-// Stages'-order real-FFT recombination: `za[k], za[m-k]` (+ `zb` if `!SQR`) -> `4 * Zc`.
+// One mirror pair of the stages'-order real-FFT recombination: `za[k], za[m-k]` (and `zb`'s, unless
+// `SQR`) with root `w` -> `4 Zc` at `k` and at `m-k`. Every recombination kernel runs this op graph
+// (`MU` in `bound.rs` audits it).
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+fn recombine_pair<V: Lanes, const SQR: bool>(
+    (zak, zam): ((V, V), (V, V)),
+    (zbk, zbm): ((V, V), (V, V)),
+    w: (V, V),
+) -> ((V, V), (V, V)) {
+    let ea = (zak.0.vadd(zam.0), zak.1.vsub(zam.1));
+    let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
+    let (ec, oc) = if !SQR {
+        let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
+        let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
+        (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
+    } else {
+        let eo = cmul(ea, oa);
+        (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
+    };
+    ((ec.0.vsub(oc.1), ec.1.vadd(oc.0)), (ec.0.vadd(oc.1), oc.0.vsub(ec.1)))
+}
+
+// Stages'-order real-FFT recombination: `za[k], za[m-k]` (+ `zb` if `!SQR`) -> `4 Zc` in `dst`,
+// stored (`!ACC`; `dst` may be `za`, in place) or added to `dst` by `cadd` (`ACC`: one rounding a
+// component, `bound::LIMB_K_ACC`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool>(
-    za: *mut Complex,
+unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool, const ACC: bool>(
+    dst: *mut Complex,
+    za: *const Complex,
     zb: *const Complex,
     tw: *const Complex,
     fwd_off: usize,
@@ -211,35 +244,41 @@ unsafe fn recombine_range<V: Lanes, const SQR: bool, const TW: bool>(
     debug_assert!(len.is_multiple_of(V::N));
     let (za_f, za_r) = (za.add(fwd_off), za.add(rev_off));
     let (zb_f, zb_r) = if SQR { (zb, zb) } else { (zb.add(fwd_off), zb.add(rev_off)) };
+    let (dst_f, dst_r) = (dst.add(fwd_off), dst.add(rev_off));
     let tw_p = tw.add(tw_off);
     let bt = (V::splat(block_tw.re), V::splat(block_tw.im));
     let mut r = 0;
     while r < len {
-        let (zak, zam) = (V::load_complex(za_f.add(r)), V::load_complex_rev(za_r.sub(r)));
+        let za_pair = (V::load_complex(za_f.add(r)), V::load_complex_rev(za_r.sub(r)));
         let mut w = V::load_complex(tw_p.add(r));
         if TW {
             w = cmul(w, bt);
         }
-        let ea = (zak.0.vadd(zam.0), zak.1.vsub(zam.1));
-        let oa = (zak.1.vadd(zam.1), zam.0.vsub(zak.0));
-        let (ec, oc) = if !SQR {
-            let (zbk, zbm) = (V::load_complex(zb_f.add(r)), V::load_complex_rev(zb_r.sub(r)));
-            let eb = (zbk.0.vadd(zbm.0), zbk.1.vsub(zbm.1));
-            let ob = (zbk.1.vadd(zbm.1), zbm.0.vsub(zbk.0));
-            (cmadd(cmul(ea, eb), cmul(oa, ob), w), cmadd(cmul(ea, ob), oa, eb))
+        let zb_pair = if SQR { za_pair } else { (V::load_complex(zb_f.add(r)), V::load_complex_rev(zb_r.sub(r))) };
+        let (at_k, at_mk) = recombine_pair::<V, SQR>(za_pair, zb_pair, w);
+        if ACC {
+            let (acc_k, acc_mk) = (V::load_complex(dst_f.add(r)), V::load_complex_rev(dst_r.sub(r)));
+            let (sum_k, sum_mk) = (cadd(acc_k, at_k), cadd(acc_mk, at_mk));
+            V::store_complex(dst_f.add(r), sum_k.0, sum_k.1);
+            V::store_complex_rev(dst_r.sub(r), sum_mk.0, sum_mk.1);
         } else {
-            let eo = cmul(ea, oa);
-            (cmadd(csqr(ea), csqr(oa), w), cadd(eo, eo))
-        };
-        V::store_complex(za_f.add(r), ec.0.vsub(oc.1), ec.1.vadd(oc.0));
-        V::store_complex_rev(za_r.sub(r), ec.0.vadd(oc.1), oc.0.vsub(ec.1));
+            V::store_complex(dst_f.add(r), at_k.0, at_k.1);
+            V::store_complex_rev(dst_r.sub(r), at_mk.0, at_mk.1);
+        }
         r += V::N;
     }
 }
 
+// The whole recombination of `m` points of `za` (and `zb`) into `dst`, which may be `za`.
 #[inline(always)]
-unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) {
-    let m = za.len();
+unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    m: usize,
+    rec_tw: &[Complex],
+    roots: &[Complex],
+) {
     debug_assert!(m >= 2 && m.is_multiple_of(2));
     let (part, twos) = size_parts(m).expect("valid packed complex size");
     let odd = FFT_ODD_PARTS[part];
@@ -248,19 +287,29 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
     debug_assert!(roots.len() > (odd - 1) / 2, "recombination of {m} points lent {} block roots", roots.len());
 
     // Self-conjugate endpoints in block 0: slot 0 (`w = +1`) and slot 1 (`w = -1`).
-    let (a0, a1) = (za[0], za[1]);
-    let (b0, b1) = if SQR { (a0, a1) } else { (zb[0], zb[1]) };
-    za[0] = Complex::new(4.0 * (a0.re * b0.re + a0.im * b0.im), 4.0 * (a0.re * b0.im + a0.im * b0.re));
-    za[1] = Complex::new(4.0 * (a1.re * b1.re - a1.im * b1.im), 4.0 * (a1.re * b1.im + a1.im * b1.re));
+    let (a0, a1) = (*za, *za.add(1));
+    let (b0, b1) = if SQR { (a0, a1) } else { (*zb, *zb.add(1)) };
+    let e0 = Complex::new(4.0 * (a0.re * b0.re + a0.im * b0.im), 4.0 * (a0.re * b0.im + a0.im * b0.re));
+    let e1 = Complex::new(4.0 * (a1.re * b1.re - a1.im * b1.im), 4.0 * (a1.re * b1.im + a1.im * b1.re));
+    if ACC {
+        let (d0, d1) = ((*dst).re, (*dst).im);
+        let (d2, d3) = ((*dst.add(1)).re, (*dst.add(1)).im);
+        let ((s0, s1), (s2, s3)) = (cadd((d0, d1), (e0.re, e0.im)), cadd((d2, d3), (e1.re, e1.im)));
+        *dst = Complex::new(s0, s1);
+        *dst.add(1) = Complex::new(s2, s3);
+    } else {
+        *dst = e0;
+        *dst.add(1) = e1;
+    }
 
-    let (ap, bp, tp) = (za.as_mut_ptr(), zb.as_ptr(), rec_tw.as_ptr());
+    let tp = rec_tw.as_ptr();
     let mut half = 1;
     while half < core / 2 {
         let (fwd_off, rev_off, tw_off) = (2 * half, 4 * half - 1, if pure_pow2 { half } else { 2 * half });
         if half >= V::N {
-            recombine_range::<V, SQR, false>(ap, bp, tp, fwd_off, rev_off, tw_off, half, Complex::ONE);
+            recombine_range::<V, SQR, false, ACC>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE);
         } else {
-            recombine_range::<f64, SQR, false>(ap, bp, tp, fwd_off, rev_off, tw_off, half, Complex::ONE);
+            recombine_range::<f64, SQR, false, ACC>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE);
         }
         half *= 2;
     }
@@ -270,15 +319,41 @@ unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Comp
         let rev_off = RESIDUE_BLOCKS[part][odd - r] as usize * core + core - 1;
         let bt = roots[r];
         if core >= V::N {
-            recombine_range::<V, SQR, true>(ap, bp, tp, fwd_off, rev_off, 0, core, bt);
+            recombine_range::<V, SQR, true, ACC>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt);
         } else {
-            recombine_range::<f64, SQR, true>(ap, bp, tp, fwd_off, rev_off, 0, core, bt);
+            recombine_range::<f64, SQR, true, ACC>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt);
         }
+    }
+}
+
+#[inline(always)]
+unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) {
+    debug_assert!(SQR || zb.len() >= za.len());
+    let (m, p) = (za.len(), za.as_mut_ptr());
+    recombine_to::<V, SQR, false>(p, p, zb.as_ptr(), m, rec_tw, roots);
+}
+
+// Out of place into `acc`: stores the recombination when `FRESH`, else adds it to `acc`.
+#[inline(always)]
+unsafe fn recombine_acc_on<V: Lanes, const SQR: bool, const FRESH: bool>(
+    acc: &mut [Complex],
+    za: &[Complex],
+    zb: &[Complex],
+    rec_tw: &[Complex],
+    roots: &[Complex],
+) {
+    let m = acc.len();
+    assert!(za.len() == m && (SQR || zb.len() == m), "a recombination into {m} points was given {} and {}", za.len(), zb.len());
+    if FRESH {
+        recombine_to::<V, SQR, false>(acc.as_mut_ptr(), za.as_ptr(), zb.as_ptr(), m, rec_tw, roots);
+    } else {
+        recombine_to::<V, SQR, true>(acc.as_mut_ptr(), za.as_ptr(), zb.as_ptr(), m, rec_tw, roots);
     }
 }
 
 // `roots`: `w_m^r` for every `r <= (odd - 1) / 2` (`exact_roots`), so block twiddles are read, not computed.
 by_arch!(pub(crate) fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
+by_arch!(pub(crate) fn recombine_acc<const SQR: bool, const FRESH: bool>(acc: &mut [Complex], za: &[Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_acc_on);
 
 // Diagnostic `ERR == true` path (`dev::product_raw`): exact scale-and-round + carry, tracking max rounding error.
 // `proven`: the lengths are guaranteed a priori, so the carries are an exact product's. This path checks
@@ -332,18 +407,28 @@ pub(crate) fn carry_limb((lo, hi): (u64, i64), carry: &mut i64) -> u64 {
     out
 }
 
-// Single-pass SIMD scale by `1 / scale`, magic-bias round, and carry (`CHECK`: raises `dist` to `max |fl(x / scale) - n|`).
+// One limb's four digits at `coefs[4 idx..]`, scaled by `inv_s` and rounded (`CHECK`: raising `dist`).
 #[inline(always)]
-unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> u64 {
-    let inv_s = 1.0 / scale as f64;
-    let coefs = x.as_ptr() as *const f64;
-    let total_limbs = x.len() / 2;
-    let n_out = out.len();
-    debug_assert!(total_limbs >= n_out);
-    let mut carry = 0i64;
+unsafe fn scaled_limb<const CHECK: bool>(coefs: *const f64, idx: usize, inv_s: f64, dist: &mut f64) -> (u64, i64) {
+    let p = coefs.add(4 * idx);
+    let d = [0, 1, 2, 3].map(|j| {
+        let s = *p.add(j) * inv_s;
+        let n = magic_unbias_i64(s + ROUND_MAGIC);
+        if CHECK {
+            *dist = dist.max(abs_f64(s - n as f64));
+        }
+        n
+    });
+    limb_value(d)
+}
 
+// Single-pass SIMD scale by `inv_s`, magic-bias round, and carry of the `out.len()` limbs at `coefs`
+// into `out`, continuing `carry` (`CHECK`: raises `dist` to `max |fl(x / scale) - n|`).
+#[inline(always)]
+unsafe fn scale_limbs<V: Lanes, const CHECK: bool>(coefs: *const f64, inv_s: f64, out: &mut [u64], carry: &mut i64, dist: &mut f64) {
+    let n_out = out.len();
     let whole4 = n_out & !3;
-    let done = if whole4 > 0 && V::scale_and_accumulate_4::<CHECK>(coefs, out.as_mut_ptr(), whole4, inv_s, &mut carry, dist) {
+    let done = if whole4 > 0 && V::scale_and_accumulate_4::<CHECK>(coefs, out.as_mut_ptr(), whole4, inv_s, carry, dist) {
         whole4
     } else {
         let (inv, magic) = (V::splat(inv_s), V::splat(ROUND_MAGIC));
@@ -365,31 +450,31 @@ unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], sc
             }
             for (k, limb) in chunk.iter_mut().enumerate() {
                 let d = [0, 1, 2, 3].map(|j| magic_unbias_i64(tmp[4 * k + j]));
-                *limb = carry_limb(limb_value(d), &mut carry);
+                *limb = carry_limb(limb_value(d), carry);
             }
         }
         whole
     };
-    let digits = |idx: usize, dist: &mut f64| {
-        let p = coefs.add(4 * idx);
-        let d = [0, 1, 2, 3].map(|j| {
-            let s = *p.add(j) * inv_s;
-            let n = magic_unbias_i64(s + ROUND_MAGIC);
-            if CHECK {
-                *dist = dist.max(abs_f64(s - n as f64));
-            }
-            n
-        });
-        limb_value(d)
-    };
     for (idx, limb) in out.iter_mut().enumerate().skip(done) {
-        *limb = carry_limb(digits(idx, dist), &mut carry);
+        *limb = carry_limb(scaled_limb::<CHECK>(coefs, idx, inv_s, dist), carry);
     }
+}
+
+// `Product`'s scale: the limbs into `out`, then its top limb (`CHECK`: raises `dist` as `scale_limbs`).
+#[inline(always)]
+unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> u64 {
+    let inv_s = 1.0 / scale as f64;
+    let coefs = x.as_ptr() as *const f64;
+    let total_limbs = x.len() / 2;
+    let n_out = out.len();
+    debug_assert!(total_limbs >= n_out);
+    let mut carry = 0i64;
+    scale_limbs::<V, CHECK>(coefs, inv_s, out, &mut carry, dist);
     // An exact product leaves no carry past its top limb, and none below 0. Only a proven product is
     // held to that: a `CHECK` run is not proven until its caller tests `bound + dist < 1`, and a
     // wrongly rounded coefficient here must become `Unproven` there, not a panic.
     if n_out < total_limbs {
-        let w = carry_limb(digits(n_out, dist), &mut carry);
+        let w = carry_limb(scaled_limb::<CHECK>(coefs, n_out, inv_s, dist), &mut carry);
         if !CHECK {
             debug_assert_eq!(carry, 0, "product top carry overflow: {carry}");
         }
@@ -403,6 +488,19 @@ unsafe fn scale_and_accumulate_on<V: Lanes, const CHECK: bool>(x: &[Complex], sc
 }
 
 by_arch!(fn scale_and_accumulate<const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> u64 => scale_and_accumulate_on);
+
+// A carried band (`limb::SpectrumPlan::invert_carried`): the `out.len()` limbs of `x` (at least
+// `2 out.len()` points) scaled by `1 / scale` and carried into `out`; returns the signed carry out of
+// the last, `floor(V / B^len)` (`CHECK`: raises `dist` as `scale_limbs`).
+#[inline(always)]
+unsafe fn scale_and_carry_on<V: Lanes, const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> i64 {
+    assert!(x.len() >= 2 * out.len(), "a band of {} limbs from {} points", out.len(), x.len());
+    let mut carry = 0i64;
+    scale_limbs::<V, CHECK>(x.as_ptr() as *const f64, 1.0 / scale as f64, out, &mut carry, dist);
+    carry
+}
+
+by_arch!(pub(crate) fn scale_and_carry<const CHECK: bool>(x: &[Complex], scale: usize, out: &mut [u64], dist: &mut f64) -> i64 => scale_and_carry_on);
 
 // The exact sum of squares of `x`'s balanced digits (integers of magnitude at most `2^16`): f64
 // sums over blocks of `2^20` digits, where every partial sum is an integer below `2^53` and so
@@ -451,7 +549,7 @@ pub(crate) fn digit_norm_sq(z: &[Complex], limbs: usize) -> u128 {
 }
 
 #[inline(always)]
-fn trim(mut x: &[u64]) -> &[u64] {
+pub(crate) fn trim(mut x: &[u64]) -> &[u64] {
     while let Some((&0, rest)) = x.split_last() {
         x = rest;
     }
@@ -521,6 +619,74 @@ struct Operands<'a> {
     guaranteed: bool,
 }
 
+// A packed transform of `m` points on tables `tw`: its stage tables (unless `m` is a power of two)
+// and zero-padding cutoff, shared by the forwards and the backward that run over it.
+pub(crate) struct Packed<'a, T: FftTwiddles> {
+    tw: &'a T,
+    tables: Option<StageTables<'a>>,
+    cutoff: usize,
+}
+
+impl<'a, T: FftTwiddles> Packed<'a, T> {
+    #[inline(always)]
+    pub(crate) fn new(m: usize, tw: &'a T) -> Self {
+        let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
+        let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(m), StageTables::zp_cutoff);
+        Packed { tw, tables, cutoff }
+    }
+
+    // The backward transform of `z` (stages' order in, natural order out, unscaled), in place.
+    #[inline(always)]
+    pub(crate) fn backward(&self, z: &mut [Complex], tuning: &Tuning) {
+        match &self.tables {
+            None => super::transform::core_2::<FftBackward>(z, self.tw.top_rad2(), self.tw.core_even(), tuning, false),
+            Some(tables) => transform_with_tables::<FftBackward>(z, tables, tuning, false),
+        }
+    }
+}
+
+// The forward half of a product, for one trimmed nonempty operand `x`: its balanced digits in `z`
+// (decomposed here, or already, unpadded, when `decomposed`), zero-filled as far as the transform
+// reads, and transformed in place into stages' order.
+#[inline(always)]
+pub(crate) fn forward_packed<T: FftTwiddles>(p: &Packed<'_, T>, x: &[u64], z: &mut [Complex], decomposed: bool, tuning: &Tuning) {
+    let zp = 2 * x.len() <= p.cutoff;
+    let fill = if zp { p.cutoff } else { z.len() };
+    if decomposed {
+        z[2 * x.len()..fill].fill(Complex::ZERO);
+    } else {
+        decompose_packed::<false>(x, z, fill);
+    }
+    match &p.tables {
+        None => super::transform::core_2::<FftForward>(z, p.tw.top_rad2(), p.tw.core_even(), tuning, zp),
+        Some(tables) => transform_with_tables::<FftForward>(z, tables, tuning, zp),
+    }
+}
+
+// The backward half of a product: the backward transform of `za` (`4 Zc`), then its scale and carry
+// into `limbs` and the top limb. `bound`: the checked call's operand bound (below 1), or 0.
+#[inline(always)]
+fn backward_scale<const ERR: bool, T: FftTwiddles>(
+    p: &Packed<'_, T>,
+    za: &mut [Complex],
+    limbs: &mut [u64],
+    bound: f64,
+    guaranteed: bool,
+    tuning: &Tuning,
+) -> Option<(u64, f64)> {
+    let m = za.len();
+    p.backward(za, tuning);
+    let mut dist = 0.0;
+    if ERR {
+        Some(scale_and_round_accumulate(za, 4 * m, limbs, guaranteed))
+    } else if bound < 0.5 {
+        Some((scale_and_accumulate::<false>(za, 4 * m, limbs, &mut dist), 0.0))
+    } else {
+        let top = scale_and_accumulate::<true>(za, 4 * m, limbs, &mut dist);
+        (bound + dist < 1.0).then_some((top, 0.0))
+    }
+}
+
 // The transforms, recombination and scale of a product `product_core` could not finish without them.
 fn product_transform<const ERR: bool>(
     Operands { a, b, checked, guaranteed }: Operands<'_>,
@@ -532,54 +698,18 @@ fn product_transform<const ERR: bool>(
     tuning: &Tuning,
 ) -> Option<(u64, f64)> {
     let m = za.len();
-    let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
-    let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(m), StageTables::zp_cutoff);
-    let fill = |zp: bool| if zp { cutoff } else { m };
-    let forward = |z: &mut [Complex], zp: bool| match &tables {
-        None => super::transform::core_2::<FftForward>(z, tw.top_rad2(), tw.core_even(), tuning, zp),
-        Some(tables) => transform_with_tables::<FftForward>(z, tables, tuning, zp),
-    };
-    let zp_a = 2 * a.len() <= cutoff;
-    let check = checked.is_some();
-    let bound = match checked {
-        Some(bound) => {
-            za[2 * a.len()..fill(zp_a)].fill(Complex::ZERO);
-            if let Some(b) = b {
-                zb_buf[2 * b.len()..fill(2 * b.len() <= cutoff)].fill(Complex::ZERO);
-            }
-            bound
-        }
-        None => {
-            decompose_packed::<false>(a, za, fill(zp_a));
-            0.0
-        }
-    };
-    forward(za, zp_a);
+    let p = Packed::new(m, tw);
+    let decomposed = checked.is_some();
+    forward_packed(&p, a, za, decomposed, tuning);
     let roots = exact_roots(tw, m);
     match b {
         Some(b) => {
-            let zp_b = 2 * b.len() <= cutoff;
-            if !check {
-                decompose_packed::<false>(b, zb_buf, fill(zp_b));
-            }
-            forward(zb_buf, zp_b);
+            forward_packed(&p, b, zb_buf, decomposed, tuning);
             recombine::<false>(za, zb_buf, rec_tw, &roots);
         }
         None => recombine::<true>(za, &[], rec_tw, &roots),
     }
-    match &tables {
-        None => super::transform::core_2::<FftBackward>(za, tw.top_rad2(), tw.core_even(), tuning, false),
-        Some(tables) => transform_with_tables::<FftBackward>(za, tables, tuning, false),
-    }
-    let mut dist = 0.0;
-    if ERR {
-        Some(scale_and_round_accumulate(za, 4 * m, limbs, guaranteed))
-    } else if bound < 0.5 {
-        Some((scale_and_accumulate::<false>(za, 4 * m, limbs, &mut dist), 0.0))
-    } else {
-        let top = scale_and_accumulate::<true>(za, 4 * m, limbs, &mut dist);
-        (bound + dist < 1.0).then_some((top, 0.0))
-    }
+    backward_scale::<ERR, _>(&p, za, limbs, checked.unwrap_or(0.0), guaranteed, tuning)
 }
 
 // --- Public Level 1 API: `Product<'t>` ---

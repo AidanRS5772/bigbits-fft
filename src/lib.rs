@@ -2,6 +2,8 @@
 //!
 //! - **A product** ([`Product`]): two big integers' `u64` limbs in, their carried product's limbs
 //!   out, using balanced 16-bit digits and half-length stages'-order real-FFT packing.
+//! - **Limb spectra** ([`limb::SpectrumPlan`]): big integers' packed transforms kept between calls,
+//!   their products and sums of products made in the spectrum, and a carried way back.
 //! - **A convolution** ([`Convolution`]) and **spectra** ([`SpectrumPlan`]): linear or cyclic
 //!   convolutions and reusable shifted/scaled spectral sums over [`Complex`] (`f64`) sequences.
 //!
@@ -17,6 +19,7 @@
 
 mod bound;
 mod convolution;
+pub mod limb;
 mod preset;
 mod product;
 mod simd;
@@ -35,7 +38,7 @@ mod precision_tests;
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
-// The public API: 10 names, with `Tuning` below.
+// The public API: 10 names, with `Tuning` below, and the `limb` module.
 pub use convolution::Convolution;
 pub use product::Product;
 pub use simd::Complex;
