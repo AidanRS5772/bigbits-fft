@@ -26,7 +26,7 @@ const MAX_EXACT_INT: f64 = (1u64 << 53) as f64;
 const MAGIC_INT_LIMIT: f64 = (1u64 << 51) as f64;
 
 /// Whether a term adds to or subtracts from a spectrum accumulator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sign {
     Plus,
     Minus,
@@ -152,16 +152,6 @@ impl<'t> SpectrumPlan<'t> {
         spectrum_points(self.size)
     }
 
-    /// Forward transform relative 2-norm error factor `rho_f` for this plan's transform size.
-    pub fn forward_error_factor(&self) -> f64 {
-        self.rho_f
-    }
-
-    /// Backward transform relative componentwise/1-norm error factor `rho_b` for this plan's size.
-    pub fn backward_error_factor(&self) -> f64 {
-        self.rho_b
-    }
-
     #[inline(always)]
     fn is_cyclic(&self) -> bool {
         matches!(self.shape, Shape::Cyclic { .. })
@@ -284,18 +274,59 @@ impl<'t> SpectrumPlan<'t> {
     /// Invert `s` and read coefficients `[from..from + out.len())`: exact on linear/span plans
     /// where `from + out.len() <= self.len()` and no term reaches `self.len()` past `from` (what
     /// wraps lands below `from`), and on cyclic plans for any `[from..from + out.len())` within
-    /// `0..n`.
+    /// `0..n`. A poisoned spectrum, one a non-finite input or scale or a magnitude that risks
+    /// overflow entered (its [`error_bound`](Spectrum::error_bound) is `+Inf`), writes NaN when no
+    /// term reaches it. One some term still reaches is inverted approximately: it may write finite
+    /// values (a finite input past the overflow limit inverts close to its exact values) or
+    /// non-finite ones.
     pub fn invert_band(&self, s: Spectrum<'_>, from: usize, out: &mut [Complex]) {
+        let nan = Complex::new(f64::NAN, f64::NAN);
+        self.invert_band_with(s, from, out, Complex::ZERO, nan, |src, dst, inv| {
+            scale_round_complex::<false, false, false>(src, dst, inv);
+        });
+    }
+
+    /// Invert `s` into real `out` (at most [`len`](Self::len) elements, starting from coefficient
+    /// 0): the real parts [`invert`](Self::invert) would write, with its panics.
+    pub fn invert_real(&self, s: Spectrum<'_>, out: &mut [f64]) {
+        self.invert_band_real(s, 0, out);
+    }
+
+    /// Band version of [`invert_real`](Self::invert_real), reading `[from..from + out.len())`: the
+    /// real parts [`invert_band`](Self::invert_band) would write, with its panics.
+    pub fn invert_band_real(&self, s: Spectrum<'_>, from: usize, out: &mut [f64]) {
+        self.invert_band_with(s, from, out, 0.0, f64::NAN, |src, dst, inv| {
+            for (d, c) in dst.iter_mut().zip(src) {
+                *d = c.re * inv;
+            }
+        });
+    }
+
+    // The approximate inverse: a zero spectrum writes `zero` and a poisoned zero spectrum, whose
+    // points are stale, writes `nan`; any other runs the backward FFT in its own points and
+    // `write`s the band scaled by `1 / n`.
+    fn invert_band_with<T: Copy>(
+        &self,
+        s: Spectrum<'_>,
+        from: usize,
+        out: &mut [T],
+        zero: T,
+        nan: T,
+        write: impl FnOnce(&[Complex], &mut [T], f64),
+    ) {
         self.check_invert(&s, from, out.len());
-        if s.is_zero() || out.is_empty() {
-            out.fill(Complex::ZERO);
+        if out.is_empty() {
+            return;
+        }
+        if s.reach == 0 {
+            out.fill(if s.is_poisoned_zero() { nan } else { zero });
             return;
         }
         let points = s.points;
         with_tables!(self.lent, self.size, |tw| {
             transform::<FftBackward>(points, tw, &self.tuning);
         });
-        scale_round_complex::<false, false, false>(&points[from..from + out.len()], out, 1.0 / self.size as f64);
+        write(&points[from..from + out.len()], out, 1.0 / self.size as f64);
     }
 
     /// Invert `s` into `out` and round every coefficient to its exact Gaussian integer, proving
@@ -351,9 +382,10 @@ impl<'t> SpectrumPlan<'t> {
         self.check_invert(&s, from, out.len());
         let bound = s.error_bound();
         if !(s.err.exact_int && (!need_real || s.err.exact_real) && bound < 1.0) {
-            return Err(FftError::UnprovenSpectrum { len: self.len });
+            return Err(FftError::UnprovenSpectrum { len: out.len() });
         }
-        if s.is_zero() || out.is_empty() {
+        // A poisoned spectrum has an infinite bound, so this zero is a true one.
+        if s.reach == 0 || out.is_empty() {
             out.fill(zero);
             return Ok(());
         }
@@ -368,15 +400,19 @@ impl<'t> SpectrumPlan<'t> {
         if max_abs < MAX_EXACT_INT && (bound < 0.5 || bound + max_dist < 1.0) {
             Ok(())
         } else {
-            Err(FftError::UnprovenSpectrum { len: self.len })
+            Err(FftError::UnprovenSpectrum { len: out.len() })
         }
     }
 
+    // Plans are interchangeable when they transform at the same size, both wrap or neither does,
+    // and they produce the same length (so `Spectrum::will_wrap` answers for either).
+    #[inline(always)]
+    fn same_as(&self, other: &SpectrumPlan<'_>) -> bool {
+        self.size == other.size && self.is_cyclic() == other.is_cyclic() && self.len == other.len
+    }
+
     fn check_plan(&self, s: &Spectrum<'_>) {
-        assert!(
-            s.plan.size == self.size && s.plan.is_cyclic() == self.is_cyclic(),
-            "a spectrum used with another plan than its own"
-        );
+        assert!(self.same_as(s.plan), "a spectrum of {:?} used with a plan of {:?}", s.plan.shape, self.shape);
     }
 
     fn check_invert(&self, s: &Spectrum<'_>, from: usize, len: usize) {
@@ -390,6 +426,16 @@ impl<'t> SpectrumPlan<'t> {
             s.reach
         );
     }
+}
+
+/// The forward transform's relative 2-norm error factor `rho_f` at `plan`'s transform size.
+pub fn forward_error_factor(plan: &SpectrumPlan<'_>) -> f64 {
+    plan.rho_f
+}
+
+/// The backward transform's relative componentwise/1-norm error factor `rho_b` at `plan`'s size.
+pub fn backward_error_factor(plan: &SpectrumPlan<'_>) -> f64 {
+    plan.rho_b
 }
 
 /// Storage a spectrum lives in: `&mut [Complex]`, `&mut [Complex; N]`, or (`std` feature)
@@ -454,10 +500,29 @@ impl Spectrum<'_> {
         self.reach
     }
 
-    /// Whether this spectrum is identically zero (fresh / cleared).
+    /// Whether this spectrum is identically zero (fresh or cleared). A poisoned spectrum, one a
+    /// non-finite input or scale or a magnitude that risks overflow entered, is never zero, even
+    /// when no term reaches it (say after adding it with scale `0.0`): its
+    /// [`error_bound`](Self::error_bound) is `+Inf`, the exact inversions refuse it, and when no
+    /// term reaches it [`SpectrumPlan::invert`] writes NaN.
     #[inline(always)]
     pub fn is_zero(&self) -> bool {
-        self.reach == 0
+        self.reach == 0 && self.err.is_finite()
+    }
+
+    // No term reaches it, so its points are stale, but a non-finite input or scale or an
+    // overflow-risk magnitude poisoned it:
+    // every accumulation keeps it poisoned and inversion writes NaN.
+    #[inline(always)]
+    fn is_poisoned_zero(&self) -> bool {
+        self.reach == 0 && !self.err.is_finite()
+    }
+
+    // Turn `self` into a poisoned zero: its points are stale from here on.
+    #[inline(always)]
+    fn poison(&mut self) {
+        self.reach = 0;
+        self.err = SpectrumError::POISON;
     }
 
     /// Rigorous uniform upper bound `B` on `max_k |out[k] - exact[k]|` if this spectrum were
@@ -487,7 +552,8 @@ impl Spectrum<'_> {
         !self.plan.is_cyclic() && from.saturating_add(self.plan.len) < self.reach
     }
 
-    /// Reset this spectrum to zero without touching its buffer, ready for reuse as an accumulator.
+    /// Reset this spectrum to zero, dropping any poison, without touching its buffer, ready for
+    /// reuse as an accumulator.
     pub fn clear(&mut self) {
         self.reach = 0;
         self.err = SpectrumError::ZERO;
@@ -496,7 +562,7 @@ impl Spectrum<'_> {
     /// Copy `src`'s spectrum and error state into `self` (`O(n)`, avoids re-running `forward`).
     pub fn copy_from(&mut self, src: &Spectrum<'_>) {
         self.same(src);
-        if !src.is_zero() {
+        if src.reach != 0 {
             self.points.copy_from_slice(src.points);
         }
         self.reach = src.reach;
@@ -505,7 +571,7 @@ impl Spectrum<'_> {
 
     /// `self = -self` (exact, zero rounding error).
     pub fn neg(&mut self) {
-        if !self.is_zero() {
+        if self.reach != 0 {
             neg_run(self.points);
         }
     }
@@ -517,7 +583,7 @@ impl Spectrum<'_> {
             self.plan.is_cyclic() || self.reach <= 1,
             "conjugation wraps modulo the transform size; use `Shape::Cyclic`"
         );
-        if !self.is_zero() {
+        if self.reach != 0 {
             conj_run(self.points);
         }
     }
@@ -526,7 +592,7 @@ impl Spectrum<'_> {
     pub fn scale(&mut self, scale: f64) {
         if scale == 0.0 {
             if !self.err.is_finite() {
-                if !self.is_zero() {
+                if self.reach != 0 {
                     add_linear_plain::<true, false, true, false, false>(self.points, &[], Complex::ZERO);
                 }
                 self.err = SpectrumError::POISON;
@@ -536,13 +602,13 @@ impl Spectrum<'_> {
             return;
         }
         if !scale.is_finite() {
-            if !self.is_zero() {
+            if self.reach != 0 {
                 add_linear_plain::<true, false, true, false, false>(self.points, &[], Complex::new(scale, 0.0));
             }
             self.err = SpectrumError::POISON;
             return;
         }
-        if self.is_zero() || scale == 1.0 {
+        if self.reach == 0 || scale == 1.0 {
             return;
         }
         if scale == -1.0 {
@@ -558,7 +624,7 @@ impl Spectrum<'_> {
     /// `self *= scale` for a complex scalar `scale`.
     pub fn scale_complex(&mut self, scale: Complex) {
         if !(scale.re.is_finite() && scale.im.is_finite()) {
-            if !self.is_zero() {
+            if self.reach != 0 {
                 add_linear_plain::<true, true, true, false, false>(self.points, &[], scale);
             }
             self.err = SpectrumError::POISON;
@@ -568,7 +634,7 @@ impl Spectrum<'_> {
             self.scale(scale.re);
             return;
         }
-        if self.is_zero() {
+        if self.reach == 0 {
             return;
         }
         let (sum_sq, max_sq) = add_linear_plain::<true, true, true, false, false>(self.points, &[], scale);
@@ -578,7 +644,7 @@ impl Spectrum<'_> {
 
     /// `self = shift(self, shift)` (multiplies polynomial by `z^shift`, cyclically mod `n`).
     pub fn shift(&mut self, shift: usize) {
-        if self.is_zero() || self.plan.size == 0 {
+        if self.reach == 0 || self.plan.size == 0 {
             return;
         }
         let n = self.plan.size;
@@ -604,10 +670,14 @@ impl Spectrum<'_> {
     /// `self ±= scale * shift(x, shift)` (degree-1 shifted/scaled signed accumulation).
     pub fn add_shifted(&mut self, x: &Spectrum<'_>, shift: usize, scale: f64, sign: Sign) {
         self.same(x);
-        if x.is_zero() || scale == 0.0 {
+        if x.reach == 0 || scale == 0.0 {
+            // The term is skipped, so its poison reaches no point: drop `self`'s points instead.
             if !scale.is_finite() || !x.err.is_finite() {
-                self.err = SpectrumError::POISON;
+                self.poison();
             }
+            return;
+        }
+        if self.is_poisoned_zero() {
             return;
         }
         let signed_scale = match sign {
@@ -617,7 +687,8 @@ impl Spectrum<'_> {
         let n = self.plan.size;
         let d = shift % n;
         let reach = x.reach.saturating_add(shift);
-        let fresh = self.is_zero();
+        let fresh = self.reach == 0;
+        debug_assert!(!fresh || self.err.is_finite(), "a poisoned zero spectrum taken as fresh");
         let (sum_sq, max_sq) = if d == 0 {
             let sc = Complex::new(signed_scale, 0.0);
             match (fresh, signed_scale == 1.0, signed_scale == -1.0) {
@@ -679,7 +750,7 @@ impl Spectrum<'_> {
 
     /// `self = self^2` (pointwise square in the spectrum).
     pub fn square(&mut self) {
-        if self.is_zero() {
+        if self.reach == 0 {
             return;
         }
         let (max_sq_x, _, sum_sq, max_sq) = add_plain::<true, true, true, false, true, false>(self.points, &[], &[], 1.0);
@@ -705,10 +776,9 @@ impl Spectrum<'_> {
                 "conjugate multiplication wraps modulo the transform size; use `Shape::Cyclic`"
             );
         }
-        if self.is_zero() || y.is_zero() {
+        if self.reach == 0 || y.reach == 0 {
             if !self.err.is_finite() || !y.err.is_finite() {
-                self.err = SpectrumError::POISON;
-                self.reach = 0;
+                self.poison();
             } else {
                 self.clear();
             }
@@ -738,10 +808,14 @@ impl Spectrum<'_> {
                 "conjugate multiplication wraps modulo the transform size; use `Shape::Cyclic`"
             );
         }
-        if x.is_zero() || (!SQR && y.is_zero()) || scale == 0.0 {
+        if x.reach == 0 || (!SQR && y.reach == 0) || scale == 0.0 {
+            // The term is skipped, so its poison reaches no point: drop `self`'s points instead.
             if !scale.is_finite() || !x.err.is_finite() || (!SQR && !y.err.is_finite()) {
-                self.err = SpectrumError::POISON;
+                self.poison();
             }
+            return;
+        }
+        if self.is_poisoned_zero() {
             return;
         }
         let signed_scale = match sign {
@@ -756,7 +830,8 @@ impl Spectrum<'_> {
             x.reach.saturating_sub(1).saturating_add(y.reach)
         }
         .saturating_add(shift);
-        let fresh = self.is_zero();
+        let fresh = self.reach == 0;
+        debug_assert!(!fresh || self.err.is_finite(), "a poisoned zero spectrum taken as fresh");
         let yp: &[Complex] = if SQR { &[] } else { y.points };
         let (max_sq_x, max_sq_y, sum_sq, max_sq) = if CONJ {
             if fresh {
@@ -800,11 +875,32 @@ impl Spectrum<'_> {
 
     fn same(&self, other: &Spectrum<'_>) {
         assert!(
-            self.plan.size == other.plan.size && self.plan.is_cyclic() == other.plan.is_cyclic(),
+            self.plan.same_as(other.plan),
             "spectra of different plans combined: {:?} and {:?}",
             self.plan.shape,
             other.plan.shape
         );
+    }
+}
+
+/// `self += x`: [`Spectrum::add_assign`].
+impl core::ops::AddAssign<&Spectrum<'_>> for Spectrum<'_> {
+    fn add_assign(&mut self, x: &Spectrum<'_>) {
+        self.add_shifted(x, 0, 1.0, Sign::Plus);
+    }
+}
+
+/// `self -= x`: [`Spectrum::sub_assign`].
+impl core::ops::SubAssign<&Spectrum<'_>> for Spectrum<'_> {
+    fn sub_assign(&mut self, x: &Spectrum<'_>) {
+        self.add_shifted(x, 0, 1.0, Sign::Minus);
+    }
+}
+
+/// `self *= y`: [`Spectrum::mul_assign`].
+impl core::ops::MulAssign<&Spectrum<'_>> for Spectrum<'_> {
+    fn mul_assign(&mut self, y: &Spectrum<'_>) {
+        self.mul_assign_impl::<false>(y);
     }
 }
 
