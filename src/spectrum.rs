@@ -1476,28 +1476,28 @@ impl ShiftBases {
             i += 1;
         }
 
-        // Fill `t_run[..run]` and pre-deinterleave `[..whole]` in place.
+        // Fill `t_run[..run]` and pre-deinterleave `[..whole]` in place. The anchor block's `hi` words are
+        // built straight into `t_run[..ANCHOR_BLOCK]`: copying them from a scratch block (a libc `memcpy`
+        // re-reading just-written vector stores) cost `mul_add_shifted` 7% at `n = 1024` on the M1.
         let tp = t_run.as_mut_ptr() as *mut Complex;
+        let mut b_lo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
+        let blp = b_lo.as_mut_ptr() as *mut Complex;
         if run == 1 {
             *tp = Complex::ONE;
         } else if run <= ANCHOR_BLOCK {
-            let mut bases_lo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
-            double_roots_from_sq::<V>(run, tp, bases_lo.as_mut_ptr() as *mut Complex, &sq, len_sq - 1);
+            double_roots_from_sq::<V>(run, tp, blp, &sq, len_sq - 1);
         } else {
-            let mut b_hi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
-            let mut b_lo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
-            let mut s_hi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
-            let mut s_lo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
-            let (bhp, blp) = (b_hi.as_mut_ptr() as *mut Complex, b_lo.as_mut_ptr() as *mut Complex);
+            let mut s_hi = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN / ANCHOR_BLOCK];
+            let mut s_lo = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN / ANCHOR_BLOCK];
             let (shp, slp) = (s_hi.as_mut_ptr() as *mut Complex, s_lo.as_mut_ptr() as *mut Complex);
-            double_roots_from_sq::<V>(ANCHOR_BLOCK, bhp, blp, &sq, len_sq - 1);
+            double_roots_from_sq::<V>(ANCHOR_BLOCK, tp, blp, &sq, len_sq - 1);
             let chunks = run.div_ceil(ANCHOR_BLOCK);
+            debug_assert!(chunks <= s_hi.len());
             double_roots_from_sq::<V>(chunks, shp, slp, &sq, len_sq - 7);
-            core::ptr::copy_nonoverlapping(bhp, tp, ANCHOR_BLOCK);
             let mut c = 1;
             while c < chunks {
                 let off = c * ANCHOR_BLOCK;
-                round_products_raw_on::<V>(bhp, blp, dd_at_ptr(shp, slp, c), tp.add(off), (run - off).min(ANCHOR_BLOCK));
+                round_products_raw_on::<V>(tp, blp, dd_at_ptr(shp, slp, c), tp.add(off), (run - off).min(ANCHOR_BLOCK));
                 c += 1;
             }
         }
