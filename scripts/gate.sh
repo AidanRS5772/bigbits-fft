@@ -174,9 +174,13 @@ step test-wasm-simd --needs-target wasm32-wasip1 --needs-cmd "command -v node" -
 ROSETTA="[ \"\$(uname -s)\" = Darwin ] && arch -x86_64 /usr/bin/true"
 step test-x86-rosetta --needs-target x86_64-apple-darwin --needs-cmd "$ROSETTA" -- \
     env CARGO_TARGET_DIR="$T/x86-rosetta" cargo test --release --target x86_64-apple-darwin
+# Rosetta 2 mistranslates `vcmpunordsd X; vmovapd X, [mem]; v<op>sd Y, Z, X` (the scalar op reads
+# the stale compare mask, not the load), so LLVM's correct AVX2 code for `SpectrumError::product`
+# computes a wrong bound under Rosetta only. Repro: scripts/rosetta-avx-repro.c. That one test is
+# verified on real x86 by scripts/x86-gate.sh instead.
 step test-x86-rosetta-avx2 --needs-target x86_64-apple-darwin --needs-cmd "$ROSETTA" --sigill-skip -- \
     env CARGO_TARGET_DIR="$T/x86-rosetta-avx2" RUSTFLAGS="-C target-feature=+avx2,+fma" \
-    cargo test --release --target x86_64-apple-darwin
+    cargo test --release --target x86_64-apple-darwin -- --skip test_spectrum_error_bounds_hold_against_dd_reference
 
 [ "$LIST" = 1 ] && exit 0
 
