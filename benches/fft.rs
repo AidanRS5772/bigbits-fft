@@ -95,6 +95,20 @@ fn bench_convolution(c: &mut Criterion) {
             });
         });
     }
+
+    // Linear convolutions of two `n / 2`-point halves: each operand fits under the forward
+    // transform's zero-padding cutoff.
+    for n in [1024usize, 4096, 12_288, 65_536] {
+        let (a, b_in) = (make_complex(n / 2), make_complex(n / 2 + 1));
+        let conv = Convolution::new(Shape::Linear { a: n / 2, b: n / 2 }, &t).unwrap();
+        let mut out = vec![Complex::ZERO; conv.len()];
+        let mut scr = vec![Complex::ZERO; conv.scratch_len()];
+        group.bench_with_input(BenchmarkId::new("bigbits-fft-linear", n), &n, |b, _| {
+            b.iter(|| {
+                conv.mul(black_box(&a), black_box(&b_in[..n / 2]), black_box(&mut out), &mut scr);
+            });
+        });
+    }
     group.finish();
 }
 
