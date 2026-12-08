@@ -458,6 +458,124 @@ fn test_convolutions_match_naive() {
     }
 }
 
+// A linear (or span) plan given shorter sequences writes exact `+0.0` past `x + y - 1`, whether the
+// result passes through scratch (`len < n`) or is transformed in `out` (`len == n`).
+#[test]
+fn test_linear_convolution_tail_is_exact_zero() {
+    let t = Tuning::default();
+    let garbage = Complex::new(f64::NAN, -7.5);
+    let shapes = [
+        Shape::Linear { a: 40, b: 40 },
+        Shape::Linear { a: 32, b: 33 }, // len == n == 64
+        Shape::Linear { a: 24, b: 25 }, // len == n == 48
+        Shape::Span { len: 79 },
+        Shape::Span { len: 96 }, // len == n
+    ];
+    for shape in shapes {
+        let conv = Convolution::new(shape, &t).unwrap();
+        for (lx, ly) in [(3usize, 3usize), (1, 1), (5, 2), (1, 9)] {
+            let (x, y) = (complex_vec(lx, 31 + lx as u64), complex_vec(ly, 41 + ly as u64));
+            let mut scratch = vec![garbage; conv.scratch_len()];
+            let mut out = vec![garbage; conv.len()];
+            conv.mul(&x, &y, &mut out, &mut scratch);
+            let want = naive_conv(&x, &y, None);
+            let k = want.len();
+            assert!(out[..k].iter().all(|z| z.re.is_finite() && z.im.is_finite()), "{shape:?} {lx}x{ly}");
+            assert!(max_diff(&out[..k], &want) / max_norm(&want) < 1e-12, "{shape:?} {lx}x{ly}");
+            for (i, z) in out.iter().enumerate().skip(k) {
+                assert!(z.re.to_bits() == 0 && z.im.to_bits() == 0, "{shape:?} mul {lx}x{ly}: out[{i}] = {z:?}");
+            }
+
+            let mut out = vec![garbage; conv.len()];
+            conv.sqr(&x, &mut out, &mut scratch);
+            let want = naive_conv(&x, &x, None);
+            let k = want.len();
+            assert!(max_diff(&out[..k], &want) / max_norm(&want) < 1e-12, "{shape:?} sqr {lx}");
+            for (i, z) in out.iter().enumerate().skip(k) {
+                assert!(z.re.to_bits() == 0 && z.im.to_bits() == 0, "{shape:?} sqr {lx}: out[{i}] = {z:?}");
+            }
+        }
+    }
+}
+
+// Convolutions at every transform size up to 1440 with operand lengths around the forward
+// zero-padding cutoff (where the top pass stops reading the buffer), with `out`, `scratch` and the
+// low-level `res` pre-filled with NaN so a pass that read an unwritten point would show.
+#[test]
+fn test_convolutions_zero_padded_forward() {
+    use crate::transform::{pow2_zp_cutoff, StageTables};
+    let t = Tuning::default();
+    let garbage = Complex::new(f64::NAN, f64::NAN);
+    let finite = |v: &[Complex]| v.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+    for n in test_sizes(1440, 0) {
+        let tw = dyn_fft_table(n);
+        let cutoff = if n.is_power_of_two() { pow2_zp_cutoff(n) } else { StageTables::of(n, &tw).zp_cutoff() };
+        let mut lens: Vec<usize> = [1, 2, cutoff.saturating_sub(1), cutoff, cutoff + 1, n - 1, n]
+            .into_iter()
+            .filter(|&l| (1..=n).contains(&l))
+            .collect();
+        lens.sort_unstable();
+        lens.dedup();
+
+        let cyc = Convolution::new(Shape::Cyclic { n }, &t).unwrap();
+        for (i, &lx) in lens.iter().enumerate() {
+            let ly = lens[(i + 2) % lens.len()];
+            let (x, y) = (complex_vec(lx, 7 * n as u64 + lx as u64), complex_vec(ly, 11 * n as u64 + ly as u64));
+            let mut scratch = vec![garbage; cyc.scratch_len()];
+            let mut out = vec![garbage; n];
+            cyc.mul(&x, &y, &mut out, &mut scratch);
+            let want = naive_conv(&x, &y, Some(n));
+            assert!(finite(&out) && max_diff(&out, &want) / max_norm(&want) < 1e-12, "cyclic n={n} {lx}x{ly}");
+            cyc.sqr(&x, &mut out, &mut scratch);
+            let want = naive_conv(&x, &x, Some(n));
+            assert!(finite(&out) && max_diff(&out, &want) / max_norm(&want) < 1e-12, "cyclic sqr n={n} {lx}");
+
+            let mut res = vec![garbage; n];
+            let mut scr = vec![garbage; n];
+            fft_convolution(&x, &y, &mut res, &tw, &mut scr, &t);
+            let want = naive_conv(&x, &y, Some(n));
+            assert!(finite(&res) && max_diff(&res, &want) / max_norm(&want) < 1e-12, "dev n={n} {lx}x{ly}");
+            let mut res = vec![garbage; n];
+            fft_sqr_convolution(&x, &mut res, &tw, &t);
+            let want = naive_conv(&x, &x, Some(n));
+            assert!(finite(&res) && max_diff(&res, &want) / max_norm(&want) < 1e-12, "dev sqr n={n} {lx}");
+
+            // A linear plan of transform size `n` holding `x * y` (its operand lengths straddle the
+            // cutoff), and the span alias of the same length.
+            let len = lx + ly - 1;
+            if find_fft_size(len) == Some(n) {
+                for shape in [Shape::Linear { a: lx, b: ly }, Shape::Span { len }] {
+                    let lin = Convolution::new(shape, &t).unwrap();
+                    let mut scratch = vec![garbage; lin.scratch_len()];
+                    let mut out = vec![garbage; len];
+                    lin.mul(&x, &y, &mut out, &mut scratch);
+                    let want = naive_conv(&x, &y, None);
+                    assert!(finite(&out) && max_diff(&out, &want) / max_norm(&want) < 1e-12, "{shape:?} n={n}");
+                    if lx == ly {
+                        lin.sqr(&x, &mut out, &mut scratch);
+                        let want = naive_conv(&x, &x, None);
+                        assert!(finite(&out) && max_diff(&out, &want) / max_norm(&want) < 1e-12, "{shape:?} sqr n={n}");
+                    }
+                }
+            }
+        }
+        // The largest linear pair a plan of this size holds, split at the cutoff when it can be.
+        if n >= 2 {
+            let a = cutoff.clamp(1, n - 1);
+            let b = n + 1 - a;
+            if find_fft_size(n) == Some(n) {
+                let lin = Convolution::new(Shape::Linear { a, b }, &t).unwrap();
+                let (x, y) = (complex_vec(a, 13 + n as u64), complex_vec(b, 17 + n as u64));
+                let mut scratch = vec![garbage; lin.scratch_len()];
+                let mut out = vec![garbage; n];
+                lin.mul(&x, &y, &mut out, &mut scratch);
+                let want = naive_conv(&x, &y, None);
+                assert!(finite(&out) && max_diff(&out, &want) / max_norm(&want) < 1e-12, "linear {a}x{b} n={n}");
+            }
+        }
+    }
+}
+
 #[test]
 fn test_spectra_match_naive() {
     let tunings = [Tuning::default(), Tuning::default().with_twist_run(16), Tuning::default().with_twist_run(1024)];
