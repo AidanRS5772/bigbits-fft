@@ -1252,7 +1252,7 @@ fn test_any_tuning_gives_the_same_results() {
     }
     assert_eq!(base.with_any_named("prefetch_from", None).unwrap().prefetch_from, None);
     assert_eq!(format!("{:?}", base.with_line(256)), "Tuning::preset(1).with_line(256)");
-    assert_eq!(format!("{:?}", base.with_leaf_log(12)), "Tuning::preset(1) leaf_log=12");
+    assert_eq!(format!("{:?}", base.with_leaf_log(8)), "Tuning::preset(1) leaf_log=8");
 
     // Every tuning must produce identical limbs and closely matching spectra/convolutions.
     let (a, b) = (limbs(400, 12), limbs(350, 13));

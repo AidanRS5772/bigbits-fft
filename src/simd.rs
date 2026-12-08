@@ -722,8 +722,10 @@ pub(crate) trait Lanes: Copy {
         }
         (ps[0], es[0])
     }
-    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends.
+    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends, while the halves
+    // are at most `TOP_RADIX8_REACH` log2 levels past `leaf_log` (`core_block`).
     const TOP_RADIX8: bool = false;
+    const TOP_RADIX8_REACH: u32 = 0;
     // Store the `N` lanes of `re` (memory order, as `load` reads them) as `N` consecutive
     // `Complex { re, im: 0.0 }`. The default suits backends whose `store_complex` lane order is
     // memory order (scalar, NEON, Wasm); AVX2 and AVX-512 permute complex lanes and override it.
@@ -1150,6 +1152,9 @@ impl Lanes for Neon {
     const N: usize = 2;
     const HAS_FMA: bool = true;
     const TOP_RADIX8: bool = true;
+    // Measured on the M1 with `leaf_log` 12: the fused pass saves 8-12% of a transform through
+    // `2^17` points (halves of `2^16`, 1 MiB) and costs 10-15% at `2^19` and `2^21`.
+    const TOP_RADIX8_REACH: u32 = 4;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Neon(core::arch::aarch64::vdupq_n_f64(x)) }
