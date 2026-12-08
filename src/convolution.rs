@@ -189,7 +189,11 @@ impl Convolution<'static> {
 impl<'t> Convolution<'t> {
     /// Plan a convolution with twiddle tables built in caller-lent `tables` (at least
     /// [`table_len`](Convolution::table_len) `Complex` entries, which need not be zeroed). Never
-    /// touches the process cache and allocates nothing. Panics if `tables` is too short.
+    /// touches the process cache and allocates nothing. See [`Complex`] on lending `u64` words.
+    ///
+    /// # Panics
+    ///
+    /// If `shape` plans and `tables` is shorter than its [`table_len`](Convolution::table_len).
     pub fn new_in(shape: Shape, tables: &'t mut [Complex], tuning: &Tuning) -> Result<Self, FftError> {
         let (size, len) = plan_shape(shape)?;
         let lent = (size > 0).then(|| SliceFftTwiddles::build(size, tables));
@@ -231,8 +235,12 @@ impl<'t> Convolution<'t> {
     /// Convolve `x` and `y` into `out` (length [`len`](Self::len)), using `scratch` (at least
     /// [`scratch_len`](Self::scratch_len); neither needs to be zeroed). A linear or span plan given
     /// shorter sequences writes exact zeros to `out[x.len() + y.len() - 1..]` (all of `out` when
-    /// either is empty). Panics unless [`takes`](Self::takes)`(x.len(), y.len())`, `out` has `len()`
-    /// entries and `scratch` at least `scratch_len()`.
+    /// either is empty).
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len(), y.len())`, `out` has exactly `len()` entries and
+    /// `scratch` at least `scratch_len()`.
     pub fn mul(&self, x: &[Complex], y: &[Complex], out: &mut [Complex], scratch: &mut [Complex]) {
         assert!(self.takes(x.len(), y.len()), "a convolution of {:?} does not take sequences of {} and {}", self.shape, x.len(), y.len());
         self.run(x, Some(y), out, scratch);
@@ -242,9 +250,12 @@ impl<'t> Convolution<'t> {
     /// hold at least [`scratch_len`](Self::scratch_len) entries, as for [`mul`](Self::mul), though a
     /// square uses at most the transform size of them (none when `len()` is the transform size), and
     /// neither needs to be zeroed. A linear or span plan writes exact zeros to
-    /// `out[2 * x.len() - 1..]` (all of `out` when `x` is empty). Panics unless
-    /// [`takes`](Self::takes)`(x.len(), x.len())`, `out` has `len()` entries and `scratch` at least
-    /// `scratch_len()`.
+    /// `out[2 * x.len() - 1..]` (all of `out` when `x` is empty).
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len(), x.len())`, `out` has exactly `len()` entries and
+    /// `scratch` at least `scratch_len()`.
     pub fn sqr(&self, x: &[Complex], out: &mut [Complex], scratch: &mut [Complex]) {
         assert!(self.takes(x.len(), x.len()), "a convolution of {:?} does not take a square of {}", self.shape, x.len());
         self.run(x, None, out, scratch);

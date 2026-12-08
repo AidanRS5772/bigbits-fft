@@ -3,7 +3,7 @@
 
 use super::simd::{
     abs_f64, align_slice, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, magic_unbias_i64, root_dd_on, round_ties_even,
-    Complex, Lanes, ROUND_MAGIC,
+    Complex, Lanes, ALIGN, ROUND_MAGIC,
 };
 use super::size::{
     find_product_digits, product_scratch_words, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
@@ -478,6 +478,8 @@ fn product_core<const ERR: bool>(
         return Some((0, 0.0));
     }
     let m = digits / 2;
+    // `Product::run` aligned `scratch` to 64 bytes, so the points start on a line too.
+    debug_assert_eq!(scratch.as_ptr() as usize % ALIGN, 0, "product scratch not on a 64-byte boundary");
     let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
     let guaranteed = norm_within(norm_product(a.len(), b.unwrap_or(a).len()), k_sq, EXACT_NORM_LIMIT);
     // Past the guarantee: both operands decomposed (unpadded) with their exact digit norms.
@@ -584,7 +586,7 @@ fn product_transform<const ERR: bool>(
 /// A product of two big integers, `a * b`, via balanced 16-bit floating-point FFTs: limbs in,
 /// carried product limbs out.
 ///
-/// Mirrors [`bigbits_ntt::Product`], except that [`mul`](Product::mul) and [`sqr`](Product::sqr)
+/// Mirrors `bigbits_ntt::Product`, except that [`mul`](Product::mul) and [`sqr`](Product::sqr)
 /// return a `Result`: `out` is at least `a.len() + b.len() - 1` limbs (`out_len`, for the lengths
 /// the plan was made for). Given just those, a call returns the top limb; given more, it writes
 /// the top limb after them, zeros after it, and returns `0`.
@@ -716,7 +718,11 @@ impl Product<'static> {
 impl<'t> Product<'t> {
     /// Plan a product with twiddle tables built in caller-lent `tables` (at least
     /// [`table_len`](Product::table_len) `u64` words, which need not be zeroed). Never touches the
-    /// process cache and allocates nothing. Panics if `tables` is too short.
+    /// process cache and allocates nothing.
+    ///
+    /// # Panics
+    ///
+    /// If the lengths plan and `tables` is shorter than their [`table_len`](Product::table_len).
     pub fn new_in(len_a: usize, len_b: usize, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, FftError> {
         let (digits, k_sq) = plan_product(len_a, len_b)?;
         let lent = (digits > 0).then(|| ProductLent::build(digits, tables));
@@ -784,15 +790,28 @@ impl<'t> Product<'t> {
     /// Returns the top limb when `out.len() == a.len() + b.len() - 1`; writes it (with trailing
     /// zeros) and returns `0` when `out` is longer.
     ///
-    /// Within the plan's guaranteed range this is always `Ok`. Past it, the call proves its own
-    /// product exact; if it cannot, it returns [`FftError::Unproven`] with the operands' lengths,
-    /// and `out` holds no product (multiply these operands with an NTT).
+    /// # Errors
+    ///
+    /// Within the plan's guaranteed range ([`guarantees`](Self::guarantees)) this is always `Ok`.
+    /// Past it, the call proves its own product exact; if it cannot, it returns
+    /// [`FftError::Unproven`] with the operands' lengths (multiply them with an NTT). Usually that
+    /// is decided from the operands' digit norms before any transform runs, and `out` is untouched;
+    /// but it can also come after the transforms, from the measured rounding distance, when `out`'s
+    /// first `a.len() + b.len() - 1` limbs have been written. Either way, on `Err` those limbs are
+    /// unspecified and hold no product; the limbs past them are untouched.
+    ///
+    /// # Panics
+    ///
+    /// Unless the plan [`takes`](Self::takes)`(a.len(), b.len())`, `out` has at least
+    /// `a.len() + b.len() - 1` limbs (0 when either is empty) and `scratch` at least
+    /// [`scratch_len`](Self::scratch_len) words.
     pub fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> Result<u64, FftError> {
         self.run::<false>(a, Some(b), out, scratch).map(|(top, _)| top)
     }
 
     /// `out = a^2` on a plan that [`takes`](Self::takes) `a.len()` twice, using one forward
-    /// transform. `out`, the return value and [`FftError::Unproven`] follow [`mul`](Self::mul).
+    /// transform. `out`, the return value, its errors and its panics follow [`mul`](Self::mul)
+    /// with `b = a`.
     pub fn sqr(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) -> Result<u64, FftError> {
         self.run::<false>(a, None, out, scratch).map(|(top, _)| top)
     }

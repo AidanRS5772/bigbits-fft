@@ -10,6 +10,17 @@ use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 /// into `[re, im]`. Besides complex `+`, `-`, `*` (and their assigning forms) and unary `-`, `c * s`
 /// and `c / s` take a real `f64` scalar `s` on the right, rounding each part once: `c / s` divides
 /// both parts by `s`; it does not multiply by `1 / s`. `Display` prints `re±imi`, such as `1.5-2i`.
+///
+/// # Layout and alignment
+///
+/// 16 bytes, aligned to 8 (`f64`'s alignment), with `re` first. A `&mut [u64]` arena can therefore
+/// lend [`Convolution`](crate::Convolution) or [`SpectrumPlan`](crate::SpectrumPlan) buffers
+/// viewed as `&mut [Complex]` (`len / 2` points, through `from_raw_parts_mut`): every bit pattern
+/// is a valid `Complex`, and plans do not need the buffers zeroed. Plans start their data on the
+/// buffer's first 64-byte boundary, but they can only skip whole 16-byte points: a view that starts
+/// at an odd word (8 modulo 16 bytes) never reaches one and runs unaligned, measurably slower.
+/// Start such views on an even word, or better on a 64-byte boundary. ([`Product`](crate::Product)
+/// takes `u64` words itself and aligns them to the word.)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex {
@@ -2354,6 +2365,7 @@ pub(crate) fn align_slice<T>(buf: &mut [T]) -> &mut [T] {
 
 #[inline(always)]
 pub(crate) fn as_complex_mut(words: &mut [u64]) -> &mut [Complex] {
+    debug_assert_eq!(words.as_ptr() as usize % align_of::<Complex>(), 0, "a `Complex` view of misaligned words");
     // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s (16 bytes, align 8), `u64` is 8 bytes align 8.
     unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut Complex, words.len() / 2) }
 }

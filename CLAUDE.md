@@ -5,23 +5,27 @@ BigBits: SIMD-accelerated `f64` fast Fourier transforms behind the same two-leve
 (`Product` on `u64` big-integer limbs via balanced 16-bit digits; `Convolution` and `SpectrumPlan`
 on `Complex` `f64`). The caller lends every working buffer. Without the default `std` feature the
 crate is `#![no_std]` with zero dependencies: every plan is built on caller-lent twiddle tables
-(`new_in`).
+(`new_in`). MSRV is Rust 1.91 (`rust-version` in `Cargo.toml`).
 
 Pass 1 is single-threaded, CPU-only and in-memory. Every product `Product::mul`/`sqr` return is
 exact by an error bound (`bound.rs`) that scales with `sqrt(len_a len_b)`:
-- **guaranteed a priori**: squares to 4096 limbs, lopsided products much further;
-- **checked per call** past that (squares to 15,809 limbs), from the operands' exact digit norms and
-  the measured rounding distance; a call that cannot prove its product returns
-  `FftError::Unproven`, usually before any transform runs;
+- **guaranteed a priori**: squares to `Product::MAX_SQUARE_LIMBS` (4096), lopsided products much
+  further;
+- **checked per call** past that (squares to `Product::MAX_CHECKED_SQUARE_LIMBS`, 15,809), from the
+  operands' exact digit norms and the measured rounding distance; a call that cannot prove its
+  product returns `FftError::Unproven`, usually before any transform runs;
 - **refused** further out: plans return `FftError::Imprecise`.
 
-Both errors send the caller to an NTT. Supported radices are radix-2 (with fused 3-multiply radix-4 passes over the power-of-two
-core), and up to three outer radix-3, radix-5 and radix-7 stages (`FFT_ODD_PARTS = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45]`).
+The tiers are public `const fn`s of the lengths (`Product::is_guaranteed`/`is_checked`), and a plan
+answers `guarantees(la, lb)` and `transform_len()`. Both errors send the caller to an NTT.
+Supported radices are radix-2 (with fused 3-multiply radix-4 passes over the power-of-two core), and
+up to three outer radix-3, radix-5 and radix-7 stages
+(`FFT_ODD_PARTS = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45]`).
 
 ## Commands
 
 ```bash
-cargo test                                         # unit tests + no_heap + no_std
+cargo test                                         # unit tests + every tests/*.rs + doctests
 cargo test --release                               # includes the precision suite at the proven boundary
 cargo test --release precision -- --nocapture      # prints observed/bound ratios for every step
 cargo test --test no_heap                          # lent plans allocate nothing
@@ -29,6 +33,7 @@ cargo test --no-default-features --test no_std     # crate built no_std, digest 
 cargo test --doc                                   # rustdoc + README examples
 cargo run --example api_tour                       # every public name exercised and checked
 cargo bench --bench fft                            # criterion benchmarks vs rustfft
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps [--no-default-features]
 
 # x86-64 compile-time SIMD builds
 CARGO_TARGET_DIR=target/native RUSTFLAGS="-C target-cpu=native" cargo test --release
@@ -44,35 +49,58 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="node --no-warnings scripts/wasi-run.mjs" \
   RUSTFLAGS="-C target-feature=+simd128" cargo test --release --target wasm32-wasip1 --lib
 ```
 
+Scripts (`scripts/`, bash 3.2, sharing `lib.sh`; a bench holds `/tmp/bigbits-fft-bench.lock` and
+`gate.sh` waits on it):
+- `gate.sh`: the full correctness gate: every command above, clippy and rustdoc `-D warnings` on
+  every target (± `std`, ± `simd128`), WASI tests, x86-64 tests under Rosetta. `--quick`,
+  `--only STEP`, `--allow STEP` (known failure reports XFAIL), `--list`; logs in `target/gate/`.
+- `ab-bench.sh BASE CAND [filter]`: A/A-calibrated, ABAB-interleaved criterion comparison of two
+  commits in detached worktrees under `target/ab/`; `ab_report.py` writes the report. Exit 2 on a
+  regression.
+- `x86-gate.sh BASE CAND`: on an AVX2+FMA Linux box, release tests generic, native and `+avx2`,
+  then `ab-bench.sh`; report in `target/x86-gate-report.md`.
+- `wasi-run.mjs`: the Node WASI test runner.
+
 ## Code map
 
 | `src/` | Holds |
 |---|---|
-| `lib.rs` | the 10 public names; `Tuning` (`tuning!` macro); `dev` hidden module; `ReadmeDoctests` |
-| `simd.rs` | `Complex`; `ALIGN` and `align_words`/`align_points`; pure-`core` `round_ties_even` & directed-upward bound helpers (`up_add`/`up_mul`/`up_div`/`up_sqrt`); `Lanes` (`f64`, `Neon`, `Wasm`, `Avx2`, `Avx2NoFma`, `Avx512` with `vabs`/`vmax`/`vround`); `simd::cpu` (`core` CPUID+XCR0); `by_arch!`, `Flag`/`typed!` |
-| `size.rs` | `FFT_ODD_PARTS`, `find_fft_size`, `find_product_digits`, `Shape` (`Linear`, `Span`, `Cyclic`), `FftError`, aligned buffer sizes (`fft_table_points`, `product_*_words`), `const`-proved linear bounds |
-| `bound.rs` | the `Product` and `Spectrum` exactness proofs and per-call checks, per-kernel constants, `error_k(m)`, `transform_rhos(n)`, `SpectrumError`, `max_norm_product`/`max_checked_norm_product`, `find_product_digits_within`, `operand_bound`, `const` proofs (including `twos == 0`) |
-| `preset.rs` | target `Tuning` preset rows |
-| `twiddles.rs` | `FftDir`/`FftForward`/`FftBackward`, `SliceFftTwiddles` (lent), `DynFftTwiddles` + `RwLock` cache (`std`, 64-byte `AlignedTable`s), `ProductLent`, `RootOracle` + compensated `fill_roots`/`doubled_roots` (each entry one rounding of a double-double product) |
-| `transform.rs` | DIF/DIT kernels (`pass_4`, `single_layer`, `narrow_run`, `pass_3`, `pass_5`, `pass_7`) over pure `bfly3/4/5/7_core`s, depth-first `core_even_block`, `fft_natural_order`/`fft_transform_order`, `FftSpectrum` |
-| `convolution.rs` | `Convolution`, SIMD complex `pointwise` |
-| `spectrum.rs` | `SpectrumPlan` (unified around `Shape`), `Spectrum` (with `SpectrumError`, linear/shifted/square/correlation ops, fused SIMD norm tightening, double-double twist roots, `invert_exact`/`invert_i64`), `SpectrumStorage`, `Sign` |
-| `product.rs` | `Product`, SIMD balanced-16-bit `decompose_packed`, exact `digit_norm_sq`, stages'-order real-FFT `recombine` (pure `recombine_pair`), SIMD `scale_and_accumulate` (with `CHECK` rounding distance), signed carry accumulation |
+| `lib.rs` | the 10 public names; `Tuning` (`tuning!` macro: public `line` only, crate-private `leaf_log`, `prefetch_from`, `prefetch_ahead`, `twist_run`, `tile_ahead`, `tile_ask_from`); hidden `dev` module (transforms, tables, `forward_error_factor`/`backward_error_factor`, `product_error_bound`/`product_raw`); `ReadmeDoctests` |
+| `simd.rs` | `Complex` (`#[repr(C)]`, `I`, `From`/`Into` conversions, `Display`, real-scalar `Mul`/`Div<f64>`); `ALIGN`, `align_slice`, `as_complex_mut`; pure-`core` `round_ties_even`, double-double `Dd`/`DdC`, `two_prod`, `sin_cos_dd_on`/`root_dd_on`, upward bound helpers (`up_add_nonneg`/`up_mul_nonneg`/`up_div_pos`/`up_sqrt`); `Lanes` (`f64`, `Neon`, `Wasm`, `Avx2`, `Avx2NoFma`, `Avx512`, with `vabs`/`vmax`/`vround`); `simd::cpu` (`core` CPUID+XCR0); dispatch (`widest_mode`, `routed`, `dispatch_mode`, test-only `cap_lanes`); `by_arch!` |
+| `size.rs` | `FFT_ODD_PARTS`, `find_fft_size`, `find_product_digits`, `size_parts`, `plan_shape`, `Shape` (`Linear`, `Span` = alias of `Linear { a: len, b: 1 }`, `Cyclic`), `FftError`, size ceilings (`MAX_TWOS`, `ORACLE_MAX_SIZE`, `MAX_FIT_POINTS`), aligned buffer sizes (`fft_table_points`, `spectrum_points`, `complex_scratch_points`, `product_table_words`, `product_scratch_words`), `const`-proved `*_LINE` bounds |
+| `bound.rs` | the `Product` and `Spectrum` exactness proofs and per-call checks, per-kernel constants, `error_k(m)`, `transform_rhos(n)`, `SpectrumError` (`BETA_W`), `norm_product`/`norm_within` against `EXACT_NORM_LIMIT`/`CHECKED_NORM_LIMIT`, the plan search `find_product_plan`/`product_plan`/`product_reach`, `MAX_SQUARE_LIMBS`/`MAX_CHECKED_SQUARE_LIMBS`, `operand_bound`, `is_prescaled`, `const` proofs |
+| `preset.rs` | the target `Tuning` preset (`PRESET`) |
+| `twiddles.rs` | `FftDir`/`FftForward`/`FftBackward`, `SliceFftTwiddles` (lent), `ProductLent`, `RootOracle` + SIMD root generators (each entry one rounding of a double-double product), `exact_roots`, `with_tables!`; with `std` the cache (below), `dyn_fft_table`, `dyn_product_tables`. `twiddles/legacy.rs`: the pre-SIMD generators, test-only, held bit for bit |
+| `transform.rs` | DIF/DIT kernels (`pass_4`, `single_layer`, `narrow_run`, `pass_3`, `pass_5`, `pass_7`) over pure `bfly3/4/5/7_core`s, `core_2` with depth-first `core_even_block`, `StageTables`/`transform_with_tables`, `transform`/`fft`, `fft_natural_order`/`fft_transform_order`, `FftSpectrum` |
+| `convolution.rs` | `Convolution`, `convolve_raw`, SIMD complex `pointwise_run`; dev `fft_convolution`/`fft_sqr_convolution` |
+| `spectrum.rs` | `SpectrumPlan` (unified around `Shape`; `invert`/`invert_band`, `invert_real`/`invert_band_real`, `invert_exact`/`invert_i64` and bands), `Spectrum` (`SpectrumError`, linear/shifted/square/correlation ops, `AddAssign`/`SubAssign`/`MulAssign`), fused loaders `load_*_and_norms`, `add_plain`/`add_linear_plain`/`add_shifted` (double-double twist roots, `ShiftBases`), `scale_round_complex`/`scale_round_i64`, sealed `SpectrumStorage`, `Sign` |
+| `product.rs` | `Product` (tiers, `guarantees`, `transform_len`), SIMD balanced-16-bit `decompose_packed`, exact `digit_norm_sq`, stages'-order real-FFT `recombine` (`recombine_range`), SIMD `scale_and_accumulate` (`CHECK` rounding distance), `product_core`/`product_transform`, signed carry accumulation |
 | `tests.rs` | unit tests (`cfg(all(test, feature = "std"))`) |
 | `precision_tests.rs` | the proof's checks: `Tracked` symbolic `Lanes` deriving core constants, 124-bit fixed-point trig reference, double-double DFT, twiddle/constant/kernel/transform/recombination conformance, adversarial products at the boundary |
 
+| `tests/` | Checks |
+|---|---|
+| `no_heap.rs`, `no_std.rs` | lent plans allocate nothing; the `no_std` build's digest equals the `std` build's |
+| `product_api.rs`, `spectrum_public.rs`, `complex.rs` | the Wave 1 public surface: tiers and `transform_len`; poisoned zeros, band errors, plan mixing, `invert_real`, op traits; `Complex` ergonomics and `Hash` |
+| `size_limits.rs`, `lent_table_len.rs` | `FftError::TooLarge` instead of panics past the size ceilings; short lent tables panic with the documented message |
+| `cache_threads.rs` | 8 threads on a cold cache match lent-table results |
+| `nan_e2e.rs` | NaN/Inf inputs and scales never invert `Ok` through any op chain |
+| `send_sync.rs` | every public type is `Send + Sync` (compile time) |
+
 ## Key Invariants
 
-- **10 public names only** (`lib.rs`): `Complex`, `Product`, `Convolution`, `Shape`, `SpectrumPlan`, `Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, `Tuning`.
-- **Zero normal dependencies**: pure-`core` octant-reduced polynomial `sin_cos_turn` and bit-level `round_ties_even` avoid `libm` in `no_std`.
+- **10 public names only** (`lib.rs`): `Complex`, `Product`, `Convolution`, `Shape`, `SpectrumPlan`, `Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, `Tuning`. `FftError` is `#[non_exhaustive]`, derives `Debug, Clone, PartialEq` only, and its `TooLarge { coefficients }` always counts coefficients (product limbs for `Product`). Any public change (item, signature, derive, const value) needs the user's approval.
+- **Zero normal dependencies**: pure-`core` double-double `sin_cos_dd_on`, bit-level `round_ties_even` and `up_sqrt` (hardware root plus one exact check, or a Newton search) avoid `libm` in `no_std` and give the same bits on every build.
 - **Zero reordering in plans**: Forward DIF leaves stages' order; Backward DIT uses conjugate roots (`cmul_conj`) so backward after forward is `n * x` in natural order with no bit-reversal and no inverse table. `Product` uses half-length real-FFT packing with contiguous mirror-block recombination directly in stages' order.
 - **No-heap lent plans**: `new_in` plans never touch `DYN_FFT_CACHE` (`CACHE_FETCHES == 0`) and never allocate (`tests/no_heap.rs`).
-- **64-byte aligned data**: every lent buffer (scratch, tables, spectrum storage) is used from its first 64-byte boundary (`simd::align_words` / `align_points`), and every twiddle sub-table, lent or cached (`AlignedTable`), starts on one. `size.rs` counts the slack in every `*_len` and `EXTRA`. An unaligned start splits vector loads across cache lines and costs products 10-20%. A new table or buffer kind must keep this (`test_buffers_align_wherever_they_start`).
+- **Lock-free leaked-table cache** (`std`): `DYN_FFT_CACHE` tables are allocated once, filled once and never freed, so handles are `&'static` and readers take no lock (one `Acquire` load per table). Each stage, `top_rad2` and recombine table has its own `OnceLock` slot; the one shared `core_even` sits behind an `AtomicPtr` and grows under a `Mutex` only growers take, leaking the table it replaces (bounded; see the module docs). `leak_table` starts every table at `TABLE_SKEW` (half a page) mod 4 KiB against 4K aliasing.
+- **64-byte aligned data**: every lent buffer (scratch, tables, spectrum storage) is used from its first 64-byte boundary (`simd::align_slice`), and every twiddle sub-table, lent or cached, starts on one. `size.rs` counts the slack in every `*_len` and `EXTRA`. An unaligned start splits vector loads across cache lines and costs products 10-20%. A new table or buffer kind must keep this (`test_buffers_align_wherever_they_start`). `Complex` aligns only to 8, so a `Complex` view of `u64` words at an odd word never reaches 64 (documented on `Complex`); `as_complex_mut` sites `debug_assert` their alignment.
 - **Compile-time proved linear bounds**: every `*_SLOPE` is even and proved against `find_fft_size` / `find_product_digits` in `size.rs`'s `const _: () = { ... }` block.
 - **Exact products & spectra**:
-  - `Product`: a pair with `K(m)^2 (4 len_a + 3)(4 len_b + 3) < 2^76` is guaranteed exact a priori. Up to `2^80` each call checks its own (`bound.rs`, "Past the guarantee"). Plans prefer a size that guarantees the pair over the least size that only checks it.
-  - `Spectrum`: every `Spectrum` tracks `SpectrumError` (`a1, a2, ainf, e1, e2, einf`, `exact_int`, `exact_real`) with pure-`core` upward rounding, double-double shift roots (`BETA_W`), and fused SIMD `(sum_sq, max_sq)` norm tightening. `error_bound()` certifies `max_k |out[k] - exact[k]|`; `invert_exact` / `invert_i64` prove integer outputs (`B < 0.5` guaranteed, `B + d < 1` checked, else `FftError::UnprovenSpectrum` before backward FFT when `B >= 1`).
+  - `Product`: a pair with `K(m)^2 (4 len_a + 3)(4 len_b + 3) < 2^76` is guaranteed exact a priori. Up to `2^80` each call checks its own (`bound.rs`, "Past the guarantee"). Plans prefer a size that guarantees the pair over the least size that only checks it. An `Unproven` after the transforms leaves `out`'s product limbs unspecified.
+  - `Spectrum`: every `Spectrum` tracks `SpectrumError` (`a1, a2, ainf, e1, e2, einf`, `exact_int`, `exact_real`) with pure-`core` upward rounding, double-double shift roots (`BETA_W`), and fused SIMD `(sum_sq, max_sq)` norm tightening. A non-finite input or scale, or an overflow-risk magnitude, poisons it (`error_bound() == +Inf`, never `is_zero()`, until `clear`). `error_bound()` certifies `max_k |out[k] - exact[k]|`; `invert_exact` / `invert_i64` prove integer outputs (`B < 0.5` guaranteed, `B + d < 1` checked): `FftError::UnprovenSpectrum` before the backward FFT when `B >= 1` (`out` untouched), or after it when `B + d >= 1` or a value reaches `2^53` (`out` unspecified).
   - Change a kernel's arithmetic (an op, a fusion, a constant, a twiddle source) and update its constant in `bound.rs` and the audit in its module docs; `test_core_constants_cover_derivation`, `test_spectrum_constants_cover_derivations`, and the conformance tests must pass. Changing `MAX_SQUARE_LIMBS` (4096) or `MAX_CHECKED_SQUARE_LIMBS` (15,809) is a public behavior change. A call must never return `Ok` with a wrong product or exact spectrum.
-- **Bit-identical tables**: twiddle tables are built only from IEEE `+ - * /` and error-free `two_prod` (`fma` when fused, Dekker otherwise), so every backend builds the same bits.
+- **Bit-identical tables**: twiddle tables are built only from IEEE `+ - * /` and error-free `two_prod` (`fma` when fused, Dekker otherwise), so every backend builds the same bits (`test_generators_match_legacy_bit_for_bit`).
+- **Backends & dispatch**: NEON (AArch64), `simd128` (wasm32), scalar `f64`; on x86-64 AVX2+FMA, AVX2 without FMA and AVX-512F, compiled in or detected at run time. Generic builds route AVX-512F CPUs to the AVX2+FMA kernels (`routed`) until AVX-512 has fast hooks; only `avx512f` builds run `Avx512`. Tests reach every backend through `cap_lanes`.
 - **Inlining & `by_arch!`**: every kernel function called inside `by_arch!` is `#[inline(always)]` so generic x86-64 `#[target_feature]` wrappers compile full AVX2+FMA / AVX-512 code.
-- **Clippy clean** across `x86_64`, `aarch64`, and `wasm32` (±`simd128`), both with and without `--no-default-features`.
+- **Clippy and rustdoc clean** (`-D warnings`) across `x86_64`, `aarch64`, and `wasm32` (±`simd128`), both with and without `--no-default-features` (`scripts/gate.sh`).

@@ -26,6 +26,12 @@ const MAX_EXACT_INT: f64 = (1u64 << 53) as f64;
 const MAGIC_INT_LIMIT: f64 = (1u64 << 51) as f64;
 
 /// Whether a term adds to or subtracts from a spectrum accumulator.
+///
+/// The `*_shifted` operations ([`Spectrum::add_shifted`], [`Spectrum::mul_add_shifted`],
+/// [`Spectrum::sqr_add_shifted`]) multiply their term by `scale` for `Plus` and by `-scale` for
+/// `Minus`, so the two signs compose: a negative `scale` with `Minus` adds. For example
+/// `acc.add_shifted(&x, 0, -2.0, Sign::Minus)` is `acc += 2 x`. Pass the magnitude in `scale` and
+/// the direction in `Sign`, or keep `Sign::Plus` and sign `scale` itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sign {
     Plus,
@@ -118,7 +124,11 @@ impl SpectrumPlan<'static> {
 impl<'t> SpectrumPlan<'t> {
     /// Plan spectra of `shape` with twiddle tables built in caller-lent `tables` (at least
     /// [`table_len`](SpectrumPlan::table_len) `Complex` entries, which need not be zeroed). Never
-    /// touches the process cache and allocates nothing. Panics if `tables` is too short.
+    /// touches the process cache and allocates nothing. See [`Complex`] on lending `u64` words.
+    ///
+    /// # Panics
+    ///
+    /// If `shape` plans and `tables` is shorter than its [`table_len`](SpectrumPlan::table_len).
     pub fn new_in(shape: Shape, tables: &'t mut [Complex], tuning: &Tuning) -> Result<Self, FftError> {
         let (size, len) = plan_shape(shape)?;
         let (rho_f, rho_b) = transform_rhos(size);
@@ -158,6 +168,10 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// An empty accumulator spectrum in `storage`: touches no memory until its first term.
+    ///
+    /// # Panics
+    ///
+    /// If `storage` holds fewer than [`spectrum_len`](Self::spectrum_len) points.
     pub fn zeroed<'a>(&'a self, storage: impl SpectrumStorage<'a>) -> Spectrum<'a> {
         let buf = storage.points();
         let need = self.spectrum_len();
@@ -167,6 +181,11 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Transform complex sequence `x` (`self.takes(x.len())`) into `storage`.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len())`, or if `storage` holds fewer than
+    /// [`spectrum_len`](Self::spectrum_len) points.
     pub fn forward<'a>(&'a self, x: &[Complex], storage: impl SpectrumStorage<'a>) -> Spectrum<'a> {
         let mut s = self.zeroed(storage);
         self.forward_into(x, &mut s);
@@ -174,6 +193,11 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Transform complex sequence `x` (`self.takes(x.len())`), overwriting existing spectrum `dst`.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len())`, or if `dst` belongs to a plan that is not
+    /// interchangeable with this one (see [`Spectrum`]).
     pub fn forward_into(&self, x: &[Complex], dst: &mut Spectrum<'_>) {
         self.forward_with(x.len(), dst, |pts| {
             let (n2, n1, ei, er, az) = load_complex_and_norms(x, pts);
@@ -182,6 +206,11 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Transform real `f64` sequence `x` (`self.takes(x.len())`) into `storage`.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len())`, or if `storage` holds fewer than
+    /// [`spectrum_len`](Self::spectrum_len) points.
     pub fn forward_real<'a>(&'a self, x: &[f64], storage: impl SpectrumStorage<'a>) -> Spectrum<'a> {
         let mut s = self.zeroed(storage);
         self.forward_real_into(x, &mut s);
@@ -189,6 +218,11 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Transform real `f64` sequence `x` (`self.takes(x.len())`), overwriting existing spectrum `dst`.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len())`, or if `dst` belongs to a plan that is not
+    /// interchangeable with this one (see [`Spectrum`]).
     pub fn forward_real_into(&self, x: &[f64], dst: &mut Spectrum<'_>) {
         self.forward_with(x.len(), dst, |pts| {
             let (n2, n1, ei, az) = load_real_and_norms(x, pts);
@@ -201,6 +235,11 @@ impl<'t> SpectrumPlan<'t> {
     /// such as `2^54` or `i64::MIN`) load exactly and keep `is_exact_int() == true`, as with
     /// [`forward_real`](Self::forward_real) on the same values. Others are rounded to the nearest
     /// `f64` and clear it; the rounding is counted in `error_bound()`.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len())`, or if `storage` holds fewer than
+    /// [`spectrum_len`](Self::spectrum_len) points.
     pub fn forward_i64<'a>(&'a self, x: &[i64], storage: impl SpectrumStorage<'a>) -> Spectrum<'a> {
         let mut s = self.zeroed(storage);
         self.forward_i64_into(x, &mut s);
@@ -208,6 +247,11 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Transform signed integer sequence `x` (`self.takes(x.len())`), overwriting existing spectrum `dst`.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`takes`](Self::takes)`(x.len())`, or if `dst` belongs to a plan that is not
+    /// interchangeable with this one (see [`Spectrum`]).
     pub fn forward_i64_into(&self, x: &[i64], dst: &mut Spectrum<'_>) {
         self.forward_with(x.len(), dst, |pts| {
             let (n2, n1, q2, q1, ei, az) = load_i64_and_norms(x, pts);
@@ -269,7 +313,15 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Invert `s` into `out` (at most [`len`](Self::len) elements, starting from coefficient 0).
-    /// On linear/span plans, panics if any term wraps onto `[0..out.len())`.
+    ///
+    /// `s` is taken by value because the backward FFT runs in place in its storage: once inverted,
+    /// its points no longer hold a spectrum. To keep one, [`copy_from`](Spectrum::copy_from) it into
+    /// other storage first. A zero spectrum writes zeros and runs no transform.
+    ///
+    /// # Panics
+    ///
+    /// See [`invert_band`](Self::invert_band) (with `from = 0`): on a linear or span plan this
+    /// panics when any term reaches past [`len`](Self::len), even for an empty `out`.
     pub fn invert(&self, s: Spectrum<'_>, out: &mut [Complex]) {
         self.invert_band(s, 0, out);
     }
@@ -282,6 +334,13 @@ impl<'t> SpectrumPlan<'t> {
     /// term reaches it. One some term still reaches is inverted approximately: it may write finite
     /// values (a finite input past the overflow limit inverts close to its exact values) or
     /// non-finite ones.
+    ///
+    /// # Panics
+    ///
+    /// - if `s` belongs to a plan that is not interchangeable with this one (see [`Spectrum`]);
+    /// - if `from + out.len()` is past [`len`](Self::len);
+    /// - on a linear or span plan, if a term reaches past `from + len()`, so that it would wrap onto
+    ///   the band ([`Spectrum::will_wrap`]`(from)`), whatever `out.len()` is, `0` included.
     pub fn invert_band(&self, s: Spectrum<'_>, from: usize, out: &mut [Complex]) {
         let nan = Complex::new(f64::NAN, f64::NAN);
         self.invert_band_with(s, from, out, Complex::ZERO, nan, |src, dst, inv| {
@@ -290,7 +349,8 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// Invert `s` into real `out` (at most [`len`](Self::len) elements, starting from coefficient
-    /// 0): the real parts [`invert`](Self::invert) would write, with its panics.
+    /// 0): the real parts [`invert`](Self::invert) would write, with its panics. Nothing checks
+    /// that the imaginary parts it drops are small.
     pub fn invert_real(&self, s: Spectrum<'_>, out: &mut [f64]) {
         self.invert_band_real(s, 0, out);
     }
@@ -334,13 +394,28 @@ impl<'t> SpectrumPlan<'t> {
 
     /// Invert `s` into `out` and round every coefficient to its exact Gaussian integer, proving
     /// exactness via [`Spectrum::error_bound`] (and measuring rounding distance when the bound is
-    /// in `[0.5, 1)`). Returns [`FftError::UnprovenSpectrum`] before running the backward FFT if
-    /// the spectrum is non-integer, non-finite, or has `error_bound() >= 1.0`.
+    /// in `[0.5, 1)`).
+    ///
+    /// # Errors
+    ///
+    /// [`FftError::UnprovenSpectrum`], with `out.len()`, in two ways:
+    /// - **before the backward FFT**, leaving `out` untouched, when the spectrum is not known to
+    ///   invert to Gaussian integers, or is poisoned, or has `error_bound() >= 1.0`;
+    /// - **after it**, when the bound is in `[0.5, 1)` and the bound plus the measured rounding
+    ///   distance reaches 1, or a rounded value's magnitude reaches `2^53`. `out` has then been
+    ///   written, and its contents are unspecified.
+    ///
+    /// Either way `s` is spent, as in [`invert`](Self::invert).
+    ///
+    /// # Panics
+    ///
+    /// As [`invert_band`](Self::invert_band) does, before any `Err`.
     pub fn invert_exact(&self, s: Spectrum<'_>, out: &mut [Complex]) -> Result<(), FftError> {
         self.invert_band_exact(s, 0, out)
     }
 
-    /// Band version of [`invert_exact`](Self::invert_exact), reading `[from..from + out.len())`.
+    /// Band version of [`invert_exact`](Self::invert_exact), reading `[from..from + out.len())`,
+    /// with its errors and panics.
     pub fn invert_band_exact(&self, s: Spectrum<'_>, from: usize, out: &mut [Complex]) -> Result<(), FftError> {
         self.invert_band_certified(s, from, out, Complex::ZERO, false, MAX_EXACT_INT, |src, dst, inv, chk, abs| {
             match (chk, abs) {
@@ -352,14 +427,29 @@ impl<'t> SpectrumPlan<'t> {
         })
     }
 
-    /// Invert a real integer-valued spectrum `s` into `out` (`&mut [i64]`), proving exactness.
-    /// Returns [`FftError::UnprovenSpectrum`] before running the backward FFT if the spectrum is
-    /// non-real, non-integer, non-finite, or has `error_bound() >= 1.0`.
+    /// Invert a real integer-valued spectrum `s` into `out` (`&mut [i64]`), proving exactness
+    /// as [`invert_exact`](Self::invert_exact) does.
+    ///
+    /// # Errors
+    ///
+    /// [`FftError::UnprovenSpectrum`], with `out.len()`, in two ways:
+    /// - **before the backward FFT**, leaving `out` untouched, when the spectrum is not known to
+    ///   invert to real integers, or is poisoned, or has `error_bound() >= 1.0`;
+    /// - **after it**, when the bound is in `[0.5, 1)` and the bound plus the measured rounding
+    ///   distance reaches 1, or a rounded value's magnitude reaches `2^53`. `out` has then been
+    ///   written, and its contents are unspecified.
+    ///
+    /// Either way `s` is spent, as in [`invert`](Self::invert).
+    ///
+    /// # Panics
+    ///
+    /// As [`invert_band`](Self::invert_band) does, before any `Err`.
     pub fn invert_i64(&self, s: Spectrum<'_>, out: &mut [i64]) -> Result<(), FftError> {
         self.invert_band_i64(s, 0, out)
     }
 
-    /// Band version of [`invert_i64`](Self::invert_i64), reading `[from..from + out.len())`.
+    /// Band version of [`invert_i64`](Self::invert_i64), reading `[from..from + out.len())`, with
+    /// its errors and panics.
     pub fn invert_band_i64(&self, s: Spectrum<'_>, from: usize, out: &mut [i64]) -> Result<(), FftError> {
         self.invert_band_certified(s, from, out, 0, true, MAGIC_INT_LIMIT, |src, dst, inv, chk, abs| {
             match (chk, abs) {
@@ -475,6 +565,13 @@ impl<'a, T: storage::Lent<'a>> SpectrumStorage<'a> for T {}
 
 /// One spectrum belonging to a [`SpectrumPlan`]: an operand's forward transform or an accumulated
 /// combination in stages' order, carrying a rigorous upper bound on its floating-point error.
+///
+/// # Panics
+///
+/// Spectra combine (every operation taking another `Spectrum`, and a plan's `*_into` and
+/// `invert*`) only when their plans are interchangeable: the same transform size, both cyclic or
+/// neither, and the same [`len`](SpectrumPlan::len). Plans made for equal shapes always are. Any
+/// other pairing panics.
 pub struct Spectrum<'a> {
     plan: &'a SpectrumPlan<'a>,
     points: &'a mut [Complex],
@@ -499,6 +596,12 @@ impl core::fmt::Debug for Spectrum<'_> {
 
 impl Spectrum<'_> {
     /// One past the highest linear coefficient index any accumulated term reaches (0 when zero).
+    ///
+    /// It counts degrees as if nothing wrapped: a product adds its factors' reaches less one, a
+    /// shift adds the shift. On a linear or span plan it decides whether a band can be inverted
+    /// ([`will_wrap`](Self::will_wrap)). On a cyclic plan nothing is checked against it: it is not
+    /// reduced modulo `n`, may exceed [`len`](SpectrumPlan::len), and saturates at `usize::MAX`
+    /// (after repeated [`square`](Self::square), say); only whether it is 0 matters there.
     pub fn reach(&self) -> usize {
         self.reach
     }
@@ -580,7 +683,11 @@ impl Spectrum<'_> {
     }
 
     /// `self = conj(self)` (zero rounding error; corresponds to cyclic time-reversal + conjugation
-    /// `x[-j mod n]`). Panics on non-cyclic plans when `self.reach() > 1`.
+    /// `x[-j mod n]`). Leaves [`reach`](Self::reach) as it is.
+    ///
+    /// # Panics
+    ///
+    /// On a linear or span plan when `self.reach() > 1`.
     pub fn conj(&mut self) {
         assert!(
             self.plan.is_cyclic() || self.reach <= 1,
@@ -645,7 +752,8 @@ impl Spectrum<'_> {
         self.err.tighten_measured(self.plan.size, sum_sq, max_sq);
     }
 
-    /// `self = shift(self, shift)` (multiplies polynomial by `z^shift`, cyclically mod `n`).
+    /// `self = shift(self, shift)` (multiplies polynomial by `z^shift`, cyclically mod `n`), adding
+    /// `shift` to [`reach`](Self::reach).
     pub fn shift(&mut self, shift: usize) {
         if self.reach == 0 || self.plan.size == 0 {
             return;
@@ -671,6 +779,8 @@ impl Spectrum<'_> {
     }
 
     /// `self ±= scale * shift(x, shift)` (degree-1 shifted/scaled signed accumulation).
+    ///
+    /// [`Sign`] composes with the sign of `scale`: `(-2.0, Sign::Minus)` adds `+2` times the term.
     pub fn add_shifted(&mut self, x: &Spectrum<'_>, shift: usize, scale: f64, sign: Sign) {
         self.same(x);
         if x.reach == 0 || scale == 0.0 {
@@ -727,6 +837,8 @@ impl Spectrum<'_> {
 
     /// `self ±= scale * shift(x * y, shift)`, shifting the product up by `shift` elements
     /// (cyclically mod the plan's transform size) and multiplying by `+scale` or `-scale`.
+    ///
+    /// [`Sign`] composes with the sign of `scale`: `(-2.0, Sign::Minus)` adds `+2` times the term.
     pub fn mul_add_shifted(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>, shift: usize, scale: f64, sign: Sign) {
         self.bilinear_add::<false, false>(x, y, shift, scale, sign);
     }
@@ -742,6 +854,8 @@ impl Spectrum<'_> {
     }
 
     /// `self ±= scale * shift(x^2, shift)` (single input stream, uses `csqr`).
+    ///
+    /// [`Sign`] composes with the sign of `scale`: `(-2.0, Sign::Minus)` adds `+2` times the term.
     pub fn sqr_add_shifted(&mut self, x: &Spectrum<'_>, shift: usize, scale: f64, sign: Sign) {
         self.bilinear_add::<true, false>(x, x, shift, scale, sign);
     }
@@ -761,12 +875,20 @@ impl Spectrum<'_> {
         self.reach = self.reach.saturating_sub(1).saturating_mul(2).saturating_add(1);
     }
 
-    /// `self = self * conj(y)` (cyclic cross-correlation). Panics on non-cyclic plans when `y.reach() > 1`.
+    /// `self = self * conj(y)` (cyclic cross-correlation).
+    ///
+    /// # Panics
+    ///
+    /// On a linear or span plan when `y.reach() > 1`.
     pub fn mul_conj_assign(&mut self, y: &Spectrum<'_>) {
         self.mul_assign_impl::<true>(y);
     }
 
-    /// `self += x * conj(y)` (cyclic cross-correlation accumulation). Panics on non-cyclic plans when `y.reach() > 1`.
+    /// `self += x * conj(y)` (cyclic cross-correlation accumulation).
+    ///
+    /// # Panics
+    ///
+    /// On a linear or span plan when `y.reach() > 1`.
     pub fn mul_conj_add(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>) {
         self.bilinear_add::<false, true>(x, y, 0, 1.0, Sign::Plus);
     }
