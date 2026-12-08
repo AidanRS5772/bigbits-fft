@@ -97,7 +97,8 @@ pub(crate) const PLAIN_MUL_GEN_ACC: u64 = GAMMA + 2 * ONE_U + 1;
 pub(crate) const PLAIN_SQR_GEN_FRESH: u64 = CSQR_GAMMA + ONE_U + 1;
 pub(crate) const PLAIN_SQR_GEN_ACC: u64 = CSQR_GAMMA + 2 * ONE_U + 1;
 
-// Shifted (`d != 0`) rounding constants with twist root error `BETA_W`.
+// Prescaled shifted (`d != 0`, `is_prescaled(|s|)`) rounding constants with twist root error `BETA_W`
+// (`|s|` folded into the twist, fused `cmadd` accumulate).
 pub(crate) const SHIFT_FRESH: u64 = BETA_W + GAMMA + 1;
 pub(crate) const SHIFT_ACC_TERM: u64 = BETA_W + CMADD_TERM + 1;
 pub(crate) const MUL_SHIFT_FRESH: u64 = GAMMA + BETA_W + GAMMA + 1;
@@ -105,7 +106,24 @@ pub(crate) const MUL_SHIFT_ACC_TERM: u64 = GAMMA + BETA_W + CMADD_TERM + 1;
 pub(crate) const SQR_SHIFT_FRESH: u64 = CSQR_GAMMA + BETA_W + GAMMA + 1;
 pub(crate) const SQR_SHIFT_ACC_TERM: u64 = CSQR_GAMMA + BETA_W + CMADD_TERM + 1;
 
+// Post-scaled shifted (`d != 0`, `!is_prescaled(|s|)`) rounding constants: the twist stays at unit
+// modulus and `s` multiplies after `cmul(p, w)`, adding one rounding `u` (fresh `fl(pw * s)`) or two
+// (`fma(pw, s, a)` modelled as `fl(fl(pw * s) + a)`, so the accumulator itself takes only `u`).
+pub(crate) const SHIFT_POST_FRESH: u64 = BETA_W + GAMMA + ONE_U + 1;
+pub(crate) const SHIFT_POST_ACC_TERM: u64 = BETA_W + GAMMA + 2 * ONE_U + 1;
+pub(crate) const MUL_SHIFT_POST_FRESH: u64 = GAMMA + BETA_W + GAMMA + ONE_U + 1;
+pub(crate) const MUL_SHIFT_POST_ACC_TERM: u64 = GAMMA + BETA_W + GAMMA + 2 * ONE_U + 1;
+pub(crate) const SQR_SHIFT_POST_FRESH: u64 = CSQR_GAMMA + BETA_W + GAMMA + ONE_U + 1;
+pub(crate) const SQR_SHIFT_POST_ACC_TERM: u64 = CSQR_GAMMA + BETA_W + GAMMA + 2 * ONE_U + 1;
+
 const SUBNORMAL_FLOOR: f64 = f64::from_bits((1023 - 1000) << 52); // 2^-1000
+// Floors `k` charged (`|s| * k * F + F`, `SpectrumError::scaled_floor`) for underflow in the ops a term
+// runs before its scale `s` multiplies it, each `<= 2 sqrt(2) 2^-1075 << F` (so `k` = op count is ample):
+// plain or prescaled bilinear `cmul(x, y)` / `csqr(x)`: 1; post-scaled linear `cmul(x, w)`: 2 (one spare);
+// post-scaled bilinear `cmul(x, y)` / `csqr(x)` then `cmul(p, w)`: 3 (one spare).
+const PRE_SCALE_FLOORS_BILINEAR: f64 = 1.0;
+const PRE_SCALE_FLOORS_POST_LINEAR: f64 = 2.0;
+const PRE_SCALE_FLOORS_POST_BILINEAR: f64 = 3.0;
 const SUBNORMAL_SQ_FLOOR: f64 = f64::from_bits(1u64 << 4); // 2^-1070
 const OVERFLOW_CEIL: f64 = f64::from_bits((1023 + 500) << 52); // 2^500
 
@@ -208,6 +226,15 @@ pub(crate) fn transform_rhos(n: usize) -> (f64, f64) {
 }
 
 // --- Dynamic rigorous error tracking for `Spectrum` ---
+//
+// Kernel audit (`spectrum.rs`): every term is charged a relative constant on `|s| * raw` plus a floor
+// for underflow.
+// - Plain (`d == 0`): `cmul`/`csqr` (bilinear), then `p * s` or `fma(p, s, a)` (`PLAIN_*`, `CMADD_ACC`).
+//   Floor `|s| F + F` bilinear; linear `F`, or none for a power of two `|s| >= 1` (exact, and a sum
+//   landing on the subnormal grid is exact).
+// - Shifted (`d != 0`, `add_shifted_on`), `is_prescaled(|s|)`: `s` is folded into the twist (`SHIFT_*`;
+//   floor `|s| F + F` bilinear, `F` linear). Otherwise the twist keeps unit modulus and `s` multiplies
+//   `cmul(p, w)` (`SHIFT_POST_*`; floor `|s| k F + F`, `k` from `PRE_SCALE_FLOORS_*`).
 
 pub(crate) const NORM_BLOCK: usize = 1024;
 pub(crate) const NORM_FACTOR: f64 = 1.0 + ((NORM_BLOCK + 16) as f64) * U_F64;
@@ -354,7 +381,7 @@ impl SpectrumError {
 
     // Tighten value bounds from fused SIMD `(sum_sq, max_sq)` via triangle inequality `||Z|| <= ||Z~|| + ||E||`.
     pub(crate) fn tighten_measured(&mut self, n: usize, sum_sq: f64, max_sq: f64) {
-        if sum_sq.is_nan() || max_sq.is_nan() || !self.is_finite() {
+        if !sum_sq.is_finite() || !max_sq.is_finite() || !self.is_finite() {
             *self = Self::POISON;
             return;
         }
@@ -376,6 +403,19 @@ impl SpectrumError {
         self.normalize(n);
     }
 
+    // Underflow floor after scaling by `scale` alone: none for a power of two `>= 1` in magnitude
+    // (exact, as is any sum landing on the subnormal grid); `F` otherwise (`2^-530` can round to 0).
+    #[inline(always)]
+    fn scale_floor(scale: f64) -> f64 {
+        if is_exact_pow2(scale) && abs_f64(scale) >= 1.0 { 0.0 } else { SUBNORMAL_FLOOR }
+    }
+
+    // `|s| * k * F + F`: `k` underflows before the scale `s` multiplies a term, then one after it.
+    #[inline(always)]
+    fn scaled_floor(abs_s: f64, k: f64) -> f64 {
+        up_add_nonneg(up_mul_nonneg(abs_s, up_mul_nonneg(k, SUBNORMAL_FLOOR)), SUBNORMAL_FLOOR)
+    }
+
     pub(crate) fn scale_real(&mut self, n: usize, scale: f64) {
         if !scale.is_finite() || !self.is_finite() {
             *self = Self::POISON;
@@ -387,11 +427,11 @@ impl SpectrumError {
         }
         let exact_p2 = is_exact_pow2(scale);
         self.exact_int = self.exact_int && is_exact_int(scale);
-        self.apply_scale(n, abs_f64(scale), if exact_p2 { 0.0 } else { U_F64 }, if exact_p2 { 0.0 } else { SUBNORMAL_FLOOR });
+        self.apply_scale(n, abs_f64(scale), if exact_p2 { 0.0 } else { U_F64 }, Self::scale_floor(scale));
     }
 
     pub(crate) fn scale_complex(&mut self, n: usize, scale: super::simd::Complex) {
-        if !(scale.re.is_finite() && scale.im.is_finite()) || !self.is_finite() {
+        if !(scale.re.is_finite() && scale.im.is_finite() && self.is_finite()) {
             *self = Self::POISON;
             return;
         }
@@ -476,20 +516,27 @@ impl SpectrumError {
         if !scale.is_finite() || !x.is_finite() || (!fresh && !acc.is_finite()) {
             return Self::POISON;
         }
+        let abs_s = abs_f64(scale);
         let c = match (shifted, fresh, is_exact_pow2(scale)) {
-            (false, true, true) => (0.0, 0.0, 0.0),
+            (false, true, true) => (0.0, 0.0, Self::scale_floor(scale)),
             (false, true, false) => (0.0, U_F64, SUBNORMAL_FLOOR),
-            (false, false, true) => (U_F64, U_F64, 0.0),
+            (false, false, true) => (U_F64, U_F64, Self::scale_floor(scale)),
             (false, false, false) => (U_F64, units_f64(CMADD_ACC), SUBNORMAL_FLOOR),
-            (true, true, _) => (0.0, units_f64(SHIFT_FRESH), SUBNORMAL_FLOOR),
-            (true, false, _) => (units_f64(CMADD_ACC), units_f64(SHIFT_ACC_TERM), SUBNORMAL_FLOOR),
+            (true, true, _) if is_prescaled(abs_s) => (0.0, units_f64(SHIFT_FRESH), SUBNORMAL_FLOOR),
+            (true, false, _) if is_prescaled(abs_s) => {
+                (units_f64(CMADD_ACC), units_f64(SHIFT_ACC_TERM), SUBNORMAL_FLOOR)
+            }
+            (true, true, _) => (0.0, units_f64(SHIFT_POST_FRESH), Self::scaled_floor(abs_s, PRE_SCALE_FLOORS_POST_LINEAR)),
+            (true, false, _) => {
+                (U_F64, units_f64(SHIFT_POST_ACC_TERM), Self::scaled_floor(abs_s, PRE_SCALE_FLOORS_POST_LINEAR))
+            }
         };
         let tx = (up_add_nonneg(x.a1, x.e1), up_add_nonneg(x.a2, x.e2), up_add_nonneg(x.ainf, x.einf));
         Self::accumulate_term(
             acc,
             fresh,
             n,
-            abs_f64(scale),
+            abs_s,
             c,
             ((x.a1, x.a2, x.ainf), (x.e1, x.e2, x.einf), tx),
             x.exact_int && is_exact_int(scale) && (fresh || acc.exact_int),
@@ -541,7 +588,13 @@ impl SpectrumError {
         sum_sq_out: f64,
         max_sq_out: f64,
     ) -> Self {
-        if !x.is_finite() || !y.is_finite() || max_sq_x.is_nan() || max_sq_y.is_nan() || sum_sq_out.is_nan() || max_sq_out.is_nan() {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !max_sq_x.is_finite()
+            || !max_sq_y.is_finite()
+            || !sum_sq_out.is_finite()
+            || !max_sq_out.is_finite()
+        {
             return Self::POISON;
         }
         let ((a1, a2, ainf), (p1, p2, pinf), (mut raw1, mut raw2, mut rawinf)) =
@@ -589,14 +642,16 @@ impl SpectrumError {
             || !x.is_finite()
             || !y.is_finite()
             || (!fresh && !acc.is_finite())
-            || max_sq_x.is_nan()
-            || max_sq_y.is_nan()
-            || sum_sq_out.is_nan()
-            || max_sq_out.is_nan()
+            || !max_sq_x.is_finite()
+            || !max_sq_y.is_finite()
+            || !sum_sq_out.is_finite()
+            || !max_sq_out.is_finite()
         {
             return Self::POISON;
         }
-        let acc_c = if fresh { 0.0 } else if shifted { units_f64(CMADD_ACC) } else { U_F64 };
+        let abs_s = abs_f64(scale);
+        let post = shifted && !is_prescaled(abs_s);
+        let acc_c = if fresh { 0.0 } else if shifted && !post { units_f64(CMADD_ACC) } else { U_F64 };
         let term_u = match (shifted, fresh, sqr, is_exact_pow2(scale)) {
             (false, true, false, true) => GAMMA,
             (false, true, false, false) | (false, false, false, true) => PLAIN_MUL_GEN_FRESH,
@@ -604,17 +659,25 @@ impl SpectrumError {
             (false, true, true, true) => CSQR_GAMMA,
             (false, true, true, false) | (false, false, true, true) => PLAIN_SQR_GEN_FRESH,
             (false, false, true, false) => PLAIN_SQR_GEN_ACC,
+            (true, true, false, _) if post => MUL_SHIFT_POST_FRESH,
+            (true, false, false, _) if post => MUL_SHIFT_POST_ACC_TERM,
+            (true, true, true, _) if post => SQR_SHIFT_POST_FRESH,
+            (true, false, true, _) if post => SQR_SHIFT_POST_ACC_TERM,
             (true, true, false, _) => MUL_SHIFT_FRESH,
             (true, false, false, _) => MUL_SHIFT_ACC_TERM,
             (true, true, true, _) => SQR_SHIFT_FRESH,
             (true, false, true, _) => SQR_SHIFT_ACC_TERM,
         };
+        // `cmul(x, y)` / `csqr(x)` can underflow before `s` multiplies it (plain and prescaled kernels
+        // alike: a prescaled twist has `|w| ~ |s|`), and the post-scaled kernel adds `cmul(p, w)`.
+        let pre = if post { PRE_SCALE_FLOORS_POST_BILINEAR } else { PRE_SCALE_FLOORS_BILINEAR };
+        let floor = Self::scaled_floor(abs_s, pre);
         Self::accumulate_term(
             acc,
             fresh,
             n,
-            abs_f64(scale),
-            (acc_c, units_f64(term_u), SUBNORMAL_FLOOR),
+            abs_s,
+            (acc_c, units_f64(term_u), floor),
             Self::bilinear_bounds(x, y, max_sq_x, max_sq_y),
             x.exact_int && y.exact_int && is_exact_int(scale) && (fresh || acc.exact_int),
             x.exact_real && y.exact_real && (fresh || acc.exact_real),

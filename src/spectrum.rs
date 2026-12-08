@@ -1420,15 +1420,19 @@ unsafe fn double_roots_from_sq<V: Lanes>(
     }
 }
 
-// Precomputed double-double factors for `scale * w_n^(d * (odd * rev_{hi_bits}(h) + r_b))`.
+// Precomputed double-double factors for `seed * w_n^(d * (odd * rev_{hi_bits}(h) + r_b))`, with
+// `seed = scale` when `prescaled` (`bound::is_prescaled`) and `1` otherwise: a scale outside
+// `[2^-500, 2^500]` would round the twist into subnormals or overflow, so the kernels apply it after
+// `cmul(p, w)` (`bound::SHIFT_POST_*`).
 struct ShiftBases {
     odd: usize,
     core: usize,
     hi_bits: u32,
     runs_per_block: usize,
     d: usize,
-    scale: f64,
     prescaled: bool,
+    // `V::N` of the backend that pre-deinterleaved `t_run` (debug check against the kernel's).
+    lanes: usize,
     block_dd: [MaybeUninit<DdC>; ODD_MAX],
     h_low_hi: [MaybeUninit<Complex>; ANCHOR_BLOCK],
     h_low_lo: [MaybeUninit<Complex>; ANCHOR_BLOCK],
@@ -1440,15 +1444,15 @@ impl ShiftBases {
     // Initialize `t_run[..run]` (pre-deinterleaved for SIMD) and `out` in place from shared squarings.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    unsafe fn init<'a, V: Lanes>(
-        out: &'a mut MaybeUninit<ShiftBases>,
+    unsafe fn init<V: Lanes>(
+        out: &mut MaybeUninit<ShiftBases>,
         n: usize,
         part: usize,
         twos: usize,
         t_run: &mut [MaybeUninit<Complex>],
         d: usize,
         scale: f64,
-    ) -> &'a ShiftBases {
+    ) {
         let odd = FFT_ODD_PARTS[part];
         let core = 1usize << twos;
         let run = t_run.len();
@@ -1513,10 +1517,9 @@ impl ShiftBases {
         (&raw mut (*p).hi_bits).write(hi_bits);
         (&raw mut (*p).runs_per_block).write(runs_per_block);
         (&raw mut (*p).d).write(d);
-        (&raw mut (*p).scale).write(scale);
+        (&raw mut (*p).lanes).write(V::N);
 
-        let abs_s = abs_f64(scale);
-        let prescaled = is_prescaled(abs_s);
+        let prescaled = is_prescaled(abs_f64(scale));
         (&raw mut (*p).prescaled).write(prescaled);
         let seed0 = if prescaled { DdC { re: Dd { hi: scale, lo: 0.0 }, im: Dd::ZERO } } else { DdC::ONE };
 
@@ -1550,9 +1553,9 @@ impl ShiftBases {
                 hi_used - 7,
             );
         }
-        out.assume_init_ref()
     }
 
+    // Unit-modulus twist base `seed * w^(...)` (times `scale` only when `prescaled`).
     #[inline(always)]
     unsafe fn base<V: Lanes>(&self, b: usize, h: usize) -> Complex {
         debug_assert!(b < self.odd && h < self.runs_per_block);
@@ -1576,10 +1579,36 @@ impl ShiftBases {
                 h0,
             ));
         }
-        let c = unit.round();
-        if self.prescaled { c } else { c.scale(self.scale) }
+        unit.round()
     }
 }
+
+#[inline(always)]
+unsafe fn init_shift_bases_on<V: Lanes>(
+    out: &mut MaybeUninit<ShiftBases>,
+    n: usize,
+    part: usize,
+    twos: usize,
+    t_run: &mut [MaybeUninit<Complex>],
+    d: usize,
+    scale: f64,
+) {
+    ShiftBases::init::<V>(out, n, part, twos, t_run, d, scale);
+}
+
+// One outlined copy per backend, not one per `add_shifted` monomorphization (PERF-M6).
+by_arch!(
+    #[inline(never)]
+    fn init_shift_bases<>(
+        out: &mut MaybeUninit<ShiftBases>,
+        n: usize,
+        part: usize,
+        twos: usize,
+        t_run: &mut [MaybeUninit<Complex>],
+        d: usize,
+        scale: f64,
+    ) => init_shift_bases_on
+);
 
 #[cfg(test)]
 pub(crate) fn twist_factors_for_test(n: usize, d: usize, scale: f64, twist_run: usize) -> std::vec::Vec<Complex> {
@@ -1597,11 +1626,14 @@ unsafe fn fill_twist_test_on<V: Lanes>(out: &mut [Complex], d: usize, scale: f64
     let mut t_buf = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN];
     let t_run = &mut t_buf[..run];
     let mut bases_slot = MaybeUninit::<ShiftBases>::uninit();
-    let bases = ShiftBases::init::<V>(&mut bases_slot, n, part, twos, t_run, d, scale);
+    init_shift_bases(&mut bases_slot, n, part, twos, t_run, d, scale);
+    let bases = bases_slot.assume_init_ref();
+    debug_assert_eq!(bases.lanes, V::N);
     let whole = run - run % V::N;
     let tp = t_run.as_ptr() as *const Complex;
     let tf = tp as *const f64;
     let op = out.as_mut_ptr();
+    let sv = V::splat(scale);
     for b in 0..bases.odd {
         let block_off = b * bases.core;
         for h in 0..bases.runs_per_block {
@@ -1611,11 +1643,13 @@ unsafe fn fill_twist_test_on<V: Lanes>(out: &mut [Complex], d: usize, scale: f64
             let mut i = 0;
             while i < whole {
                 let w = cmul((V::load(tf.add(2 * i)), V::load(tf.add(2 * i + V::N))), bv);
+                let w = if bases.prescaled { w } else { (w.0.vmul(sv), w.1.vmul(sv)) };
                 V::store_complex(oo.add(i), w.0, w.1);
                 i += V::N;
             }
             while i < run {
-                *oo.add(i) = *tp.add(i) * base;
+                let w = *tp.add(i) * base;
+                *oo.add(i) = if bases.prescaled { w } else { w.scale(scale) };
                 i += 1;
             }
         }
@@ -1641,15 +1675,48 @@ unsafe fn add_shifted_on<V: Lanes, const LINEAR: bool, const IN_PLACE: bool, con
     let mut t_buf = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN];
     let t_run = &mut t_buf[..run];
     let mut bases_slot = MaybeUninit::<ShiftBases>::uninit();
-    let bases = ShiftBases::init::<V>(&mut bases_slot, n, part, twos, t_run, d, scale);
+    init_shift_bases(&mut bases_slot, n, part, twos, t_run, d, scale);
+    let bases = bases_slot.assume_init_ref();
+    debug_assert_eq!(bases.lanes, V::N);
+    let tp = t_run.as_ptr() as *const Complex;
+    if bases.prescaled {
+        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, true>(acc, x, y, bases, tp, run, scale)
+    } else {
+        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, false>(acc, x, y, bases, tp, run, scale)
+    }
+}
+
+// The twisted runs of `add_shifted_on`. `PRESCALED`: `scale` is folded into every base, and a fused
+// `cmadd(p, w)` accumulates (`SHIFT_*`). `!PRESCALED`: the bases have unit modulus and `scale` multiplies
+// `pw = cmul(p, w)`: fresh `pw * s`, accumulate `fma(pw, s, a)` (`SHIFT_POST_*`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn add_shifted_runs_on<
+    V: Lanes,
+    const LINEAR: bool,
+    const IN_PLACE: bool,
+    const FRESH: bool,
+    const SQR: bool,
+    const PRESCALED: bool,
+>(
+    acc: &mut [Complex],
+    x: &[Complex],
+    y: &[Complex],
+    bases: &ShiftBases,
+    tp: *const Complex,
+    run: usize,
+    scale: f64,
+) -> (f64, f64, f64, f64) {
     let step = 2 * V::N;
     let whole2 = run - run % step;
     let whole = run - run % V::N;
-    let tp = t_run.as_ptr() as *const Complex;
     let tf = tp as *const f64;
+    let sv = V::splat(scale);
     let ap = acc.as_mut_ptr();
     let xp = if IN_PLACE { ap as *const Complex } else { x.as_ptr() };
     let yp = if LINEAR || SQR { xp } else { y.as_ptr() };
+    // NaN-propagating, so a NaN operand reaches `bound::mul_add_term` (COR-H1).
+    use crate::simd::max_nan;
     let mut norm = NormAcc::ZERO;
     let (mut max_x, mut max_y) = (0.0f64, 0.0f64);
     for b in 0..bases.odd {
@@ -1680,7 +1747,9 @@ unsafe fn add_shifted_on<V: Lanes, const LINEAR: bool, const IN_PLACE: bool, con
                         }
                     };
                     let w = cmul((V::load(tf.add(2 * $idx)), V::load(tf.add(2 * $idx + V::N))), bv);
-                    let (re, im) = if FRESH {
+                    let (re, im) = if !PRESCALED {
+                        combine_scaled::<V, FRESH, false, false>(cmul(p, w), sv, ao.add($idx))
+                    } else if FRESH {
                         cmul(p, w)
                     } else {
                         let a = V::load_complex(ao.add($idx));
@@ -1703,9 +1772,9 @@ unsafe fn add_shifted_on<V: Lanes, const LINEAR: bool, const IN_PLACE: bool, con
             }
             norm.fold_vec(sum_v0.vadd(sum_v1), max_v0.vmax(max_v1));
             if !LINEAR {
-                max_x = max_x.max(reduce_max_vec(mx_v0.vmax(mx_v1)));
+                max_x = max_nan(max_x, reduce_max_vec(mx_v0.vmax(mx_v1)));
                 if !SQR {
-                    max_y = max_y.max(reduce_max_vec(my_v0.vmax(my_v1)));
+                    max_y = max_nan(max_y, reduce_max_vec(my_v0.vmax(my_v1)));
                 }
             }
             while i < run {
@@ -1713,17 +1782,18 @@ unsafe fn add_shifted_on<V: Lanes, const LINEAR: bool, const IN_PLACE: bool, con
                     *xo.add(i)
                 } else {
                     let xv = *xo.add(i);
-                    max_x = max_x.max(xv.norm_sqr());
+                    max_x = max_nan(max_x, xv.norm_sqr());
                     if SQR {
                         let (re, im) = csqr::<f64>((xv.re, xv.im));
                         Complex { re, im }
                     } else {
                         let yv = *yo.add(i);
-                        max_y = max_y.max(yv.norm_sqr());
+                        max_y = max_nan(max_y, yv.norm_sqr());
                         xv * yv
                     }
                 };
-                let t = prod * (*tp.add(i) * base);
+                let pw = prod * (*tp.add(i) * base);
+                let t = if PRESCALED { pw } else { pw.scale(scale) };
                 let out = if FRESH { t } else { *ao.add(i) + t };
                 *ao.add(i) = out;
                 norm.push_scalar(out.norm_sqr());
