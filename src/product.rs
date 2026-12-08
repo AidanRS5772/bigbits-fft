@@ -573,6 +573,11 @@ pub struct Product<'t> {
     k_sq: u128,
 }
 
+// `(digits, k_sq)` for `len_a` by `len_b` limbs. `find_product_plan` and `find_product_digits` take
+// only sizes whose packed transform the crate plans and whose tables and scratch fit in
+// `isize::MAX` bytes, so a pair is `TooLarge` (in its `len_a + len_b - 1` product limbs) when no
+// transform holds `len_a + len_b` limbs at all, and `Imprecise` when one does but its error bound
+// refuses the pair.
 fn plan_product(len_a: usize, len_b: usize) -> Result<(usize, u128), FftError> {
     if len_a == 0 || len_b == 0 {
         return Ok((0, 0));
@@ -580,11 +585,9 @@ fn plan_product(len_a: usize, len_b: usize) -> Result<(usize, u128), FftError> {
     if let Some(found) = find_product_plan(len_a, len_b) {
         return Ok(found);
     }
-    let sum = len_a.checked_add(len_b).ok_or(FftError::TooLarge { coefficients: usize::MAX })?;
-    let min_digits = sum.checked_mul(4).ok_or(FftError::TooLarge { coefficients: sum })?;
-    let least = find_product_digits(min_digits).ok_or(FftError::TooLarge { coefficients: min_digits })?;
-    product_table_words(least).ok_or(FftError::TooLarge { coefficients: least })?;
-    product_scratch_words(least).ok_or(FftError::TooLarge { coefficients: least })?;
+    let too_large = || FftError::TooLarge { coefficients: (len_a - 1).saturating_add(len_b) };
+    let min_digits = len_a.checked_add(len_b).and_then(|sum| sum.checked_mul(4)).ok_or_else(too_large)?;
+    find_product_digits(min_digits).ok_or_else(too_large)?;
     Err(FftError::Imprecise { len_a, len_b })
 }
 

@@ -1,12 +1,13 @@
 //! Transform sizes (`o * 2^k` for `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`), `FftError`, and compile-time proved
 //! linear bounds for every caller-lent buffer.
 
-use super::simd::{ALIGN_POINTS, ALIGN_WORDS};
+use super::bound::{max_checked_norm_product, norm_product};
+use super::simd::{Complex, ALIGN_POINTS, ALIGN_WORDS};
 use super::twiddles::{ANCHOR_BLOCK, MAX_STAGES};
 
-// Exclusive ceiling on the power-of-two exponent `twos` of a transform size `o * 2^twos` that the
-// process-global table cache (`std`) holds tables for.
-#[cfg_attr(not(feature = "std"), allow(dead_code))]
+// Exclusive ceiling on the power-of-two exponent `twos` of every transform size `o * 2^twos`: the
+// process-global table cache (`std`) has a slot for each `twos` below it, and lent plans keep the
+// same ceiling so that a size plans alike with and without `std`.
 pub(crate) const MAX_TWOS: usize = 32;
 
 // Base-64 digit levels of `RootOracle`: it builds roots of unity of every order `n <= ORACLE_MAX_SIZE`.
@@ -16,20 +17,57 @@ pub(crate) const ORACLE_LEVELS: usize = 6;
 // `u64` so it is representable on 32-bit targets.
 pub(crate) const ORACLE_MAX_SIZE: u64 = (ANCHOR_BLOCK as u64).pow(ORACLE_LEVELS as u32);
 
+// The most `Complex` points and `u64` words a buffer can hold: Rust's allocations and slices stop at
+// `isize::MAX` bytes.
+const MAX_POINTS: usize = isize::MAX as usize / core::mem::size_of::<Complex>();
+const MAX_WORDS: usize = isize::MAX as usize / core::mem::size_of::<u64>();
+
+// The most points of a transform this crate plans: `ORACLE_MAX_SIZE`, or less where `isize::MAX`
+// bytes cannot hold every buffer a complex plan of that many points asks for (tables,
+// `Convolution` scratch, one spectrum). The scratch, twice a spectrum, binds first; each count only
+// grows with `n`, and the const block below proves all three fit at this size (and so below it) and
+// that past it either the oracle or the scratch ends. `Convolution` and `SpectrumPlan` share this
+// one ceiling, and so `cyclic_len` answers for both.
+const MAX_FIT_POINTS: usize = {
+    let scratch_most = (MAX_POINTS - ALIGN_POINTS) / 2;
+    if ORACLE_MAX_SIZE < scratch_most as u64 { ORACLE_MAX_SIZE as usize } else { scratch_most }
+};
+
+// Whether this crate plans transforms of `n = o * 2^twos >= 1` points: `twos < MAX_TWOS` and `n <=
+// MAX_FIT_POINTS`. Two compares: plans and `Product::new` ask it for every candidate size.
+#[inline(always)]
+const fn fits(n: usize, twos: usize) -> bool {
+    twos < MAX_TWOS && n <= MAX_FIT_POINTS
+}
+
 /// Supported odd parts of transform lengths: a complex transform length is one of these times a
 /// power of two (radix-2 core under up to three outer radix-3, radix-5 and radix-7 stages).
 pub const FFT_ODD_PARTS: [usize; 10] = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45];
 
-/// Why a plan cannot be made. Every other mistake (a buffer of the wrong length, operands a plan
-/// does not take, spectra of different plans) is the caller's and panics.
+/// Why a plan cannot be made ([`TooLarge`](Self::TooLarge), [`NotASize`](Self::NotASize),
+/// [`Imprecise`](Self::Imprecise)), or why a call could not prove its result exact
+/// ([`Unproven`](Self::Unproven), [`UnprovenSpectrum`](Self::UnprovenSpectrum)). Every other
+/// mistake (a buffer of the wrong length, operands a plan does not take, spectra of different
+/// plans) is the caller's and panics.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum FftError {
-    /// A transform of `coefficients` points exceeds what `usize` can address.
+    /// A request for `coefficients` coefficients needs a transform past the largest this crate
+    /// plans. A transform has at most `2^36` points, a power-of-two part below `2^32`, and every
+    /// buffer its plan asks for (tables, scratch, a spectrum) within `isize::MAX` bytes. Every
+    /// plan constructor, `table_len` and `cyclic_len` returns this rather than a size it cannot
+    /// build tables for. A `Product` is `TooLarge` when no such transform holds its limbs, and
+    /// [`Imprecise`](Self::Imprecise) when one does but the error bound refuses it.
+    ///
+    /// `coefficients` counts what the request asks for, always in coefficients, saturating at
+    /// `usize::MAX` where the count itself overflows: `a + b - 1` for [`Shape::Linear`], `len` for
+    /// [`Shape::Span`], `n` for [`Shape::Cyclic`], `min` for `cyclic_len(min)`, and for a
+    /// `Product` of `len_a` and `len_b` limbs its `len_a + len_b - 1` product limbs.
     TooLarge { coefficients: usize },
-    /// A cyclic convolution of `n` points: not a supported transform size (`o * 2^k` with `o` in
-    /// `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`; [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) gives the
-    /// least that is).
+    /// A cyclic convolution or spectrum of `n` points: not a supported transform size (`o * 2^k`
+    /// with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`;
+    /// [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) and
+    /// [`SpectrumPlan::cyclic_len`](crate::SpectrumPlan::cyclic_len) give the least that is).
     NotASize { n: usize },
     /// A product of `len_a` and `len_b` limbs: past what `f64` transforms can keep exact even
     /// with a per-call check (`Product`'s worst-case error bound reaches 2). Multiply these with an
@@ -49,10 +87,13 @@ pub enum FftError {
 impl core::fmt::Display for FftError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            FftError::TooLarge { coefficients } => write!(f, "a transform of {coefficients} points exceeds what `usize` can address"),
+            FftError::TooLarge { coefficients } => write!(
+                f,
+                "{coefficients} coefficients need a transform past the largest planned (at most 2^36 points, a power-of-two part below 2^32, every buffer within `isize::MAX` bytes)"
+            ),
             FftError::NotASize { n } => write!(
                 f,
-                "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len` gives the least that is)"
+                "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len` or `SpectrumPlan::cyclic_len` gives the least that is)"
             ),
             FftError::Imprecise { len_a, len_b } => write!(
                 f,
@@ -64,7 +105,7 @@ impl core::fmt::Display for FftError {
             ),
             FftError::UnprovenSpectrum { len } => write!(
                 f,
-                "an exact spectrum inversion of {len} coefficients could not be proven exact; use an NTT"
+                "an exact spectrum inversion of {len} coefficients could not be proven exact: its error bound, plus the measured rounding distance where checked, reached 1, an integer value reached 2^53, or a non-integer, non-real or non-finite value entered (an NTT helps only with exact integer inputs)"
             ),
         }
     }
@@ -84,29 +125,38 @@ impl core::error::Error for FftError {}
 /// assert_eq!(SpectrumPlan::new(Shape::Cyclic { n: 12 }, &t)?.len(), 12);
 /// # Ok::<(), bigbits_fft::FftError>(())
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
     /// Linear convolution/spectrum of sequences of `a` and `b` points: `a + b - 1` coefficients
     /// (none where either is empty), coefficient `k` = sum of `x[i] * y[j]` over `i + j = k`.
     Linear { a: usize, b: usize },
     /// Linear spectrum/convolution spanning `len` coefficients (0 when `len == 0`), for batches of
-    /// shifted/scaled sums, chained products, or middle products.
+    /// shifted/scaled sums, chained products, or middle products. An alias of
+    /// `Linear { a: len, b: 1 }`: it plans, takes and produces exactly what that shape does.
     Span { len: usize },
     /// Cyclic convolution/spectrum mod `z^n - 1` of sequences of at most `n` points: `n`
     /// coefficients, coefficient `k` = sum of `x[i] * y[j]` over `i + j = k (mod n)`. `n` must be
     /// a supported transform size (`o * 2^k` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`;
-    /// [`Convolution::cyclic_len`] and [`SpectrumPlan::cyclic_len`](crate::SpectrumPlan::cyclic_len)
-    /// give the least at or above a length).
+    /// [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) and
+    /// [`SpectrumPlan::cyclic_len`](crate::SpectrumPlan::cyclic_len) give the least at or above a
+    /// length).
     Cyclic { n: usize },
 }
 
 // Validate `shape` and return `(transform_size, output_len)` (both `0` for an empty linear shape).
+// The one gate every complex plan and `table_len` passes: past it, every buffer size is in range.
 pub(crate) fn plan_shape(shape: Shape) -> Result<(usize, usize), FftError> {
     let len = match shape {
         Shape::Linear { a, b } if a == 0 || b == 0 => 0,
-        Shape::Linear { a, b } => a.checked_add(b).map(|s| s - 1).ok_or(FftError::TooLarge { coefficients: usize::MAX })?,
+        Shape::Linear { a, b } => (a - 1).checked_add(b).ok_or(FftError::TooLarge { coefficients: usize::MAX })?,
         Shape::Span { len } => len,
-        Shape::Cyclic { n } => return if size_parts(n).is_some() { Ok((n, n)) } else { Err(FftError::NotASize { n }) },
+        Shape::Cyclic { n } => {
+            return match size_parts(n) {
+                None => Err(FftError::NotASize { n }),
+                Some((_, twos)) if fits(n, twos) => Ok((n, n)),
+                Some(_) => Err(FftError::TooLarge { coefficients: n }),
+            };
+        }
     };
     if len == 0 {
         return Ok((0, 0));
@@ -140,14 +190,16 @@ pub(crate) const fn next_part_size(target: usize, odd: usize) -> Option<(usize, 
 }
 
 /// The least supported complex transform size `o * 2^k >= min` with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}` (1
-/// when `min == 0`). `None` only on `usize` overflow.
+/// when `min == 0`) that this crate plans: at most `2^36` points, `k < 32`, and every buffer of a
+/// complex plan of that size within `isize::MAX` bytes. `None` when there is none.
 pub const fn find_fft_size(min: usize) -> Option<usize> {
     let target = if min == 0 { 1 } else { min };
     let mut best = usize::MAX;
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
-        if let Some((size, _)) = next_part_size(target, FFT_ODD_PARTS[part]) {
-            if size < best {
+        // A larger size of the same odd part has more twos and more points: only the least can fit.
+        if let Some((size, twos)) = next_part_size(target, FFT_ODD_PARTS[part]) {
+            if size < best && fits(size, twos as usize) {
                 best = size;
             }
         }
@@ -157,12 +209,24 @@ pub const fn find_fft_size(min: usize) -> Option<usize> {
 }
 
 /// The least 16-bit digit transform size `4 * o * 2^a >= min_digits` (so its half-length packed
-/// complex transform `m = N / 2 = 2 * o * 2^a` is always even). `None` only on `usize` overflow.
+/// complex transform `m = N / 2 = 2 * o * 2^a` is always even) that this crate plans: `m` within
+/// [`find_fft_size`]'s limits and `Product`'s tables and scratch within `isize::MAX` bytes. `None`
+/// when there is none.
 pub const fn find_product_digits(min_digits: usize) -> Option<usize> {
-    let Some(base) = find_fft_size(min_digits.div_ceil(4)) else {
-        return None;
-    };
-    base.checked_mul(4)
+    let target = if min_digits == 0 { 1 } else { min_digits.div_ceil(4) };
+    let mut best = usize::MAX;
+    let mut part = 0;
+    while part < FFT_ODD_PARTS.len() {
+        if let Some((size, _)) = next_part_size(target, FFT_ODD_PARTS[part]) {
+            if let Some(digits) = size.checked_mul(4) {
+                if digits < best && product_words(digits).is_some() {
+                    best = digits;
+                }
+            }
+        }
+        part += 1;
+    }
+    if best == usize::MAX { None } else { Some(best) }
 }
 
 // Recombine root count for packed complex length `m = 2 * o * 2^a`: `core / 2` if pow2, else `core`.
@@ -175,44 +239,96 @@ pub(crate) const fn recombine_tw_len(m: usize) -> usize {
 // `ALIGN`-byte boundary, past a start of their own that may take `ALIGN_POINTS` points to reach.
 pub(crate) const FFT_TABLE_PAD: usize = ALIGN_POINTS * (MAX_STAGES + 3);
 
-// `Complex` points of lent twiddle tables for an `n`-point transform: its `n - 1` roots, aligned.
-pub(crate) const fn fft_table_points(n: usize) -> usize {
-    if n <= 1 { 0 } else { (n - 1).saturating_add(FFT_TABLE_PAD) }
+// `count` if it computed without overflow and is at most `most` (`MAX_POINTS` or `MAX_WORDS`).
+const fn within(count: Option<usize>, most: usize) -> Option<usize> {
+    match count {
+        Some(count) if count <= most => Some(count),
+        _ => None,
+    }
 }
 
-// `u64` words of lent twiddle tables for `Product` (`digits = 2 * m`): complex tables for `m`
-// points, then the recombine roots on a boundary of their own, all from an aligned start.
-pub(crate) const fn product_table_words(digits: usize) -> Option<usize> {
-    if digits == 0 {
+// `Complex` points of lent twiddle tables for an `n`-point transform: its `n - 1` roots, aligned.
+const fn fft_table_points_within(n: usize) -> Option<usize> {
+    if n <= 1 { Some(0) } else { within((n - 1).checked_add(FFT_TABLE_PAD), MAX_POINTS) }
+}
+
+// `Complex` points of `Convolution` scratch (two operands) and of one spectrum, aligned.
+const fn complex_scratch_points_within(n: usize) -> Option<usize> {
+    if n == 0 {
         return Some(0);
     }
-    let m = digits / 2;
-    let Some(points) = fft_table_points(m).checked_add(ALIGN_POINTS + recombine_tw_len(m)) else {
-        return None;
-    };
-    let Some(words) = points.checked_mul(2) else {
-        return None;
-    };
-    words.checked_add(ALIGN_WORDS)
+    match n.checked_mul(2) {
+        Some(two_n) => within(two_n.checked_add(ALIGN_POINTS), MAX_POINTS),
+        None => None,
+    }
+}
+const fn spectrum_points_within(n: usize) -> Option<usize> {
+    if n == 0 { Some(0) } else { within(n.checked_add(ALIGN_POINTS), MAX_POINTS) }
 }
 
-// `u64` words of lent scratch for `Product`: both operands' `digits` real digits, aligned.
+// The counts for a size that passed `plan_shape` / `find_fft_size` (`fits`), so always in range:
+// past that gate they cannot overflow, and they panic rather than saturate if ever asked otherwise.
+pub(crate) const fn fft_table_points(n: usize) -> usize {
+    match fft_table_points_within(n) {
+        Some(points) => points,
+        None => panic!("no transform's tables have that many points"),
+    }
+}
+pub(crate) const fn complex_scratch_points(n: usize) -> usize {
+    match complex_scratch_points_within(n) {
+        Some(points) => points,
+        None => panic!("no convolution's scratch has that many points"),
+    }
+}
+pub(crate) const fn spectrum_points(n: usize) -> usize {
+    match spectrum_points_within(n) {
+        Some(points) => points,
+        None => panic!("no spectrum has that many points"),
+    }
+}
+
+// `u64` words of `Product`'s lent tables and scratch for `digits = 2 * m` 16-bit digits, or `None`
+// unless `m` `fits` and both buffers fit in `isize::MAX` bytes. `m` must be a supported transform
+// size (every caller's candidates come from `next_part_size` or a plan; checked in debug builds).
+// Tables: complex tables for `m` points, then the recombine roots on a boundary of their own, all
+// from an aligned start. Scratch: both operands' `digits` real digits, aligned.
+#[inline(always)]
+const fn product_words(digits: usize) -> Option<(usize, usize)> {
+    if digits == 0 {
+        return Some((0, 0));
+    }
+    let m = digits / 2;
+    if !digits.is_multiple_of(2) || !fits(m, m.trailing_zeros() as usize) {
+        return None;
+    }
+    debug_assert!(size_parts(m).is_some(), "not a packed transform size");
+    // `fits` holds `2 m + ALIGN_POINTS <= MAX_POINTS`, so the table count cannot overflow: it is
+    // under `3 * MAX_POINTS + ALIGN_WORDS` (`recombine_tw_len(m) <= m / 2`).
+    let tables = 2 * (fft_table_points(m) + ALIGN_POINTS + recombine_tw_len(m)) + ALIGN_WORDS;
+    match product_scratch_words(digits) {
+        Some(scratch) if tables <= MAX_WORDS => Some((tables, scratch)),
+        _ => None,
+    }
+}
+// The table words, and the one check of every `Product` limit: a `digits` it returns `Some` for
+// plans (its scratch fits too). `find_product_plan` and `find_product_digits` ask it.
+pub(crate) const fn product_table_words(digits: usize) -> Option<usize> {
+    match product_words(digits) {
+        Some((tables, _)) => Some(tables),
+        None => None,
+    }
+}
+// The scratch words alone, for a `digits` that passed `product_table_words` (every plan's did): a
+// count with overflow and `isize::MAX`-byte checks, not the plan's limits, so `scratch_len` (and
+// the length assert on every `mul`/`sqr`) stays a multiply and an add.
 pub(crate) const fn product_scratch_words(digits: usize) -> Option<usize> {
     if digits == 0 {
         return Some(0);
     }
-    let Some(words) = digits.checked_mul(2) else {
-        return None;
-    };
-    words.checked_add(ALIGN_WORDS)
-}
-
-// `Complex` points of `Convolution` scratch (two operands) and of one spectrum, aligned.
-pub(crate) const fn complex_scratch_points(n: usize) -> usize {
-    if n == 0 { 0 } else { n.saturating_mul(2).saturating_add(ALIGN_POINTS) }
-}
-pub(crate) const fn spectrum_points(n: usize) -> usize {
-    if n == 0 { 0 } else { n.saturating_add(ALIGN_POINTS) }
+    match digits.checked_mul(2) {
+        Some(words) => within(words.checked_add(ALIGN_WORDS), MAX_WORDS),
+        None => None,
+    }
 }
 
 // Compile-time proved linear buffer bounds `(slope_in_L, extra)`.
@@ -222,6 +338,12 @@ pub(crate) const COMPLEX_SPECTRUM_LINE: (usize, usize) = (2, 1 + ALIGN_POINTS);
 
 pub(crate) const PRODUCT_TABLE_LINE: (usize, usize) = (7, ALIGN_WORDS + 2 * (FFT_TABLE_PAD + ALIGN_POINTS));
 pub(crate) const PRODUCT_SCRATCH_LINE: (usize, usize) = (10, ALIGN_WORDS);
+
+// No product of more than `PRODUCT_REACH` limbs in all is ever planned: even the most lopsided
+// pair of them (one limb by the rest) is past the checked bound of every transform that holds them
+// (proved below). Past it the coarser sizes left under `MAX_TWOS` would break `PRODUCT_*_LINE`,
+// but no plan is made there.
+const PRODUCT_REACH: usize = 1 << 27;
 
 const fn check_bounds_at(l: usize) -> bool {
     let l128 = l as u128;
@@ -235,7 +357,7 @@ const fn check_bounds_at(l: usize) -> bool {
             return false;
         }
     }
-    if l >= 2 {
+    if l >= 2 && l <= PRODUCT_REACH {
         if let Some(min_digits) = l.checked_mul(4) {
             if let Some(digits) = find_product_digits(min_digits) {
                 if let (Some(tw), Some(sw)) = (product_table_words(digits), product_scratch_words(digits)) {
@@ -253,6 +375,13 @@ const fn check_bounds_at(l: usize) -> bool {
 
 const _: () = {
     assert!(ORACLE_MAX_SIZE == 1 << 36);
+    // `fits`: every buffer of a complex plan of `MAX_FIT_POINTS` points (and so of fewer) fits in
+    // `isize::MAX` bytes, and past it the oracle or the scratch ends.
+    assert!(MAX_FIT_POINTS as u64 <= ORACLE_MAX_SIZE);
+    assert!(fft_table_points_within(MAX_FIT_POINTS).is_some());
+    assert!(complex_scratch_points_within(MAX_FIT_POINTS).is_some());
+    assert!(spectrum_points_within(MAX_FIT_POINTS).is_some());
+    assert!(MAX_FIT_POINTS as u64 == ORACLE_MAX_SIZE || complex_scratch_points_within(MAX_FIT_POINTS + 1).is_none());
     assert!(check_bounds_at(0) && check_bounds_at(1) && check_bounds_at(2));
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
@@ -263,6 +392,12 @@ const _: () = {
             assert!(check_bounds_at(size), "bound broken at size");
             if size < usize::MAX {
                 assert!(check_bounds_at(size + 1), "bound broken past size");
+            }
+            // A transform holding more than `PRODUCT_REACH` limbs cannot prove the cheapest pair.
+            if let Some(digits) = size.checked_mul(4) {
+                if size > PRODUCT_REACH {
+                    assert!(norm_product(1, PRODUCT_REACH) > max_checked_norm_product(digits), "product past reach");
+                }
             }
             twos += 1;
         }
