@@ -10,6 +10,7 @@ use crate::bound::{
     PLAIN_SQR_GEN_ACC, PLAIN_SQR_GEN_FRESH, SHIFT_ACC_TERM, SHIFT_FRESH, SQR_SHIFT_ACC_TERM, SQR_SHIFT_FRESH,
     U_F64 as U,
 };
+use crate::bound::{SpectrumError, SpectrumErrorOf, Ub, CHAIN_DEPTH, CHAIN_FLOOR, CHAIN_SLACK, CHAIN_UNDERFLOWS};
 use crate::dev::{fft_natural_order, fft_transform_order, product_raw, transform};
 use crate::product::{digit_norm_sq, recombine};
 use crate::simd::{backends, cadd, cap_lanes, csub, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
@@ -1319,6 +1320,190 @@ fn test_spectrum_constants_cover_derivations() {
         assert!(got >= derived, "{name}: committed {got:.9}u below derived {derived:.9}u");
         assert!(got < derived + 1e-3, "{name}: committed {got:.9}u loose vs derived {derived:.9}u");
     }
+
+    // PERF-M2 chain slack (`bound.rs` lemma): `CHAIN_SLACK >= (1 + u)^(CHAIN_DEPTH + 2)`, in units of
+    // `u` above 1: the binomial sum `sum_j C(m, j) u^(j - 1)` (terms past `j = 3` are below `2^-150`).
+    let m = (CHAIN_DEPTH + 2) as f64;
+    let slack_u = (CHAIN_SLACK - 1.0) / U;
+    let pow_u = m + m * (m - 1.0) / 2.0 * U + m * (m - 1.0) * (m - 2.0) / 6.0 * U * U;
+    assert!(slack_u >= pow_u + 1e-9, "CHAIN_SLACK: {slack_u}u above 1 below (1 + u)^{m} = 1 + {pow_u}u");
+    assert!(slack_u <= pow_u + 1.0 + 1e-9, "CHAIN_SLACK: {slack_u}u loose vs {pow_u}u");
+    // `CHAIN_FLOOR >= (CHAIN_UNDERFLOWS (1 + u)^(CHAIN_DEPTH + 1) + 1) t`, `t = 2^-1075`, in units of `t`.
+    let floor_t = (CHAIN_FLOOR.to_bits() * 2) as f64;
+    let need_t = CHAIN_UNDERFLOWS as f64 * (1.0 + U).powi(CHAIN_DEPTH as i32 + 1) * SLACK + 1.0;
+    assert!(CHAIN_FLOOR.to_bits() < 1 << 52 && floor_t >= need_t, "CHAIN_FLOOR: {floor_t}t below {need_t}t");
+    assert!(floor_t <= 2.0 * need_t, "CHAIN_FLOOR: {floor_t}t loose vs {need_t}t");
+}
+
+// PERF-M2: `bound::Ub` on a tracking value. It computes the same bits as the `f64` instance and
+// carries the `bound.rs` lemma's chain depth `k` and underflow count `f`, panicking on any step the
+// lemma does not cover: an underflow met by a factor other than an exact constant `<= 1`, an inexact or
+// sub-unit divisor, a `finish` past `CHAIN_DEPTH` / `CHAIN_UNDERFLOWS`, or a root of a chain.
+#[derive(Clone, Copy, Debug)]
+struct ChainUb {
+    v: f64,
+    k: u32,
+    f: u32,
+    exact: bool,
+    small: bool,
+}
+
+thread_local! {
+    // Deepest `(k, f)` any `finish` saw.
+    static CHAIN_WORST: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+impl ChainUb {
+    fn stored(v: f64) -> Self {
+        ChainUb { v, k: 0, f: 0, exact: false, small: false }
+    }
+}
+
+impl Ub for ChainUb {
+    const ZERO: Self = ChainUb { v: 0.0, k: 0, f: 0, exact: true, small: true };
+    const INF: Self = ChainUb { v: f64::INFINITY, k: 0, f: 0, exact: false, small: false };
+    fn exact(v: f64) -> Self {
+        ChainUb { v, k: 0, f: 0, exact: true, small: false }
+    }
+    fn konst(v: f64) -> Self {
+        ChainUb { v, k: 0, f: 0, exact: true, small: (0.0..=1.0).contains(&v) }
+    }
+    fn v(self) -> f64 {
+        self.v
+    }
+    fn add(self, o: Self) -> Self {
+        ChainUb { v: self.v + o.v, k: self.k.max(o.k) + 1, f: self.f + o.f, exact: false, small: false }
+    }
+    fn mul(self, o: Self) -> Self {
+        assert!(self.f == 0 || o.small, "an underflow amplified: {self:?} * {o:?}");
+        assert!(o.f == 0 || self.small, "an underflow amplified: {self:?} * {o:?}");
+        ChainUb { v: self.v * o.v, k: self.k + o.k + 1, f: self.f + o.f + 1, exact: false, small: false }
+    }
+    fn div(self, o: Self) -> Self {
+        assert!(o.exact && o.v >= 1.0, "divisor not exact or below 1: {self:?} / {o:?}");
+        ChainUb { v: self.v / o.v, k: self.k + 1, f: self.f + 1, exact: false, small: false }
+    }
+    fn min(self, o: Self) -> Self {
+        ChainUb { v: f64::min(self.v, o.v), k: self.k.max(o.k), f: self.f.max(o.f), exact: false, small: false }
+    }
+    fn finish(self) -> Self {
+        assert!(self.k <= CHAIN_DEPTH && self.f <= CHAIN_UNDERFLOWS, "chain past the slack: {self:?}");
+        CHAIN_WORST.with(|w| {
+            let (k, f) = w.get();
+            w.set((k.max(self.k), f.max(self.f)));
+        });
+        ChainUb::stored(self.v * CHAIN_SLACK + CHAIN_FLOOR)
+    }
+    fn sqrt_up(self) -> Self {
+        assert!(self.k == 0 && self.f == 0, "root of an unfinished chain: {self:?}");
+        ChainUb::stored(crate::simd::up_sqrt(self.v))
+    }
+}
+
+fn chain_of(e: SpectrumError) -> SpectrumErrorOf<ChainUb> {
+    let s = ChainUb::stored;
+    SpectrumErrorOf {
+        a1: s(e.a1),
+        a2: s(e.a2),
+        ainf: s(e.ainf),
+        e1: s(e.e1),
+        e2: s(e.e2),
+        einf: s(e.einf),
+        exact_int: e.exact_int,
+        exact_real: e.exact_real,
+    }
+}
+
+// Every stored field is a rounded-up bound, and the bits match the `f64` instance.
+fn assert_chain_matches(what: &str, got: SpectrumErrorOf<ChainUb>, want: SpectrumError) {
+    let fields = [
+        (got.a1, want.a1),
+        (got.a2, want.a2),
+        (got.ainf, want.ainf),
+        (got.e1, want.e1),
+        (got.e2, want.e2),
+        (got.einf, want.einf),
+    ];
+    for (i, (g, w)) in fields.into_iter().enumerate() {
+        assert!(g.k == 0 && g.f == 0, "{what}: field {i} stored unrounded: {g:?}");
+        assert_eq!(g.v.to_bits(), w.to_bits(), "{what}: field {i} bits {} vs {}", g.v, w);
+    }
+    assert_eq!((got.exact_int, got.exact_real), (want.exact_int, want.exact_real), "{what}: flags");
+}
+
+// Every `SpectrumError` chain, on every branch (fresh, square, shifted, power-of-two and prescaled
+// scales) over stored states from subnormal to the `2^500` ceiling, stays within the slack and stores
+// only rounded-up bounds.
+#[test]
+fn test_spectrum_chains_within_slack() {
+    let mut rng = StdRng::seed_from_u64(0x5EC7_C4A1);
+    let p2 = |e: i32| 2f64.powi(e);
+    let pool = [0.0, f64::from_bits(1), p2(-1060), p2(-1000), p2(-600), 1e-30, 1.0, 3.7, 1e30, p2(400), p2(499)];
+    let pick = |rng: &mut StdRng| -> f64 {
+        if rng.gen_bool(0.3) {
+            pool[rng.gen_range(0..pool.len())]
+        } else {
+            let e = rng.gen_range(-1074..499);
+            // `2^e` for `e >= -1022`, else a subnormal.
+            let base = if e >= -1022 { p2(e) } else { f64::from_bits(1u64 << (e + 1074)) };
+            base * rng.gen_range(1.0..2.0)
+        }
+    };
+    let state = |rng: &mut StdRng| SpectrumError {
+        a1: pick(rng),
+        a2: pick(rng),
+        ainf: pick(rng),
+        e1: pick(rng),
+        e2: pick(rng),
+        einf: pick(rng),
+        exact_int: rng.gen_bool(0.5),
+        exact_real: rng.gen_bool(0.5),
+    };
+    let scales = [1.0, -1.0, 2.0, -0.5, 3.0, -1e-200, 1e200, p2(-600), p2(600), f64::from_bits(1), 0.0];
+    let sizes = [1usize, 2, 12, 1024, 3 << 20];
+    let trials = if RELEASE { 400 } else { 60 };
+    for t in 0..trials {
+        let (acc, x, y) = (state(&mut rng), state(&mut rng), state(&mut rng));
+        let (acc_c, x_c, y_c) = (chain_of(acc), chain_of(x), chain_of(y));
+        let meas: Vec<f64> = (0..4).map(|_| if rng.gen_bool(0.2) { 0.0 } else { pick(&mut rng) }).collect();
+        let (mx, my, sum, max) = (meas[0], meas[1], meas[2], meas[3]);
+        for &n in &sizes {
+            let what = format!("trial {t}, n {n}");
+            let (mut a, mut b) = (acc, acc_c);
+            a.tighten_measured(n, sum, max);
+            b.tighten_measured(n, sum, max);
+            assert_chain_matches(&format!("{what}: tighten_measured"), b, a);
+            let (mut a, mut b) = (acc, acc_c);
+            a.normalize(n);
+            b.normalize(n);
+            assert_chain_matches(&format!("{what}: normalize"), b, a);
+            for sqr in [false, true] {
+                let want = SpectrumError::product(x, y, n, sqr, mx, my, sum, max);
+                let got = SpectrumErrorOf::<ChainUb>::product(x_c, y_c, n, sqr, mx, my, sum, max);
+                assert_chain_matches(&format!("{what}: product sqr {sqr}"), got, want);
+            }
+            for &scale in &scales {
+                for fresh in [false, true] {
+                    for shifted in [false, true] {
+                        let want = SpectrumError::add_linear(acc, fresh, x, n, shifted, scale, sum, max);
+                        let got = SpectrumErrorOf::<ChainUb>::add_linear(acc_c, fresh, x_c, n, shifted, scale, sum, max);
+                        let tag = format!("{what}: add_linear scale {scale:e} fresh {fresh} shifted {shifted}");
+                        assert_chain_matches(&tag, got, want);
+                        for sqr in [false, true] {
+                            let want = SpectrumError::mul_add_term(acc, fresh, x, y, n, sqr, shifted, scale, mx, my, sum, max);
+                            let got = SpectrumErrorOf::<ChainUb>::mul_add_term(
+                                acc_c, fresh, x_c, y_c, n, sqr, shifted, scale, mx, my, sum, max,
+                            );
+                            assert_chain_matches(&format!("{tag}: mul_add_term sqr {sqr}"), got, want);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (k, f) = CHAIN_WORST.with(|w| w.get());
+    assert!(k >= 1 && f >= 1, "no chain reached finish");
+    println!("spectrum error chains: deepest {k} of {CHAIN_DEPTH} roundings, {f} of {CHAIN_UNDERFLOWS} underflows");
 }
 
 #[test]
