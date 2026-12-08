@@ -177,7 +177,7 @@ impl<'t> SpectrumPlan<'t> {
         let need = self.spectrum_len();
         assert!(buf.len() >= need, "a spectrum takes {need} Complex points and was lent {}", buf.len());
         let points = if self.size == 0 { &mut [] } else { &mut align_slice(buf)[..self.size] };
-        Spectrum { plan: self, points, reach: 0, err: SpectrumError::ZERO }
+        Spectrum { plan: self, points, reach: 0, err: SpectrumError::ZERO, max_sq: MaxSq::unknown() }
     }
 
     /// Transform complex sequence `x` (`self.takes(x.len())`) into `storage`.
@@ -266,6 +266,7 @@ impl<'t> SpectrumPlan<'t> {
         load: impl FnOnce(&mut [Complex]) -> (f64, f64, f64, f64, bool, bool, bool),
     ) {
         self.check_plan(dst);
+        dst.max_sq.forget();
         assert!(
             self.takes(input_len),
             "a spectrum plan of {} coefficients was given {} inputs",
@@ -579,6 +580,79 @@ pub struct Spectrum<'a> {
     // points are stale and overwritten by its next accumulation.
     reach: usize,
     err: SpectrumError,
+    // Measured `max_k fl(|Z~_k|^2)` of `points`, while known.
+    max_sq: MaxSq,
+}
+
+// The measured `max_k fl(re_k^2 + im_k^2)` of a spectrum's current points, once an operation has
+// measured it (as an operand, or as the output it wrote), so later operations taking the spectrum as
+// an operand skip re-measuring it (PERF-H3). `bound` reads it only through `meas_inf`, whose `4u`
+// covers either kernel's evaluation (fused or not). Every write to the points replaces or forgets it,
+// and only finite values are kept, so a NaN still reaches `bound` through a measure.
+//
+// A relaxed atomic, so an operand borrowed shared can keep what its first use measured: whichever
+// thread stores, it stores the measure of the same unchanging points.
+#[cfg(target_has_atomic = "64")]
+struct MaxSq(core::sync::atomic::AtomicU64);
+
+#[cfg(target_has_atomic = "64")]
+impl MaxSq {
+    // A NaN no measure is stored as.
+    const UNKNOWN: u64 = u64::MAX;
+
+    fn unknown() -> Self {
+        MaxSq(core::sync::atomic::AtomicU64::new(Self::UNKNOWN))
+    }
+
+    #[inline(always)]
+    fn get(&self) -> Option<f64> {
+        let bits = self.0.load(core::sync::atomic::Ordering::Relaxed);
+        if bits == Self::UNKNOWN { None } else { Some(f64::from_bits(bits)) }
+    }
+
+    // Keep `v`, just measured on the unchanged points of a shared operand.
+    #[inline(always)]
+    fn record(&self, v: f64) {
+        if v.is_finite() {
+            self.0.store(v.to_bits(), core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    // The points were rewritten and `v` measured on them.
+    #[inline(always)]
+    fn set(&mut self, v: f64) {
+        *self.0.get_mut() = if v.is_finite() { v.to_bits() } else { Self::UNKNOWN };
+    }
+
+    #[inline(always)]
+    fn forget(&mut self) {
+        *self.0.get_mut() = Self::UNKNOWN;
+    }
+}
+
+// Without 64-bit atomics nothing is kept: every operation measures its operands.
+#[cfg(not(target_has_atomic = "64"))]
+struct MaxSq;
+
+#[cfg(not(target_has_atomic = "64"))]
+impl MaxSq {
+    fn unknown() -> Self {
+        MaxSq
+    }
+
+    #[inline(always)]
+    fn get(&self) -> Option<f64> {
+        None
+    }
+
+    #[inline(always)]
+    fn record(&self, _: f64) {}
+
+    #[inline(always)]
+    fn set(&mut self, _: f64) {}
+
+    #[inline(always)]
+    fn forget(&mut self) {}
 }
 
 impl core::fmt::Debug for Spectrum<'_> {
@@ -629,6 +703,7 @@ impl Spectrum<'_> {
     fn poison(&mut self) {
         self.reach = 0;
         self.err = SpectrumError::POISON;
+        self.max_sq.forget();
     }
 
     /// Rigorous uniform upper bound `B` on `max_k |out[k] - exact[k]|` if this spectrum were
@@ -663,6 +738,7 @@ impl Spectrum<'_> {
     pub fn clear(&mut self) {
         self.reach = 0;
         self.err = SpectrumError::ZERO;
+        self.max_sq.forget();
     }
 
     /// Copy `src`'s spectrum and error state into `self` (`O(n)`, avoids re-running `forward`).
@@ -673,6 +749,10 @@ impl Spectrum<'_> {
         }
         self.reach = src.reach;
         self.err = src.err;
+        match src.max_sq.get() {
+            Some(m) => self.max_sq.set(m),
+            None => self.max_sq.forget(),
+        }
     }
 
     /// `self = -self` (exact, zero rounding error).
@@ -700,6 +780,9 @@ impl Spectrum<'_> {
 
     /// `self *= scale` (exact for powers of two and `0.0`).
     pub fn scale(&mut self, scale: f64) {
+        if scale == 0.0 || !scale.is_finite() {
+            self.max_sq.forget();
+        }
         if scale == 0.0 {
             if !self.err.is_finite() {
                 if self.reach != 0 {
@@ -727,6 +810,7 @@ impl Spectrum<'_> {
         }
         let (sum_sq, max_sq) =
             add_linear_plain::<true, false, true, false, false>(self.points, &[], Complex::new(scale, 0.0));
+        self.max_sq.set(max_sq);
         self.err.scale_real(self.plan.size, scale);
         self.err.tighten_measured(self.plan.size, sum_sq, max_sq);
     }
@@ -738,6 +822,7 @@ impl Spectrum<'_> {
                 add_linear_plain::<true, true, true, false, false>(self.points, &[], scale);
             }
             self.err = SpectrumError::POISON;
+            self.max_sq.forget();
             return;
         }
         if scale.im == 0.0 {
@@ -748,6 +833,7 @@ impl Spectrum<'_> {
             return;
         }
         let (sum_sq, max_sq) = add_linear_plain::<true, true, true, false, false>(self.points, &[], scale);
+        self.max_sq.set(max_sq);
         self.err.scale_complex(self.plan.size, scale);
         self.err.tighten_measured(self.plan.size, sum_sq, max_sq);
     }
@@ -762,7 +848,8 @@ impl Spectrum<'_> {
         let d = shift % n;
         if d != 0 {
             let (_, _, sum_sq, max_sq) =
-                add_shifted::<true, true, true, false>(self.points, &[], &[], d, 1.0, self.plan.tuning.twist_run);
+                add_shifted::<true, true, true, false, false>(self.points, &[], &[], d, 1.0, self.plan.tuning.twist_run);
+            self.max_sq.set(max_sq);
             self.err.shift_in_place(n, sum_sq, max_sq);
         }
         self.reach = self.reach.saturating_add(shift);
@@ -815,12 +902,13 @@ impl Spectrum<'_> {
         } else {
             let run = self.plan.tuning.twist_run;
             let (_, _, s, m) = if fresh {
-                add_shifted::<true, false, true, false>(self.points, x.points, &[], d, signed_scale, run)
+                add_shifted::<true, false, true, false, false>(self.points, x.points, &[], d, signed_scale, run)
             } else {
-                add_shifted::<true, false, false, false>(self.points, x.points, &[], d, signed_scale, run)
+                add_shifted::<true, false, false, false, false>(self.points, x.points, &[], d, signed_scale, run)
             };
             (s, m)
         };
+        self.max_sq.set(max_sq);
         self.err = SpectrumError::add_linear(self.err, fresh, x.err, n, d != 0, signed_scale, sum_sq, max_sq);
         self.reach = self.reach.max(reach);
     }
@@ -870,7 +958,14 @@ impl Spectrum<'_> {
         if self.reach == 0 {
             return;
         }
-        let (max_sq_x, _, sum_sq, max_sq) = add_plain::<true, true, true, false, true, false>(self.points, &[], &[], 1.0);
+        let (max_sq_x, _, sum_sq, max_sq) = match self.max_sq.get() {
+            Some(m) => {
+                let (_, _, sum_sq, max_sq) = add_plain::<true, true, true, false, true, false, false>(self.points, &[], &[], 1.0);
+                (m, m, sum_sq, max_sq)
+            }
+            None => add_plain::<true, true, true, false, true, false, true>(self.points, &[], &[], 1.0),
+        };
+        self.max_sq.set(max_sq);
         self.err = SpectrumError::product(self.err, self.err, self.plan.size, true, max_sq_x, max_sq_x, sum_sq, max_sq);
         self.reach = self.reach.saturating_sub(1).saturating_mul(2).saturating_add(1);
     }
@@ -909,8 +1004,19 @@ impl Spectrum<'_> {
             }
             return;
         }
-        let (max_sq_x, max_sq_y, sum_sq, max_sq) =
-            add_plain::<true, true, false, CONJ, true, false>(self.points, &[], y.points, 1.0);
+        let (max_sq_x, max_sq_y, sum_sq, max_sq) = match (self.max_sq.get(), y.max_sq.get()) {
+            (Some(mx), Some(my)) => {
+                let (_, _, sum_sq, max_sq) =
+                    add_plain::<true, true, false, CONJ, true, false, false>(self.points, &[], y.points, 1.0);
+                (mx, my, sum_sq, max_sq)
+            }
+            _ => {
+                let m = add_plain::<true, true, false, CONJ, true, false, true>(self.points, &[], y.points, 1.0);
+                y.max_sq.record(m.1);
+                m
+            }
+        };
+        self.max_sq.set(max_sq);
         self.err = SpectrumError::product(self.err, y.err, self.plan.size, false, max_sq_x, max_sq_y, sum_sq, max_sq);
         self.reach = self.reach.saturating_sub(1).saturating_add(y.reach);
     }
@@ -958,29 +1064,24 @@ impl Spectrum<'_> {
         let fresh = self.reach == 0;
         debug_assert!(!fresh || self.err.is_finite(), "a poisoned zero spectrum taken as fresh");
         let yp: &[Complex] = if SQR { &[] } else { y.points };
-        let (max_sq_x, max_sq_y, sum_sq, max_sq) = if CONJ {
-            if fresh {
-                add_plain::<false, true, false, true, true, false>(self.points, x.points, yp, 1.0)
-            } else {
-                add_plain::<false, false, false, true, true, false>(self.points, x.points, yp, 1.0)
+        let run = self.plan.tuning.twist_run;
+        let known = (x.max_sq.get(), if SQR { x.max_sq.get() } else { y.max_sq.get() });
+        let (max_sq_x, max_sq_y, sum_sq, max_sq) = match known {
+            (Some(mx), Some(my)) => {
+                let (_, _, sum_sq, max_sq) =
+                    bilinear_kernel::<SQR, CONJ, false>(self.points, x.points, yp, fresh, d, signed_scale, run);
+                (mx, my, sum_sq, max_sq)
             }
-        } else if d == 0 {
-            match (fresh, signed_scale == 1.0, signed_scale == -1.0) {
-                (true, true, _) => add_plain::<false, true, SQR, false, true, false>(self.points, x.points, yp, signed_scale),
-                (true, _, true) => add_plain::<false, true, SQR, false, true, true>(self.points, x.points, yp, signed_scale),
-                (true, _, _) => add_plain::<false, true, SQR, false, false, false>(self.points, x.points, yp, signed_scale),
-                (false, true, _) => add_plain::<false, false, SQR, false, true, false>(self.points, x.points, yp, signed_scale),
-                (false, _, true) => add_plain::<false, false, SQR, false, true, true>(self.points, x.points, yp, signed_scale),
-                (false, _, _) => add_plain::<false, false, SQR, false, false, false>(self.points, x.points, yp, signed_scale),
-            }
-        } else {
-            let run = self.plan.tuning.twist_run;
-            if fresh {
-                add_shifted::<false, false, true, SQR>(self.points, x.points, yp, d, signed_scale, run)
-            } else {
-                add_shifted::<false, false, false, SQR>(self.points, x.points, yp, d, signed_scale, run)
+            _ => {
+                let m = bilinear_kernel::<SQR, CONJ, true>(self.points, x.points, yp, fresh, d, signed_scale, run);
+                x.max_sq.record(m.0);
+                if !SQR {
+                    y.max_sq.record(m.1);
+                }
+                m
             }
         };
+        self.max_sq.set(max_sq);
         self.err = SpectrumError::mul_add_term(
             self.err,
             fresh,
@@ -1005,6 +1106,42 @@ impl Spectrum<'_> {
             self.plan.shape,
             other.plan.shape
         );
+    }
+}
+
+// The kernel of `bilinear_add`: `(max_sq_x, max_sq_y, sum_sq, max_sq)`, the operands' maxima only
+// under `TRACK`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bilinear_kernel<const SQR: bool, const CONJ: bool, const TRACK: bool>(
+    acc: &mut [Complex],
+    x: &[Complex],
+    y: &[Complex],
+    fresh: bool,
+    d: usize,
+    signed_scale: f64,
+    run: usize,
+) -> (f64, f64, f64, f64) {
+    if CONJ {
+        if fresh {
+            add_plain::<false, true, false, true, true, false, TRACK>(acc, x, y, 1.0)
+        } else {
+            add_plain::<false, false, false, true, true, false, TRACK>(acc, x, y, 1.0)
+        }
+    } else if d == 0 {
+        let sc = signed_scale;
+        match (fresh, sc == 1.0, sc == -1.0) {
+            (true, true, _) => add_plain::<false, true, SQR, false, true, false, TRACK>(acc, x, y, sc),
+            (true, _, true) => add_plain::<false, true, SQR, false, true, true, TRACK>(acc, x, y, sc),
+            (true, _, _) => add_plain::<false, true, SQR, false, false, false, TRACK>(acc, x, y, sc),
+            (false, true, _) => add_plain::<false, false, SQR, false, true, false, TRACK>(acc, x, y, sc),
+            (false, _, true) => add_plain::<false, false, SQR, false, true, true, TRACK>(acc, x, y, sc),
+            (false, _, _) => add_plain::<false, false, SQR, false, false, false, TRACK>(acc, x, y, sc),
+        }
+    } else if fresh {
+        add_shifted::<false, false, true, SQR, TRACK>(acc, x, y, d, signed_scale, run)
+    } else {
+        add_shifted::<false, false, false, SQR, TRACK>(acc, x, y, d, signed_scale, run)
     }
 }
 
@@ -1540,7 +1677,8 @@ by_arch!(
     ) -> (f64, f64) => add_linear_plain_on
 );
 
-// Plain (`d == 0`) pointwise (`IN_PLACE`) or bilinear/square/conjugate accumulation with fused norms.
+// Plain (`d == 0`) pointwise (`IN_PLACE`) or bilinear/square/conjugate accumulation with fused norms:
+// `(max_sq_x, max_sq_y, sum_sq, max_sq)`, the operands' maxima measured only under `TRACK` (else 0).
 #[inline(always)]
 unsafe fn add_plain_on<
     V: Lanes,
@@ -1550,6 +1688,7 @@ unsafe fn add_plain_on<
     const CONJ: bool,
     const UNIT: bool,
     const NEG: bool,
+    const TRACK: bool,
 >(
     acc: &mut [Complex],
     x: &[Complex],
@@ -1577,12 +1716,16 @@ unsafe fn add_plain_on<
         macro_rules! step {
             ($idx:expr, $sum:ident, $max:ident, $mx:ident, $my:ident) => {{
                 let xv = V::load_complex(xp.add($idx));
-                $mx = $mx.vmax(xv.0.fmadd(xv.0, xv.1.vmul(xv.1)));
+                if TRACK {
+                    $mx = $mx.vmax(xv.0.fmadd(xv.0, xv.1.vmul(xv.1)));
+                }
                 let p = if SQR {
                     csqr(xv)
                 } else {
                     let yv = V::load_complex(yp.add($idx));
-                    $my = $my.vmax(yv.0.fmadd(yv.0, yv.1.vmul(yv.1)));
+                    if TRACK {
+                        $my = $my.vmax(yv.0.fmadd(yv.0, yv.1.vmul(yv.1)));
+                    }
                     if CONJ { cmul_conj(xv, yv) } else { cmul(xv, yv) }
                 };
                 let (re, im) = combine_scaled::<V, FRESH, UNIT, NEG>(p, s, ap.add($idx));
@@ -1602,19 +1745,25 @@ unsafe fn add_plain_on<
             i += V::N;
         }
         norm.fold_vec(sum_v0.vadd(sum_v1), max_v0.vmax(max_v1));
-        max_x = max_nan(max_x, reduce_max_vec(mx_v0.vmax(mx_v1)));
-        if !SQR {
-            max_y = max_nan(max_y, reduce_max_vec(my_v0.vmax(my_v1)));
+        if TRACK {
+            max_x = max_nan(max_x, reduce_max_vec(mx_v0.vmax(mx_v1)));
+            if !SQR {
+                max_y = max_nan(max_y, reduce_max_vec(my_v0.vmax(my_v1)));
+            }
         }
         while i < len {
             let xv = *xp.add(i);
-            max_x = max_nan(max_x, xv.norm_sqr());
+            if TRACK {
+                max_x = max_nan(max_x, xv.norm_sqr());
+            }
             let prod = if SQR {
                 let (re, im) = csqr::<f64>((xv.re, xv.im));
                 Complex { re, im }
             } else {
                 let yv = *yp.add(i);
-                max_y = max_nan(max_y, yv.norm_sqr());
+                if TRACK {
+                    max_y = max_nan(max_y, yv.norm_sqr());
+                }
                 if CONJ { xv * yv.conj() } else { xv * yv }
             };
             let p = if UNIT {
@@ -1634,7 +1783,7 @@ unsafe fn add_plain_on<
 }
 
 by_arch!(
-    fn add_plain<const IN_PLACE: bool, const FRESH: bool, const SQR: bool, const CONJ: bool, const UNIT: bool, const NEG: bool>(
+    fn add_plain<const IN_PLACE: bool, const FRESH: bool, const SQR: bool, const CONJ: bool, const UNIT: bool, const NEG: bool, const TRACK: bool>(
         acc: &mut [Complex],
         x: &[Complex],
         y: &[Complex],
@@ -1910,9 +2059,17 @@ unsafe fn fill_twist_test_on<V: Lanes>(out: &mut [Complex], d: usize, scale: f64
 #[cfg(test)]
 by_arch!(fn fill_twist_test<>(out: &mut [Complex], d: usize, scale: f64, twist_run: usize) => fill_twist_test_on);
 
-// Shifted in-place (`IN_PLACE`), degree-1 linear (`LINEAR`), or bilinear/square (`!LINEAR`) accumulation.
+// Shifted in-place (`IN_PLACE`), degree-1 linear (`LINEAR`), or bilinear/square (`!LINEAR`) accumulation:
+// `(max_sq_x, max_sq_y, sum_sq, max_sq)`, the operands' maxima measured only under `!LINEAR && TRACK` (else 0).
 #[inline(always)]
-unsafe fn add_shifted_on<V: Lanes, const LINEAR: bool, const IN_PLACE: bool, const FRESH: bool, const SQR: bool>(
+unsafe fn add_shifted_on<
+    V: Lanes,
+    const LINEAR: bool,
+    const IN_PLACE: bool,
+    const FRESH: bool,
+    const SQR: bool,
+    const TRACK: bool,
+>(
     acc: &mut [Complex],
     x: &[Complex],
     y: &[Complex],
@@ -1931,9 +2088,9 @@ unsafe fn add_shifted_on<V: Lanes, const LINEAR: bool, const IN_PLACE: bool, con
     debug_assert_eq!(bases.lanes, V::N);
     let tp = t_run.as_ptr() as *const Complex;
     if bases.prescaled {
-        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, true>(acc, x, y, bases, tp, run, scale)
+        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, TRACK, true>(acc, x, y, bases, tp, run, scale)
     } else {
-        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, false>(acc, x, y, bases, tp, run, scale)
+        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, TRACK, false>(acc, x, y, bases, tp, run, scale)
     }
 }
 
@@ -1948,6 +2105,7 @@ unsafe fn add_shifted_runs_on<
     const IN_PLACE: bool,
     const FRESH: bool,
     const SQR: bool,
+    const TRACK: bool,
     const PRESCALED: bool,
 >(
     acc: &mut [Complex],
@@ -1988,12 +2146,16 @@ unsafe fn add_shifted_runs_on<
                         V::load_complex(xo.add($idx))
                     } else {
                         let xv = V::load_complex(xo.add($idx));
-                        $mx = $mx.vmax(xv.0.fmadd(xv.0, xv.1.vmul(xv.1)));
+                        if TRACK {
+                            $mx = $mx.vmax(xv.0.fmadd(xv.0, xv.1.vmul(xv.1)));
+                        }
                         if SQR {
                             csqr(xv)
                         } else {
                             let yv = V::load_complex(yo.add($idx));
-                            $my = $my.vmax(yv.0.fmadd(yv.0, yv.1.vmul(yv.1)));
+                            if TRACK {
+                                $my = $my.vmax(yv.0.fmadd(yv.0, yv.1.vmul(yv.1)));
+                            }
                             cmul(xv, yv)
                         }
                     };
@@ -2022,7 +2184,7 @@ unsafe fn add_shifted_runs_on<
                 i += V::N;
             }
             norm.fold_vec(sum_v0.vadd(sum_v1), max_v0.vmax(max_v1));
-            if !LINEAR {
+            if !LINEAR && TRACK {
                 max_x = max_nan(max_x, reduce_max_vec(mx_v0.vmax(mx_v1)));
                 if !SQR {
                     max_y = max_nan(max_y, reduce_max_vec(my_v0.vmax(my_v1)));
@@ -2033,13 +2195,17 @@ unsafe fn add_shifted_runs_on<
                     *xo.add(i)
                 } else {
                     let xv = *xo.add(i);
-                    max_x = max_nan(max_x, xv.norm_sqr());
+                    if TRACK {
+                        max_x = max_nan(max_x, xv.norm_sqr());
+                    }
                     if SQR {
                         let (re, im) = csqr::<f64>((xv.re, xv.im));
                         Complex { re, im }
                     } else {
                         let yv = *yo.add(i);
-                        max_y = max_nan(max_y, yv.norm_sqr());
+                        if TRACK {
+                            max_y = max_nan(max_y, yv.norm_sqr());
+                        }
                         xv * yv
                     }
                 };
@@ -2057,7 +2223,7 @@ unsafe fn add_shifted_runs_on<
 }
 
 by_arch!(
-    fn add_shifted<const LINEAR: bool, const IN_PLACE: bool, const FRESH: bool, const SQR: bool>(
+    fn add_shifted<const LINEAR: bool, const IN_PLACE: bool, const FRESH: bool, const SQR: bool, const TRACK: bool>(
         acc: &mut [Complex],
         x: &[Complex],
         y: &[Complex],
@@ -2536,7 +2702,7 @@ mod loader_tests {
                             y[at].re = nan;
                         }
                         let mut acc = vec![Complex::ZERO; len];
-                        let (mx, my, sum, msq) = add_plain::<false, true, false, false, true, false>(&mut acc, &x, &y, 1.0);
+                        let (mx, my, sum, msq) = add_plain::<false, true, false, false, true, false, true>(&mut acc, &x, &y, 1.0);
                         assert!(if in_x { mx.is_nan() } else { my.is_nan() }, "add_plain input max, len {len} at {at} cap {cap}");
                         assert!(msq.is_nan() && sum.is_nan(), "add_plain output norms, len {len} at {at} cap {cap}");
                     }
@@ -2612,6 +2778,95 @@ mod loader_tests {
                     assert_eq!(w, &dists, "backends differ, len {len}");
                 } else {
                     want = Some(dists);
+                }
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+
+    // PERF-H3: an operation whose operands' maxima are cached computes the same points and the same
+    // bound as one that re-measures them, and every cached maximum is the measure of the points it
+    // describes (within the `4u` `meas_inf` allows).
+    #[test]
+    fn test_cached_max_sq_matches_measured() {
+        type Op = fn(&mut Spectrum<'_>, &Spectrum<'_>, &Spectrum<'_>);
+        let ops: [(&str, Op); 13] = [
+            ("mul_add", |a, x, y| a.mul_add(x, y)),
+            ("sqr_add_shifted", |a, x, _| a.sqr_add_shifted(x, 3, 2.0, Sign::Minus)),
+            ("mul_add_shifted", |a, x, y| a.mul_add_shifted(x, y, 5, -0.75, Sign::Plus)),
+            ("mul_add_shifted post", |a, x, y| a.mul_add_shifted(x, y, 1, 2f64.powi(-600), Sign::Plus)),
+            ("add_shifted", |a, x, _| a.add_shifted(x, 1, 3.0, Sign::Plus)),
+            ("scale", |a, _, _| a.scale(0.5)),
+            ("square", |a, _, _| a.square()),
+            ("mul_assign", |a, _, y| a.mul_assign(y)),
+            ("shift", |a, _, _| a.shift(2)),
+            ("scale_complex", |a, _, _| a.scale_complex(Complex::new(0.5, -1.25))),
+            ("neg", |a, _, _| a.neg()),
+            ("sqr_sub", |a, x, _| a.sqr_sub(x)),
+            ("mul_add acc as x", |a, _, y| {
+                let mut tmp_buf = vec![Complex::ZERO; a.plan.spectrum_len()];
+                let mut tmp = a.plan.zeroed(&mut tmp_buf);
+                tmp.copy_from(a);
+                a.mul_add(&tmp, y);
+            }),
+        ];
+        // The measure a tracking kernel takes, as both evaluations (fused or not) would.
+        let measure = |s: &Spectrum<'_>| s.points.iter().map(|z| z.norm_sqr()).fold(0.0f64, f64::max);
+        let shapes = [
+            Shape::Span { len: 8 },
+            Shape::Linear { a: 5, b: 6 },
+            Shape::Span { len: 45 },
+            Shape::Cyclic { n: 12 },
+            Shape::Cyclic { n: 45 },
+            Shape::Span { len: 700 },
+            Shape::Cyclic { n: 4096 },
+        ];
+        let mut rng = StdRng::seed_from_u64(0xCAC4E);
+        let t = Tuning::default();
+        for cap in CAPS {
+            cap_lanes(cap);
+            for shape in shapes {
+                let plan = SpectrumPlan::new(shape, &t).unwrap();
+                let w = plan.spectrum_len();
+                let len = match shape {
+                    Shape::Cyclic { n } => n,
+                    _ => 3,
+                };
+                let xs: Vec<i64> = (0..len).map(|_| rng.gen_range(-1000..1000)).collect();
+                let ys: Vec<i64> = (0..len).map(|_| rng.gen_range(-1000..1000)).collect();
+                let mut bufs: Vec<Vec<Complex>> = (0..6).map(|_| vec![Complex::ZERO; w]).collect();
+                let [b0, b1, b2, b3, b4, b5] = &mut bufs[..] else { unreachable!() };
+                let (xa, ya, mut acc_a) = (plan.forward_i64(&xs, b0), plan.forward_i64(&ys, b1), plan.zeroed(b2));
+                let (mut xb, mut yb, mut acc_b) = (plan.forward_i64(&xs, b3), plan.forward_i64(&ys, b4), plan.zeroed(b5));
+                assert!(xa.max_sq.get().is_none() && ya.max_sq.get().is_none(), "forward leaves the maximum unmeasured");
+                for round in 0..2 {
+                    for (name, op) in ops {
+                        let what = format!("{shape:?} cap {cap} round {round} {name}");
+                        // `a` uses (and fills) the caches; `b` forgets them all before every operation.
+                        op(&mut acc_a, &xa, &ya);
+                        for s in [&mut xb, &mut yb, &mut acc_b] {
+                            s.max_sq.forget();
+                        }
+                        op(&mut acc_b, &xb, &yb);
+                        assert_eq!(bits(acc_a.points), bits(acc_b.points), "{what}: points");
+                        let (ea, eb) = (acc_a.error_bound(), acc_b.error_bound());
+                        assert!(ea.is_finite() && close(ea, eb), "{what}: bound {ea:e} cached vs {eb:e} measured");
+                        assert!(close(acc_a.norm_bound(), acc_b.norm_bound()), "{what}: norm bound");
+                        for (who, s) in [("acc", &acc_a), ("x", &xa), ("y", &ya)] {
+                            if let Some(m) = s.max_sq.get() {
+                                let want = measure(s);
+                                assert!(
+                                    (m - want).abs() <= 4.0 * f64::EPSILON * want,
+                                    "{what}: cached {who} maximum {m:e} vs measured {want:e}"
+                                );
+                            }
+                        }
+                        assert!(acc_a.max_sq.get().is_some() || name == "neg", "{what}: the output is measured");
+                    }
+                    // Keep the magnitudes moderate for the next round.
+                    acc_a.clear();
+                    acc_b.clear();
+                    assert!(acc_a.max_sq.get().is_none(), "clear forgets the maximum");
                 }
             }
         }
