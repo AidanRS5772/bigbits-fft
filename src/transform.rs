@@ -1073,7 +1073,7 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
     // depth-first under the fused pass): further out, its eight data and seven twiddle streams sit a
     // power-of-two stride of at least `16 << leaf_log` bytes apart and share cache sets.
     let near_leaf = half.trailing_zeros() <= leaf_log(t) + V::TOP_RADIX8_REACH;
-    if V::TOP_RADIX8 && n / 8 >= min_q(V::N) && near_leaf {
+    if V::TOP_RADIX8 && n / 8 >= min_q(V::N).max(V::TOP_RADIX8_MIN_Q) && near_leaf {
         if !D::INV {
             if zp {
                 top_pass_8::<V, D, true>(x, n / 8, top_rad2, core_even);

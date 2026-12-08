@@ -721,10 +721,13 @@ pub(crate) trait Lanes: Copy {
         (ps[0], es[0])
     }
     // Fuse odd-log2 top radix-2 + radix-4 into radix-8 (`top_pass_8`; AVX2+FMA's interleaved
-    // `top_pass_8_fast` keeps eight data registers live, so 16-register AVX2 runs it too), while the
-    // halves are at most `TOP_RADIX8_REACH` log2 levels past `leaf_log` (`core_block`).
+    // `top_pass_8_fast` keeps eight data registers live, so 16-register AVX2+FMA runs it too; the
+    // generic SoA form spills there, so AVX2 without FMA does not), while the halves are at most
+    // `TOP_RADIX8_REACH` log2 levels past `leaf_log` and `q = n / 8` is at least
+    // `TOP_RADIX8_MIN_Q` (as well as `min_q`) (`core_block`).
     const TOP_RADIX8: bool = false;
     const TOP_RADIX8_REACH: u32 = 0;
+    const TOP_RADIX8_MIN_Q: usize = 0;
     // Fused radix-9 outer pass (`transform::pass_9`, `transform::fused_pairs`): two radix-3 stages
     // run as one sweep while the inner leg `h` is at most `PASS9_MAX_H` points (0: never) and, past
     // `PASS9_FREE_H`, only when both twiddle tables lie well apart from the data in the L1 sets
@@ -2029,13 +2032,6 @@ macro_rules! impl_avx2_lanes {
     ($name:ident $(, { $($extra:tt)* })?) => {
         impl Lanes for $name {
             const N: usize = 4;
-            // AVX2+FMA runs the interleaved `top_pass_8_fast` (8 of 16 ymm hold data, no spills);
-            // AVX2 unfused the generic one, bit-identical to its unfused passes. Reach 2 (with the
-            // x86 `leaf_log` 10: cores to `2^13` points, 128 KiB) keeps the fused sweep's 15
-            // power-of-two-strided streams L2-resident on every AVX2 part, where the sweep it saves
-            // is L2 traffic; NEON's reach 4 ends at the same kind of cache boundary (its L2).
-            const TOP_RADIX8: bool = true;
-            const TOP_RADIX8_REACH: u32 = 2;
             #[inline(always)]
             fn splat(x: f64) -> Self {
                 unsafe { $name(core::arch::x86_64::_mm256_set1_pd(x)) }
@@ -2289,6 +2285,16 @@ impl_avx2_lanes!(Avx2NoFma);
 #[cfg(target_arch = "x86_64")]
 impl_avx2_lanes!(Avx2, {
     const HAS_FMA: bool = true;
+    // The interleaved `top_pass_8_fast` (8 of 16 ymm hold data, no spills). Reach 2 (with the x86
+    // `leaf_log` 10: cores to `2^13` points, 128 KiB) keeps the fused sweep's 15 power-of-two-strided
+    // streams L2-resident on every AVX2 part, where the sweep it saves is L2 traffic; NEON's reach 4
+    // ends at the same kind of cache boundary (its L2). From `q = 16` (128 points): at 32 the
+    // halves' top radix-4 layer is inside `leaf_16_fast`'s one sweep, so fusing saves no sweep and
+    // would trade `leaf_16_fast` for `narrow_tail`. AVX2 without FMA keeps the default: the generic
+    // SoA `top_pass_8` spills on 16 ymm and is unmeasured.
+    const TOP_RADIX8: bool = true;
+    const TOP_RADIX8_REACH: u32 = 2;
+    const TOP_RADIX8_MIN_Q: usize = 16;
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
         unsafe { Avx2(core::arch::x86_64::_mm256_fmadd_pd(self.0, b.0, c.0)) }
