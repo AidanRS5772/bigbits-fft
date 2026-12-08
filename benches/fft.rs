@@ -116,8 +116,9 @@ fn bench_product(c: &mut Criterion) {
     let mut group = c.benchmark_group("product_limbs");
     let t = Tuning::default();
     // Up to the largest square `Product` guarantees exact (4096 limbs), then checked squares (each
-    // call proves its own product) up to 15,809 limbs; past them, use an NTT.
-    for n in [256usize, 1024, 2048, 4096, 8192, 15_809] {
+    // call proves its own product) up to 15,809 limbs; past them, use an NTT. 4097 and 6401 limbs
+    // transform 18,432 = 9 * 2^11 and 27,648 = 27 * 2^10 points (the fused radix-9 pass).
+    for n in [256usize, 1024, 2048, 4096, 4097, 6401, 8192, 15_809] {
         let a = make_limbs(n, 1);
         let b_in = make_limbs(n, 2);
         let prod = Product::new(n, n, &t).unwrap();

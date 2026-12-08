@@ -22,7 +22,7 @@ use crate::spectrum::{twist_factors_for_test, RunTwists};
 use crate::tests::{boundary, conv_by, schoolbook, test_sizes};
 use crate::transform::{
     bfly3_core, bfly4_core, bfly5_core, bfly7_core, core_2, frequency, pow2_zp_cutoff, transform_with_tables,
-    turned_bits, unfuse_pairs, StageTables, COS_PI_8, R3_S1, R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3, ROOT16,
+    turned_bits, fused_pairs, pairs_mode, pass9_apart, PairsMode, StageTables, COS_PI_8, R3_S1, R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3, ROOT16,
     ROOT4, ROOT8, SIN_PI_8, SQRT1_2,
 };
 use crate::twiddles::{exact_roots, stages, FftBackward, FftDir, FftForward, ProductLent, SliceFftTwiddles, Tables};
@@ -834,9 +834,10 @@ fn test_zero_padded_forward_is_bit_identical() {
 }
 
 // The fused radix-9 pass (`pass_9`, odd parts 9, 27 and 45) is the two radix-3 passes it replaces,
-// bit for bit: forward (plain and zero-padded) and backward, on every backend (AVX2+FMA's
-// `pass_9_fast` included), over cores narrower than a vector (which run unfused) to inner legs past
-// `PASS9_MAX_H` (unfused again). Odd part 25 (unfused) checks the stage sequencing around the pairs.
+// bit for bit: forward (plain and zero-padded) and backward, on every backend, with the pairs as
+// tuned and with every pair the backend can fuse (`PairsMode::Always`: any inner leg, any table
+// placement), over cores narrower than a vector (which run unfused) to inner legs past
+// `PASS9_MAX_H`. Odd part 25 (unfused) checks the stage sequencing around the pairs.
 #[test]
 fn test_fused_outer_pairs_are_bit_identical() {
     let mut rng = StdRng::seed_from_u64(23);
@@ -859,21 +860,68 @@ fn test_fused_outer_pairs_are_bit_identical() {
         each_backend(|cap, _| {
             for leaf in [4, 30] {
                 let t = Tuning::default().with_leaf_log(leaf);
-                let run = |unfused: bool| {
-                    unfuse_pairs(unfused);
+                let run = |mode: PairsMode| {
+                    pairs_mode(mode);
                     let (mut f, mut z, mut b) = (x.clone(), padded.clone(), x.clone());
                     transform_with_tables::<FftForward>(&mut f, &tables, &t, false);
                     transform_with_tables::<FftForward>(&mut z, &tables, &t, true);
                     transform_with_tables::<FftBackward>(&mut b, &tables, &t, false);
-                    unfuse_pairs(false);
+                    pairs_mode(PairsMode::Tuned);
                     (bits(&f), bits(&z), bits(&b))
                 };
-                let (fused, apart) = (run(false), run(true));
-                assert!(fused.0 == apart.0, "fused forward differs at n={n} with {cap} lanes, leaf_log {leaf}");
-                assert!(fused.1 == apart.1, "fused zero-padded forward differs at n={n} with {cap} lanes, leaf_log {leaf}");
-                assert!(fused.2 == apart.2, "fused backward differs at n={n} with {cap} lanes, leaf_log {leaf}");
+                let apart = run(PairsMode::Apart);
+                for mode in [PairsMode::Tuned, PairsMode::Always] {
+                    let fused = run(mode);
+                    let at = format!("at n={n} with {cap} lanes, leaf_log {leaf}, {mode:?}");
+                    assert!(fused.0 == apart.0, "fused forward differs {at}");
+                    assert!(fused.1 == apart.1, "fused zero-padded forward differs {at}");
+                    assert!(fused.2 == apart.2, "fused backward differs {at}");
+                }
             }
         });
+    }
+}
+
+// Which outer stages fuse (`fused_pairs`): only on backends with `PASS9_MAX_H > 0`; up to
+// `PASS9_FREE_H` wherever the tables lie; past it only with both twiddle tables at least
+// `PASS9_GAP` (2 KiB) from the data modulo 16 KiB, as on the M1 a table sharing the data's L1 sets
+// made the fused sweep 6-58% slower than two passes (lent tables and data both page-aligned).
+#[test]
+fn test_fused_pairs_keep_tables_apart() {
+    let at = |d: usize| pass9_apart(core::ptr::null(), core::ptr::null::<u8>().wrapping_add(d).cast());
+    for d in [0, 64, 128, 1024, 2047, 14_337, 16_320, 16_384, 32_768 + 1000] {
+        assert!(!at(d), "a table {d} bytes past the data shares its sets");
+    }
+    for d in [2048, 4096, 8192, 12_288, 14_336, 16_384 + 2048] {
+        assert!(at(d), "a table {d} bytes past the data is apart from it");
+    }
+    // (`black_box`: both limits are 0 off AArch64.)
+    let (max_h, free_h) = std::hint::black_box((<f64 as Lanes>::PASS9_MAX_H, <f64 as Lanes>::PASS9_FREE_H));
+    let fusing = max_h != 0;
+    assert_eq!(fusing, cfg!(target_arch = "aarch64"), "only AArch64's scalar fallback fuses");
+    // (n, inner leg h): 4608 = 9 * 512 (h at PASS9_FREE_H), 18,432 = 9 * 2048, 9 * 2^15 past PASS9_MAX_H.
+    for (n, h) in [(4608usize, 512usize), (18_432, 2048), (9 << 15, 1 << 15)] {
+        let mut buf = vec![Complex::ZERO; fft_table_points(n)];
+        let tw = SliceFftTwiddles::build(n, &mut buf);
+        let tables = StageTables::of(n, &tw);
+        let (out, inner) = (tables.outer_table(0), tables.outer_table(1));
+        let (mut seen_apart, mut seen_close) = (false, false);
+        for k in 0..256 {
+            // Data `k * 64` bytes below the outer table.
+            let x = out.cast::<u8>().wrapping_sub(k * 64).cast::<Complex>();
+            let apart = pass9_apart(x, out) && pass9_apart(x, inner);
+            (seen_apart, seen_close) = (seen_apart || apart, seen_close || !apart);
+            let want = fusing && h <= max_h && (h <= free_h || apart);
+            let fuse = fused_pairs::<f64>(&tables, x);
+            assert_eq!(fuse[0], want, "n={n}, data {} bytes below the outer table", k * 64);
+            assert!(!fuse[1..].contains(&true));
+            pairs_mode(PairsMode::Always);
+            assert_eq!(fused_pairs::<f64>(&tables, x)[0], fusing);
+            pairs_mode(PairsMode::Apart);
+            assert!(!fused_pairs::<f64>(&tables, x)[0]);
+            pairs_mode(PairsMode::Tuned);
+        }
+        assert!(seen_apart && seen_close);
     }
 }
 

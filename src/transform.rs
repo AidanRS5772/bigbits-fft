@@ -401,6 +401,12 @@ impl<'a> StageTables<'a> {
         StageTables { outer, core, top_rad2: tw.top_rad2(), core_even: tw.core_even() }
     }
 
+    // Test-only: outer stage `s`'s twiddle table.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn outer_table(&self, s: usize) -> *const Complex {
+        self.outer[s].3.as_ptr()
+    }
+
     // Complex point boundary past which the outermost forward odd stage reads only zeros.
     #[inline(always)]
     pub(crate) fn zp_cutoff(&self) -> usize {
@@ -1109,7 +1115,8 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
 // registers per `j`. Every value takes the ops and twiddles (read from the same stage tables) that
 // `pass_3` gives it one stage after the other (`odd_bfly` on each column `a`, then each row `b`;
 // backward the rows first), so the result is bit-identical to the two passes, with one sweep of the
-// data instead of two (`h` must be a whole number of vectors: `fused_pairs`).
+// data instead of two (`h` must be a whole number of vectors: `fused_pairs`). Only backends whose
+// `pass_3` is this generic one fuse (`Lanes::PASS9_MAX_H`).
 //
 // Radix 25 (5 * 5) stays two passes: its 25 legs, `h` points apart, outnumber an L1 set's ways once
 // `h` is a large power of two. On the M1 a fused radix-25 sweep in registers measured 1.5-2.3x slower
@@ -1127,9 +1134,6 @@ unsafe fn pass_9<V: Lanes, D: FftDir, const ZP: bool>(
 ) {
     let h = leg / 3;
     debug_assert!(h * 3 == leg && h.is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
-    if V::pass_9_fast::<ZP>(buf, total, len, leg, tw, tw_in, D::INV) {
-        return;
-    }
     let mut block = 0;
     while block < total {
         let base = buf.add(block);
@@ -1317,27 +1321,47 @@ unsafe fn stage_on<V: Lanes, D: FftDir, const ZP: bool>(
     }
 }
 
-// Past this inner leg the radix-9 sweep's 9 data and 8 twiddle streams run out of the caches: on the
-// M1 it gains 3-8% up to `h = 2^14` (147,456 points), is even at `2^15` and 6-11% slower at
-// `2^16`-`2^17`. Products stay far below (`h <= 2^12`).
-const PASS9_MAX_H: usize = 1 << 14;
+// The fused sweep's 17 streams (9 data legs, 6 outer and 2 inner twiddle legs, each table's legs `h`
+// points apart like the data's) advance in step, so each table's distance from the data modulo the
+// L1d set span never changes. Once the legs leave L1 (`h > Lanes::PASS9_FREE_H`) and `16 h` is a
+// multiple of the span, a table within `PASS9_GAP` bytes of the data shares its sets and the lines
+// thrash. On the M1 (span 16 KiB: tables 4, 8 and 12 KiB off ran as fast as 2 KiB off) that cost
+// 6-8% against two passes and up to 58% for a table 64-128 bytes behind the data; from 2 KiB
+// either way the sweep saved 4-5% (`Lanes::PASS9_MAX_H` on `Neon`).
+const PASS9_SET_SPAN: usize = 1 << 14;
+const PASS9_GAP: usize = 2048;
 
-// Outer stage `s` runs fused with stage `s + 1` (`pass_9`): both radix 3, paired outermost first
-// (9 = (3 3), 27 = (3 3) 3, 45 = 5 (3 3)), when the inner leg `h` is a whole number of `V` vectors
-// (else, only on cores narrower than a vector, the stages run apart, which is bit-identical) and at
-// most `PASS9_MAX_H` points.
+// Whether twiddle table `tw` lies at least `PASS9_GAP` bytes from the data at `x`, modulo the set span.
 #[inline(always)]
-fn fused_pairs<V: Lanes>(tables: &StageTables<'_>) -> [bool; MAX_STAGES] {
+pub(crate) fn pass9_apart(x: *const Complex, tw: *const Complex) -> bool {
+    let d = (tw as usize).wrapping_sub(x as usize) % PASS9_SET_SPAN;
+    (PASS9_GAP..=PASS9_SET_SPAN - PASS9_GAP).contains(&d)
+}
+
+// Outer stage `s` runs fused with stage `s + 1` (`pass_9`) over the data at `x`: both radix 3,
+// paired outermost first (9 = (3 3), 27 = (3 3) 3, 45 = 5 (3 3)), when the inner leg `h` is a whole
+// number of `V` vectors (else, only on cores narrower than a vector, the stages run apart, which
+// is bit-identical) and at most `V::PASS9_MAX_H` points, and past `V::PASS9_FREE_H` only when both
+// tables are `pass9_apart` from the data.
+#[inline(always)]
+pub(crate) fn fused_pairs<V: Lanes>(tables: &StageTables<'_>, x: *const Complex) -> [bool; MAX_STAGES] {
     let mut fuse = [false; MAX_STAGES];
     #[cfg(all(test, feature = "std"))]
-    if UNFUSED_PAIRS.with(|u| u.get()) {
+    let (apart, always) = {
+        let mode = PAIRS_MODE.with(|m| m.get());
+        (mode == PairsMode::Apart, mode == PairsMode::Always)
+    };
+    #[cfg(not(all(test, feature = "std")))]
+    let (apart, always) = (false, false);
+    if apart || V::PASS9_MAX_H == 0 {
         return fuse;
     }
     let mut s = 0;
     while s + 1 < MAX_STAGES {
-        let (radix, _, leg, _) = tables.outer[s];
+        let ((radix, _, leg, tw), (inner, _, _, tw_in)) = (tables.outer[s], tables.outer[s + 1]);
         let h = leg / 3;
-        if radix == 3 && tables.outer[s + 1].0 == 3 && h.is_multiple_of(V::N) && h <= PASS9_MAX_H {
+        let fits = || h <= V::PASS9_FREE_H || (pass9_apart(x, tw.as_ptr()) && pass9_apart(x, tw_in.as_ptr()));
+        if radix == 3 && inner == 3 && h.is_multiple_of(V::N) && (always || (h <= V::PASS9_MAX_H && fits())) {
             fuse[s] = true;
             s += 2;
         } else {
@@ -1347,15 +1371,26 @@ fn fused_pairs<V: Lanes>(tables: &StageTables<'_>) -> [bool; MAX_STAGES] {
     fuse
 }
 
+// Test-only choice of the fused pairs (`fused_pairs`) on this thread, like `cap_lanes`.
 #[cfg(all(test, feature = "std"))]
-std::thread_local! {
-    static UNFUSED_PAIRS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum PairsMode {
+    // As in production.
+    Tuned,
+    // Every outer stage on its own, as before the fused pairs.
+    Apart,
+    // Every pair the backend can fuse (`PASS9_MAX_H > 0`, `h` whole vectors), at any leg or placement.
+    Always,
 }
 
-// Test-only: run every outer stage on its own on this thread (`true`), as before the fused pairs.
 #[cfg(all(test, feature = "std"))]
-pub(crate) fn unfuse_pairs(unfused: bool) {
-    UNFUSED_PAIRS.with(|u| u.set(unfused));
+std::thread_local! {
+    static PAIRS_MODE: core::cell::Cell<PairsMode> = const { core::cell::Cell::new(PairsMode::Tuned) };
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn pairs_mode(mode: PairsMode) {
+    PAIRS_MODE.with(|u| u.set(mode));
 }
 
 // The fused outer stages `s` and `s + 1` (`fused_pairs`).
@@ -1430,7 +1465,7 @@ unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<
     let (top_rad2, core_even) = (tables.top_rad2.as_ptr(), tables.core_even.as_ptr());
     debug_assert!(core.is_power_of_two() && !n.is_power_of_two());
 
-    let fuse = fused_pairs::<V>(tables);
+    let fuse = fused_pairs::<V>(tables, x);
     if D::INV {
         cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
         // Innermost stage first; a fused pair `(s - 1, s)` runs when its inner stage `s` comes up.
