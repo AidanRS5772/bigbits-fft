@@ -1910,6 +1910,85 @@ unsafe fn fill_twist_test_on<V: Lanes>(out: &mut [Complex], d: usize, scale: f64
 #[cfg(test)]
 by_arch!(fn fill_twist_test<>(out: &mut [Complex], d: usize, scale: f64, twist_run: usize) => fill_twist_test_on);
 
+// The twists of a shifted limb term (`limb.rs`, `product::recombine_shift`), by position: `scale *
+// w_n^(d k)` at the stages'-order positions of `n` points, one of `ShiftBases`'s runs at a time, each
+// run's the bits `twist_factors_for_test` has there (the same ops, `<= BETA_W` from exact). No table:
+// the run last asked for is kept in `buf`. `scale` folds into the bases (`is_prescaled`).
+pub(crate) struct RunTwists {
+    bases: ShiftBases,
+    run: usize,
+    // The run held in `buf` (`usize::MAX`: none yet).
+    filled: usize,
+    t_run: [MaybeUninit<Complex>; MAX_TWIST_RUN],
+    buf: [MaybeUninit<Complex>; MAX_TWIST_RUN],
+}
+
+impl RunTwists {
+    // The twists of `n` points for a shift of `d` points, `scale` folded in, in `out`. Built for the
+    // backend `by_arch!` dispatches to now, which must read them (`at`).
+    pub(crate) fn init(out: &mut MaybeUninit<RunTwists>, n: usize, d: usize, scale: f64, twist_run: usize) -> &mut RunTwists {
+        assert!(is_prescaled(abs_f64(scale)), "a twist scale {scale} outside the prescaled range");
+        let (part, twos) = size_parts(n).expect("valid transform size");
+        let run = twist_run.min(1usize << twos);
+        let p = out.as_mut_ptr();
+        // SAFETY: every field is written before `assume_init_mut`, but `t_run[run..]` and `buf`, which
+        // are `MaybeUninit`; `bases` is written in place through a `MaybeUninit` view of it.
+        unsafe {
+            let t_run = &mut (*p).t_run;
+            let bases = &mut *((&raw mut (*p).bases) as *mut MaybeUninit<ShiftBases>);
+            init_shift_bases(bases, n, part, twos, &mut t_run[..run], d, scale);
+            (&raw mut (*p).run).write(run);
+            (&raw mut (*p).filled).write(usize::MAX);
+            out.assume_init_mut()
+        }
+    }
+
+    // Points per run.
+    #[inline(always)]
+    pub(crate) fn run(&self) -> usize {
+        self.run
+    }
+
+    // The twist at position `p` and those after it to the end of its run, valid until the next call.
+    #[inline(always)]
+    pub(crate) unsafe fn at<V: Lanes>(&mut self, p: usize) -> *const Complex {
+        let run = self.run;
+        if p / run != self.filled {
+            let bases = &self.bases;
+            debug_assert_eq!(bases.lanes, V::N, "twists built for another backend");
+            debug_assert!(bases.prescaled);
+            let base = bases.base::<V>(p / bases.core, (p % bases.core) / run);
+            let bv = (V::splat(base.re), V::splat(base.im));
+            let tp = self.t_run.as_ptr() as *const Complex;
+            let tf = tp as *const f64;
+            let oo = self.buf.as_mut_ptr() as *mut Complex;
+            let whole = run - run % V::N;
+            let mut i = 0;
+            while i < whole {
+                let w = cmul((V::load(tf.add(2 * i)), V::load(tf.add(2 * i + V::N))), bv);
+                V::store_complex(oo.add(i), w.0, w.1);
+                i += V::N;
+            }
+            while i < run {
+                *oo.add(i) = *tp.add(i) * base;
+                i += 1;
+            }
+            self.filled = p / run;
+        }
+        (self.buf.as_ptr() as *const Complex).add(p % run)
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+unsafe fn run_twist_test_on<V: Lanes>(twists: &mut RunTwists, p: usize) -> Complex {
+    *twists.at::<V>(p)
+}
+
+// `RunTwists::at` on the backend `by_arch!` dispatches to, for tests.
+#[cfg(test)]
+by_arch!(pub(crate) fn run_twist_test<>(twists: &mut RunTwists, p: usize) -> Complex => run_twist_test_on);
+
 // Shifted in-place (`IN_PLACE`), degree-1 linear (`LINEAR`), or bilinear/square (`!LINEAR`) accumulation.
 #[inline(always)]
 unsafe fn add_shifted_on<V: Lanes, const LINEAR: bool, const IN_PLACE: bool, const FRESH: bool, const SQR: bool>(

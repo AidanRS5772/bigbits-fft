@@ -1,9 +1,9 @@
 //! A limb spectrum plan on lent tables (`limb::SpectrumPlan::new_in`, `cyclic_in`) allocates nothing
-//! from the heap: planning, forward transforms, products, sums of products and carried inversions,
-//! in heap or stack storage, counted via a global allocator.
+//! from the heap: planning, forward transforms, products, sums of products (shifted and signed
+//! among them) and carried inversions, in heap or stack storage, counted via a global allocator.
 #![cfg(feature = "std")]
 
-use bigbits_fft::limb::SpectrumPlan;
+use bigbits_fft::limb::{Sign, SpectrumPlan};
 use bigbits_fft::Tuning;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -177,4 +177,58 @@ fn limb_spectra_on_the_stack_take_no_heap() {
     });
     assert_eq!(got, 0);
     assert_eq!(out[..], want[..]);
+}
+
+// `v 2^bits`, `extra` limbs longer.
+fn shl(v: &[u64], bits: usize, extra: usize) -> Vec<u64> {
+    let (q, r) = (bits / 64, bits % 64);
+    let mut out = vec![0u64; v.len() + extra];
+    for (i, &l) in v.iter().enumerate() {
+        out[i + q] |= l << r;
+        if r != 0 {
+            out[i + q + 1] |= l >> (64 - r);
+        }
+    }
+    out
+}
+
+// Shifted and signed terms (`mul_add_shifted`, `mul_add_terms`), twisted on the stack: no heap.
+#[test]
+fn shifted_limb_spectra_on_lent_tables_take_no_heap() {
+    let t = Tuning::default();
+    for (la, lb) in [(1, 1), (40, 90), (1500, 1300)] {
+        // `2^(16 * 21 + 3) a b - a b` (an odd digit shift, twisted, and a scale) and `- 2^64 a b`.
+        let shift = 16 * 21 + 3;
+        let len = la + lb + 6;
+        let terms = 8 * SpectrumPlan::term_weight(la, lb) + 2 * SpectrumPlan::term_weight(la, lb);
+        let (a, b) = (limbs(la, 8), limbs(lb, 9));
+        let ab = schoolbook(&a, &b);
+        // `want = 2^shift ab - ab - 2^64 ab`, as `len + 1` limbs.
+        let mut want = shl(&ab, shift, len + 1 - ab.len());
+        for sub in [shl(&ab, 0, len + 1 - ab.len()), shl(&ab, 64, len + 1 - ab.len())] {
+            let mut borrow = false;
+            for (w, s) in want.iter_mut().zip(&sub) {
+                let (d, b1) = w.overflowing_sub(*s);
+                let (d, b2) = d.overflowing_sub(borrow as u64);
+                (*w, borrow) = (d, b1 || b2);
+            }
+            assert!(!borrow);
+        }
+        let mut tables = vec![0u64; SpectrumPlan::table_len(len, terms).unwrap()];
+        let need = SpectrumPlan::new(len, terms, &t).unwrap().spectrum_len();
+        let mut store = vec![0u64; 3 * need];
+        let mut out = vec![0u64; len + 1];
+        let got = allocations(|| {
+            let plan = SpectrumPlan::new_in(len, terms, &mut tables, &t).unwrap();
+            let (xs, rest) = store.split_at_mut(need);
+            let (ys, rest) = rest.split_at_mut(need);
+            let (x, y) = (plan.forward(&a, xs), plan.forward(&b, ys));
+            let mut sum = plan.zeroed(&mut rest[..need]);
+            sum.mul_add_shifted(&x, &y, shift as u64, Sign::Plus);
+            sum.mul_add_terms(&[(&x, &y, 0, Sign::Minus), (&x, &y, 64, Sign::Minus)]);
+            assert_eq!(plan.invert_carried(sum, 0, &mut out), Ok(0));
+        });
+        assert_eq!(got, 0, "{la} x {lb}");
+        assert_eq!(out, want, "{la} x {lb}");
+    }
 }

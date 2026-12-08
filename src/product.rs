@@ -9,6 +9,7 @@ use super::size::{
     find_product_digits, product_scratch_words, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
+use super::spectrum::RunTwists;
 use super::transform::{pow2_zp_cutoff, transform_with_tables, StageTables, RESIDUE_BLOCKS};
 use super::twiddles::{exact_roots, FftBackward, FftForward, FftTwiddles, ProductLent};
 use super::bound::{
@@ -238,7 +239,7 @@ fn mirror_pair<V: Lanes>((ec, oc): ((V, V), (V, V))) -> ((V, V), (V, V)) {
 // `mirror_pair`'s conjugates.
 #[inline(always)]
 #[allow(clippy::type_complexity)]
-fn shift_halves<V: Lanes, const ODD: bool, const SCALED: bool, const TWIST: bool>(
+pub(crate) fn shift_halves<V: Lanes, const ODD: bool, const SCALED: bool, const TWIST: bool>(
     (ec, oc): ((V, V), (V, V)),
     w: (V, V),
     tau: (V, V),
@@ -256,7 +257,7 @@ fn shift_halves<V: Lanes, const ODD: bool, const SCALED: bool, const TWIST: bool
 
 // Stages'-order real-FFT recombination: `za[k], za[m-k]` (+ `zb` if `!SQR`) -> `4 Zc` in `dst`,
 // stored (`!ACC`; `dst` may be `za`, in place) or added to `dst` by `cadd` (`ACC`: one rounding a
-// component, `bound::LIMB_K_ACC`); shifted as `shift_halves` (`tau` at absolute positions, `s`).
+// component, `bound::LIMB_K_ACC`); shifted as `shift_halves` (`tau_f` the twists from `fwd_off` on, `s`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn recombine_range<
@@ -277,14 +278,13 @@ unsafe fn recombine_range<
     tw_off: usize,
     len: usize,
     block_tw: Complex,
-    tau: *const Complex,
+    tau_f: *const Complex,
     s: f64,
 ) {
     debug_assert!(len.is_multiple_of(V::N));
     let (za_f, za_r) = (za.add(fwd_off), za.add(rev_off));
     let (zb_f, zb_r) = if SQR { (zb, zb) } else { (zb.add(fwd_off), zb.add(rev_off)) };
     let (dst_f, dst_r) = (dst.add(fwd_off), dst.add(rev_off));
-    let tau_f = if TWIST { tau.add(fwd_off) } else { tau };
     let tw_p = tw.add(tw_off);
     let bt = (V::splat(block_tw.re), V::splat(block_tw.im));
     let sv = V::splat(s);
@@ -316,8 +316,48 @@ unsafe fn recombine_range<
     }
 }
 
+// One range of mirror pairs of `recombine_to`: whole, or (`TWIST`) a run of `tau`'s twists at a time.
+// A range lies within one run or is whole runs: block 0's `[2 h, 3 h)` (all powers of two) and the
+// residue blocks (whole cores, `run <= core`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_runs<V: Lanes, const SQR: bool, const TW: bool, const ACC: bool, const ODD: bool, const SCALED: bool, const TWIST: bool>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    tp: *const Complex,
+    (fwd_off, rev_off, tw_off, len): (usize, usize, usize, usize),
+    block_tw: Complex,
+    tau: &mut Option<&mut RunTwists>,
+    s: f64,
+) {
+    if !TWIST {
+        if len >= V::N {
+            recombine_range::<V, SQR, TW, ACC, ODD, SCALED, false>(dst, za, zb, tp, fwd_off, rev_off, tw_off, len, block_tw, core::ptr::null(), s);
+        } else {
+            recombine_range::<f64, SQR, TW, ACC, ODD, SCALED, false>(dst, za, zb, tp, fwd_off, rev_off, tw_off, len, block_tw, core::ptr::null(), s);
+        }
+        return;
+    }
+    let twists = tau.as_deref_mut().expect("a twisted recombination without its twists");
+    let piece = len.min(twists.run());
+    let mut c = 0;
+    while c < len {
+        let p = fwd_off + c;
+        debug_assert!(p % twists.run() + piece <= twists.run(), "a range across twist runs");
+        let t = twists.at::<V>(p);
+        if piece >= V::N {
+            recombine_range::<V, SQR, TW, ACC, ODD, SCALED, true>(dst, za, zb, tp, p, rev_off - c, tw_off + c, piece, block_tw, t, s);
+        } else {
+            recombine_range::<f64, SQR, TW, ACC, ODD, SCALED, true>(dst, za, zb, tp, p, rev_off - c, tw_off + c, piece, block_tw, t, s);
+        }
+        c += piece;
+    }
+}
+
 // The whole recombination of `m` points of `za` (and `zb`) into `dst`, which may be `za`; shifted as
-// `shift_halves`, where `s1 = (-1)^e s` is `tau` at slot 1 (`k = m / 2`), exactly.
+// `shift_halves` (`TWIST`: `tau`'s twists), where `s1 = (-1)^e s` is the twist at slot 1 (`k = m / 2`),
+// exactly.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool, const ODD: bool, const SCALED: bool, const TWIST: bool>(
@@ -327,7 +367,7 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool, const ODD: bo
     m: usize,
     rec_tw: &[Complex],
     roots: &[Complex],
-    tau: *const Complex,
+    mut tau: Option<&mut RunTwists>,
     (s, s1): (f64, f64),
 ) {
     debug_assert!(m >= 2 && m.is_multiple_of(2));
@@ -367,11 +407,7 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool, const ODD: bo
     let mut half = 1;
     while half < core / 2 {
         let (fwd_off, rev_off, tw_off) = (2 * half, 4 * half - 1, if pure_pow2 { half } else { 2 * half });
-        if half >= V::N {
-            recombine_range::<V, SQR, false, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE, tau, s);
-        } else {
-            recombine_range::<f64, SQR, false, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, tw_off, half, Complex::ONE, tau, s);
-        }
+        recombine_runs::<V, SQR, false, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, (fwd_off, rev_off, tw_off, half), Complex::ONE, &mut tau, s);
         half *= 2;
     }
 
@@ -379,11 +415,7 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool, const ODD: bo
         let fwd_off = RESIDUE_BLOCKS[part][r] as usize * core;
         let rev_off = RESIDUE_BLOCKS[part][odd - r] as usize * core + core - 1;
         let bt = roots[r];
-        if core >= V::N {
-            recombine_range::<V, SQR, true, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt, tau, s);
-        } else {
-            recombine_range::<f64, SQR, true, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, fwd_off, rev_off, 0, core, bt, tau, s);
-        }
+        recombine_runs::<V, SQR, true, ACC, ODD, SCALED, TWIST>(dst, za, zb, tp, (fwd_off, rev_off, 0, core), bt, &mut tau, s);
     }
 }
 
@@ -391,7 +423,7 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool, const ODD: bo
 unsafe fn recombine_on<V: Lanes, const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) {
     debug_assert!(SQR || zb.len() >= za.len());
     let (m, p) = (za.len(), za.as_mut_ptr());
-    recombine_to::<V, SQR, false, false, false, false>(p, p, zb.as_ptr(), m, rec_tw, roots, core::ptr::null(), (1.0, 1.0));
+    recombine_to::<V, SQR, false, false, false, false>(p, p, zb.as_ptr(), m, rec_tw, roots, None, (1.0, 1.0));
 }
 
 // Out of place into `acc`: stores the recombination when `FRESH`, else adds it to `acc`.
@@ -403,11 +435,11 @@ unsafe fn recombine_acc_on<V: Lanes, const SQR: bool, const FRESH: bool>(
     rec_tw: &[Complex],
     roots: &[Complex],
 ) {
-    recombine_shift_on::<V, SQR, FRESH, false, false, false>(acc, za, zb, rec_tw, roots, &[], (1.0, 1.0));
+    recombine_shift_on::<V, SQR, FRESH, false, false, false>(acc, za, zb, rec_tw, roots, None, (1.0, 1.0));
 }
 
-// `recombine_acc_on` of a shifted term (`shift_halves`): `tau[p]` the twist at every forward position
-// `p` (read only when `TWIST`), `(s, s1)` the scale and the exact twist at slot 1.
+// `recombine_acc_on` of a shifted term (`shift_halves`): `tau` the twists of every forward position
+// (`TWIST`, built for this `m` and backend), `(s, s1)` the scale and the exact twist at slot 1.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn recombine_shift_on<V: Lanes, const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool, const TWIST: bool>(
@@ -416,13 +448,13 @@ unsafe fn recombine_shift_on<V: Lanes, const SQR: bool, const FRESH: bool, const
     zb: &[Complex],
     rec_tw: &[Complex],
     roots: &[Complex],
-    tau: &[Complex],
+    tau: Option<&mut RunTwists>,
     scales: (f64, f64),
 ) {
     let m = acc.len();
     assert!(za.len() == m && (SQR || zb.len() == m), "a recombination into {m} points was given {} and {}", za.len(), zb.len());
-    assert!(!TWIST || tau.len() == m, "a twist of {} points for a recombination into {m}", tau.len());
-    let (dst, tau) = (acc.as_mut_ptr(), tau.as_ptr());
+    assert!(!TWIST || tau.is_some(), "a twisted recombination into {m} points without its twists");
+    let dst = acc.as_mut_ptr();
     if FRESH {
         recombine_to::<V, SQR, false, ODD, SCALED, TWIST>(dst, za.as_ptr(), zb.as_ptr(), m, rec_tw, roots, tau, scales);
     } else {
@@ -434,14 +466,13 @@ unsafe fn recombine_shift_on<V: Lanes, const SQR: bool, const FRESH: bool, const
 by_arch!(pub(crate) fn recombine<const SQR: bool>(za: &mut [Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_on);
 by_arch!(pub(crate) fn recombine_acc<const SQR: bool, const FRESH: bool>(acc: &mut [Complex], za: &[Complex], zb: &[Complex], rec_tw: &[Complex], roots: &[Complex]) => recombine_acc_on);
 by_arch!(
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn recombine_shift<const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool, const TWIST: bool>(
         acc: &mut [Complex],
         za: &[Complex],
         zb: &[Complex],
         rec_tw: &[Complex],
         roots: &[Complex],
-        tau: &[Complex],
+        tau: Option<&mut RunTwists>,
         scales: (f64, f64),
     ) => recombine_shift_on
 );

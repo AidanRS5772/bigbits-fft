@@ -27,14 +27,18 @@
 //! the plan [`guarantees`](SpectrumPlan::guaranteed) one term, checks its own rounding further out,
 //! and is refused, before any transform, past that.
 
+use core::mem::MaybeUninit;
+
 use super::bound::{
-    error_k, find_product_plan_for, norm_product, norm_within, CHECKED_NORM_LIMIT, EXACT_NORM_LIMIT, LIMB_CHECKED_S,
-    LIMB_EXACT_S, LIMB_K_ACC,
+    error_k, error_k_mu, find_product_plan_for, norm_product, norm_within, CHECKED_NORM_LIMIT, EXACT_NORM_LIMIT,
+    LIMB_CHECKED_S, LIMB_EXACT_S, LIMB_K_ACC, LIMB_MU_EVEN, LIMB_MU_ODD,
 };
 use super::product::{
-    decompose_packed, digit_len, forward_packed, recombine, recombine_acc, scale_and_carry, scaled_value, trim, Packed,
+    decompose_packed, digit_len, forward_packed, recombine, recombine_acc, recombine_shift, scale_and_carry,
+    scaled_value, trim, Packed,
 };
 use super::simd::{align_slice, as_complex_mut, Complex, ALIGN, ALIGN_WORDS};
+use super::spectrum::RunTwists;
 use super::size::{
     find_product_digits, product_table_words, size_parts, FftError, FFT_ODD_PARTS, PRODUCT_SCRATCH_LINE,
     PRODUCT_TABLE_LINE,
@@ -71,8 +75,9 @@ macro_rules! on_tables {
 }
 
 /// Spectra of big integers kept for a batch of products: each operand's limbs transformed once
-/// ([`forward`](Self::forward)), products and sums of products made in the spectrum
-/// ([`Spectrum::mul_assign`], [`Spectrum::square`], [`Spectrum::mul_add`]), and each result brought
+/// ([`forward`](Self::forward)), products and sums of products, shifted and signed, made in the
+/// spectrum ([`Spectrum::mul_assign`], [`Spectrum::square`], [`Spectrum::mul_add`],
+/// [`Spectrum::mul_add_shifted`], [`Spectrum::mul_add_terms`]), and each result brought
 /// back once: carried into limbs ([`invert_carried`](Self::invert_carried)), or as `bigbits-ntt`'s
 /// columns, limbs under a signed 192-bit top entry ([`invert`](Self::invert),
 /// [`invert_band`](Self::invert_band)).
@@ -90,10 +95,11 @@ macro_rules! on_tables {
 ///   transform size ([`cyclic_len`](Self::cyclic_len)).
 ///
 /// `terms` weighs a term `x y` (operands of `a` and `b` limbs) by
-/// [`term_weight(a, b)`](Self::term_weight). The plan [`guaranteed`](Self::guaranteed) is exact
-/// for every single product of weight at most `terms`, which then always inverts `Ok`; anything
-/// heavier, and every sum of products, is checked when it is inverted, from its operands' actual
-/// norms. A plan whose `terms` is past what even a check can reach is refused
+/// [`term_weight(a, b)`](Self::term_weight), and one shifted by `shift` bits `2^(shift % 16)` times
+/// that. The plan [`guaranteed`](Self::guaranteed) is exact for every single unshifted product of
+/// weight at most `terms`, which then always inverts `Ok`; anything heavier, every shifted term and
+/// every sum of products is checked when it is inverted, from its operands' norms (bounded by their
+/// lengths on a guaranteed plan, exact on any other). A plan whose `terms` is past what even a check can reach is refused
 /// ([`FftError::Imprecise`]).
 ///
 /// Each spectrum lives in `u64` words the caller lends ([`SpectrumStorage`],
@@ -105,8 +111,11 @@ pub struct SpectrumPlan<'t> {
     len: usize,
     cyclic: bool,
     terms: u64,
-    // `K(N / 2)` in units of `2^-69` (`bound::error_k`).
+    // `K(N / 2)` in units of `2^-69` (`bound::error_k`), and with the recombination constants of
+    // twisted and odd-digit shifted terms (`bound::LIMB_MU_EVEN`, `LIMB_MU_ODD`).
     k: u64,
+    k_even: u64,
+    k_odd: u64,
     guaranteed: bool,
     lent: Option<ProductLent<'t>>,
     tuning: Tuning,
@@ -322,7 +331,8 @@ impl<'t> SpectrumPlan<'t> {
 
     fn made(digits: usize, len: usize, cyclic: bool, terms: u64, k: u64, lent: Option<ProductLent<'t>>, tuning: &Tuning) -> Self {
         let guaranteed = norm_within(weight_sq(terms), k as u128 * k as u128, EXACT_NORM_LIMIT);
-        SpectrumPlan { digits, len, cyclic, terms, k, guaranteed, lent, tuning: *tuning }
+        let (k_even, k_odd) = (error_k_mu(digits / 2, LIMB_MU_EVEN), error_k_mu(digits / 2, LIMB_MU_ODD));
+        SpectrumPlan { digits, len, cyclic, terms, k, k_even, k_odd, guaranteed, lent, tuning: *tuning }
     }
 
     // A cached plan on a given size, for tests that compare with `Product` at its own transform.
@@ -355,8 +365,8 @@ impl<'t> SpectrumPlan<'t> {
     /// Whether every single product (a [`mul_assign`](Spectrum::mul_assign),
     /// [`square`](Spectrum::square) or one [`mul_add`](Spectrum::mul_add) into a zeroed spectrum)
     /// of operands of `a` and `b` limbs with [`term_weight(a, b)`](Self::term_weight) at most
-    /// [`terms`](Self::terms) is exact a priori, so that inverting it always returns `Ok`. Sums of
-    /// products are checked when they are inverted.
+    /// [`terms`](Self::terms) is exact a priori, so that inverting it always returns `Ok` (a
+    /// negated one too). Sums of products and shifted terms are checked when they are inverted.
     pub fn guaranteed(&self) -> bool {
         self.guaranteed
     }
@@ -736,9 +746,10 @@ impl Spectrum<'_> {
         }
     }
 
-    // Count `term` in: the first of a zero spectrum (`fresh`), or one more added to it.
-    fn account(&mut self, term: Term, fresh: bool) {
-        let k = self.plan.k as u128;
+    // Count `term` in, its error `k` per unit of weight: the first of a zero spectrum (`fresh`), or one
+    // more added to it.
+    fn account(&mut self, term: Term, fresh: bool, k: u64) {
+        let k = k as u128;
         if fresh {
             (self.s, self.pi, self.prior, self.reach) = (k.saturating_mul(term.w), term.w, term.prior, term.reach);
             self.heavy = (term.lens.0, term.lens.1, term.w);
@@ -794,7 +805,7 @@ impl Spectrum<'_> {
         let sqr = core::ptr::eq(x.points.as_ptr(), y.points.as_ptr());
         let fresh = self.deg == 0;
         let term = self.term(x, y);
-        self.account(term, fresh);
+        self.account(term, fresh, self.plan.k);
         if self.refused() {
             return;
         }
@@ -809,6 +820,110 @@ impl Spectrum<'_> {
                 (false, false) => recombine_acc::<false, false>(acc, x.points, y.points, rec, &roots),
             }
         });
+    }
+
+    /// `self += sign 2^shift x y`: [`mul_add`](Self::mul_add) of a term shifted by `shift` bits and
+    /// signed. The shift moves the term by `floor(shift / 16)` 16-bit digits (on a cyclic plan
+    /// modulo its `4 m`, so the shift is modulo `64 m` bits, as `B^m = 1` there) and scales it by
+    /// `2^(shift % 16)`, exactly; that scale weighs on the term's error bound as on its values.
+    ///
+    /// A shifted term is checked when it is inverted (a sign alone is not a shift): on a plan that
+    /// [`guaranteed`](SpectrumPlan::guaranteed) its terms, which bounds operands by their lengths,
+    /// it is proven when `2^(shift % 16)` times its weight, with its share of the twist's rounding,
+    /// is within the budget; on any other plan, from its operands' digit norms. On a linear plan a
+    /// term reaches `floor(shift / 16)` digits further, which inversion checks
+    /// ([`invert_band`](SpectrumPlan::invert_band)).
+    ///
+    /// ```
+    /// use bigbits_fft::limb::{Sign, SpectrumPlan};
+    /// use bigbits_fft::Tuning;
+    ///
+    /// // 2^64 x y - x y = (2^64 - 1) 3 5 = 15 2^64 - 15, for x = 3 and y = 5.
+    /// let plan = SpectrumPlan::new(2, 2 * SpectrumPlan::term_weight(1, 1), &Tuning::default())?;
+    /// let mut store = vec![0u64; 3 * plan.spectrum_len()];
+    /// let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+    /// let (x, y) = (plan.forward(&[3], parts.next().unwrap()), plan.forward(&[5], parts.next().unwrap()));
+    /// let mut sum = plan.zeroed(parts.next().unwrap());
+    /// sum.mul_add_shifted(&x, &y, 64, Sign::Plus);
+    /// sum.mul_add_shifted(&x, &y, 0, Sign::Minus);
+    /// let mut out = [0u64; 2];
+    /// assert_eq!(plan.invert_carried(sum, 0, &mut out)?, 0);
+    /// assert_eq!(out, [15u64.wrapping_neg(), 14]);
+    /// # Ok::<(), bigbits_fft::FftError>(())
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// As [`mul_add`](Self::mul_add)'s.
+    pub fn mul_add_shifted(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>, shift: u64, sign: Sign) {
+        if shift == 0 && sign == Sign::Plus {
+            return self.mul_add(x, y);
+        }
+        self.same(x);
+        self.same(y);
+        assert!(x.deg < 2 && y.deg < 2, "a product of limb spectra is not multiplied again");
+        assert!(self.deg != 1, "products are summed into a zeroed spectrum, not an operand's forward transform");
+        if x.deg == 0 || y.deg == 0 {
+            return;
+        }
+        let plan = self.plan;
+        let (digits, rho) = (shift / 16, (shift % 16) as u32);
+        // The twist wraps at the transform's `N` digits: `d = 2 e + odd` of them, `e` points.
+        let d = (digits % plan.digits as u64) as usize;
+        let (e, odd) = (d / 2, d % 2 == 1);
+        let s = f64::from(1u32 << rho) * if sign == Sign::Plus { 1.0 } else { -1.0 };
+        let s1 = if e % 2 == 1 { -s } else { s };
+        let sqr = core::ptr::eq(x.points.as_ptr(), y.points.as_ptr());
+        let fresh = self.deg == 0;
+        let mut term = self.term(x, y);
+        term.w = term.w.saturating_mul(1 << rho);
+        term.prior &= shift == 0;
+        term.reach = term.reach.saturating_add(usize::try_from(digits).unwrap_or(usize::MAX));
+        let k = if odd { plan.k_odd } else if e != 0 { plan.k_even } else { plan.k };
+        self.account(term, fresh, k);
+        if self.refused() {
+            return;
+        }
+        self.cached = self.cached.or(x.cached);
+        let mut slot = MaybeUninit::uninit();
+        let twists = if e != 0 { Some(RunTwists::init(&mut slot, plan.digits / 2, e, s, plan.tuning.twist_run)) } else { None };
+        // 0: one digit alone; 1: scaled by `s`, exactly; 2: twisted, `s` folded into the twists.
+        let mode = if e != 0 { 2 } else if s != 1.0 { 1 } else { 0 };
+        let (acc, zb) = (&mut *self.points, if sqr { &[][..] } else { &*y.points });
+        on_tables!(plan, self.cached, |tw, rec| {
+            let roots = exact_roots(tw, acc.len());
+            macro_rules! by_mode {
+                ($sqr:literal, $fresh:literal, $odd:literal) => {
+                    match mode {
+                        0 => recombine_shift::<$sqr, $fresh, $odd, false, false>(acc, x.points, zb, rec, &roots, twists, (s, s1)),
+                        1 => recombine_shift::<$sqr, $fresh, $odd, true, false>(acc, x.points, zb, rec, &roots, twists, (s, s1)),
+                        _ => recombine_shift::<$sqr, $fresh, $odd, false, true>(acc, x.points, zb, rec, &roots, twists, (s, s1)),
+                    }
+                };
+            }
+            match (sqr, fresh, odd) {
+                (true, true, true) => by_mode!(true, true, true),
+                (true, true, false) => by_mode!(true, true, false),
+                (true, false, true) => by_mode!(true, false, true),
+                (true, false, false) => by_mode!(true, false, false),
+                (false, true, true) => by_mode!(false, true, true),
+                (false, true, false) => by_mode!(false, true, false),
+                (false, false, true) => by_mode!(false, false, true),
+                (false, false, false) => by_mode!(false, false, false),
+            }
+        });
+    }
+
+    /// `self += sum_j sign_j 2^shift_j x_j y_j` over `terms` of `(x_j, y_j, shift_j, sign_j)`: each
+    /// a [`mul_add_shifted`](Self::mul_add_shifted), in order, with the same result and bound.
+    ///
+    /// # Panics
+    ///
+    /// As [`mul_add`](Self::mul_add)'s, for any term.
+    pub fn mul_add_terms(&mut self, terms: &[(&Spectrum<'_>, &Spectrum<'_>, u64, Sign)]) {
+        for &(x, y, shift, sign) in terms {
+            self.mul_add_shifted(x, y, shift, sign);
+        }
     }
 
     /// `self = self y`: the product of two operands' forward transforms, in place (a zero factor
@@ -828,7 +943,7 @@ impl Spectrum<'_> {
             return;
         }
         let term = self.term(self, y);
-        self.account(term, true);
+        self.account(term, true, self.plan.k);
         if self.refused() {
             return;
         }
@@ -849,7 +964,7 @@ impl Spectrum<'_> {
             return;
         }
         let term = self.term(self, self);
-        self.account(term, true);
+        self.account(term, true, self.plan.k);
         if self.refused() {
             return;
         }
@@ -1123,6 +1238,24 @@ mod tests {
         if r.iter().all(|&w| w == u64::MAX) { vec![0; m] } else { r }
     }
 
+    // `out + carry B^m` modulo `B^m - 1` (`m = out.len()`), reduced: `out + carry`, a negative carry
+    // adding `B^m - 1 + carry`.
+    fn fold_carried(out: Vec<u64>, carry: i64) -> Vec<u64> {
+        let m = out.len();
+        let mut folded = out;
+        folded.push(0);
+        if carry >= 0 {
+            add_into(&mut folded, &[carry as u64]);
+        } else {
+            let mut fix = vec![u64::MAX; m];
+            let (low, borrow) = fix[0].overflowing_sub(carry.unsigned_abs());
+            fix[0] = low;
+            assert!(!borrow);
+            add_into(&mut folded, &fix);
+        }
+        residue(&folded, m)
+    }
+
     // A cyclic square, its signed carry folded end-around, is the square modulo `B^m - 1`.
     #[test]
     fn test_cyclic_squares_fold_to_the_residue() {
@@ -1138,19 +1271,7 @@ mod tests {
                 x.square();
                 let mut out = vec![0u64; m];
                 let carry = plan.invert_carried(x, 0, &mut out).unwrap();
-                // `out + carry B^m = out + carry` modulo `B^m - 1`; a negative carry adds `B^m - 1 + carry`.
-                let mut folded = out;
-                folded.push(0);
-                if carry >= 0 {
-                    add_into(&mut folded, &[carry as u64]);
-                } else {
-                    let mut fix = vec![u64::MAX; m];
-                    let (low, borrow) = fix[0].overflowing_sub(carry.unsigned_abs());
-                    fix[0] = low;
-                    assert!(!borrow);
-                    add_into(&mut folded, &fix);
-                }
-                assert_eq!(residue(&folded, m), residue(&schoolbook(&a, &a), m), "m {m} kind {kind}");
+                assert_eq!(fold_carried(out, carry), residue(&schoolbook(&a, &a), m), "m {m} kind {kind}");
             }
         }
     }
@@ -1371,61 +1492,6 @@ mod tests {
         let _ = plan.zeroed(&mut store);
     }
 
-    // `acc += sign 2^shift x y`, a shifted term through `recombine_shift` on twists read from the
-    // complex spectrum's own (`twist_factors_for_test`): the kernel and its endpoints before the
-    // positional twists and the shifted constants that make it public. Its bound is not a proof: it
-    // counts the term as unshifted (a guaranteed plan's length norms would refuse `2^rho` times it),
-    // so the tests hold every result to an exact oracle.
-    fn mul_add_shifted(acc: &mut Spectrum<'_>, x: &Spectrum<'_>, y: &Spectrum<'_>, shift: u64, sign: Sign) {
-        use crate::product::recombine_shift;
-        use crate::spectrum::twist_factors_for_test;
-        acc.same(x);
-        acc.same(y);
-        assert!(x.deg < 2 && y.deg < 2 && acc.deg != 1);
-        if x.deg == 0 || y.deg == 0 {
-            return;
-        }
-        let n = acc.plan.digits;
-        let d = usize::try_from(shift / 16).unwrap();
-        let rho = (shift % 16) as i32;
-        let (e, odd) = ((d % n) / 2, d % 2 == 1);
-        let s = if sign == Sign::Plus { 1.0 } else { -1.0 } * 2f64.powi(rho);
-        let s1 = if e % 2 == 1 { -s } else { s };
-        let sqr = core::ptr::eq(x.points.as_ptr(), y.points.as_ptr());
-        let fresh = acc.deg == 0;
-        let mut term = acc.term(x, y);
-        (term.prior, term.reach) = (false, term.reach + d);
-        acc.account(term, fresh);
-        assert!(!acc.refused());
-        acc.cached = acc.cached.or(x.cached);
-        let tau = if e != 0 { twist_factors_for_test(n / 2, e, s, 64) } else { vec![] };
-        let mode = if e != 0 { 2 } else if s != 1.0 { 1 } else { 0 };
-        let (plan, points) = (acc.plan, &mut *acc.points);
-        let zb = if sqr { &[][..] } else { &*y.points };
-        on_tables!(plan, acc.cached, |tw, rec| {
-            let roots = exact_roots(tw, points.len());
-            macro_rules! by_mode {
-                ($sqr:literal, $fresh:literal, $odd:literal) => {
-                    match mode {
-                        0 => recombine_shift::<$sqr, $fresh, $odd, false, false>(points, x.points, zb, rec, &roots, &tau, (s, s1)),
-                        1 => recombine_shift::<$sqr, $fresh, $odd, true, false>(points, x.points, zb, rec, &roots, &tau, (s, s1)),
-                        _ => recombine_shift::<$sqr, $fresh, $odd, false, true>(points, x.points, zb, rec, &roots, &tau, (s, s1)),
-                    }
-                };
-            }
-            match (sqr, fresh, odd) {
-                (true, true, true) => by_mode!(true, true, true),
-                (true, true, false) => by_mode!(true, true, false),
-                (true, false, true) => by_mode!(true, false, true),
-                (true, false, false) => by_mode!(true, false, false),
-                (false, true, true) => by_mode!(false, true, true),
-                (false, true, false) => by_mode!(false, true, false),
-                (false, false, true) => by_mode!(false, false, true),
-                (false, false, false) => by_mode!(false, false, false),
-            }
-        });
-    }
-
     // The digit coefficients of `sum_j sign_j 2^shift_j x_j y_j`: linear (as long as `c`), or cyclic
     // modulo `n` digits.
     fn shifted_coefficients(terms: &[(&[u64], &[u64], u64, Sign)], c: &mut [i128], cyclic: bool) {
@@ -1457,10 +1523,24 @@ mod tests {
         (lo, mid, hi)
     }
 
+    // A plan of `len` limbs (cyclic: `m`) that checks every term from its operands' digit norms: the
+    // largest power-of-two budget it plans, which is past the guarantee (a quarter of the most).
+    fn checked_plan(len: usize, cyclic: bool, t: &Tuning) -> SpectrumPlan<'static> {
+        let make = |w: u64| if cyclic { SpectrumPlan::cyclic(len, w, t) } else { SpectrumPlan::new(len, w, t) };
+        let mut w = 1u64;
+        while make(2 * w).is_ok() {
+            w *= 2;
+        }
+        let plan = make(w).unwrap();
+        assert!(!plan.guaranteed(), "{len} limbs (cyclic {cyclic}): a budget of {w} guaranteed");
+        plan
+    }
+
     // Under every backend: shifted, scaled and signed sums of products (squares among them) on
     // linear plans, against the exact digit oracle, through `invert_band` and `invert_carried` at
     // every band start; and on small cyclic plans every digit shift `d < 4 m` (both parities, so
-    // both endpoint fix-ups and every twist) with every `rho`.
+    // both endpoint fix-ups and every twist) with every `rho` and both signs. The plans check their
+    // terms from the operands' digit norms, so small digits leave room for every `2^rho`.
     #[test]
     fn test_shifted_terms_match_an_exact_oracle() {
         use crate::simd::{backends, cap_lanes};
@@ -1489,8 +1569,8 @@ mod tests {
                     .enumerate()
                     .map(|(j, (x, y, sh, sg))| if j % 3 == 1 { (&x[..], &x[..], *sh, *sg) } else { (&x[..], &y[..], *sh, *sg) })
                     .collect();
-                let weight: u64 = terms.iter().map(|(x, y, _, _)| SpectrumPlan::term_weight(x.len(), y.len())).sum();
-                let plan = SpectrumPlan::new(len, weight, &t).unwrap();
+                // Twist runs of 16 points too, so blocks of several runs.
+                let plan = checked_plan(len, false, &if trial % 2 == 0 { t } else { t.with_twist_run(16) });
                 let mut c = vec![0i128; 4 * (len + 2)];
                 shifted_coefficients(&terms, &mut c, false);
                 for from in (0..len).step_by(if RELEASE { 1 } else { 3 }) {
@@ -1503,7 +1583,7 @@ mod tests {
                             .map(|(x, y, _, _)| (plan.forward(x, parts.next().unwrap()), plan.forward(y, parts.next().unwrap())))
                             .collect();
                         for (j, ((x, y), &(_, _, shift, sign))) in spectra.iter().zip(&terms).enumerate() {
-                            mul_add_shifted(&mut acc, x, if j % 3 == 1 { x } else { y }, shift, sign);
+                            acc.mul_add_shifted(x, if j % 3 == 1 { x } else { y }, shift, sign);
                         }
                         let what = format!("{name}: trial {trial} ({len} limbs), band {from} + {l}");
                         if l + from <= len {
@@ -1518,28 +1598,32 @@ mod tests {
                     }
                 }
             }
-            // Cyclic plans: every digit shift and every `rho`, on one square and one product.
-            for m in [1, 2, 3, 5, 6, 9, 12] {
-                let plan = SpectrumPlan::cyclic(m, 2 * SpectrumPlan::term_weight(m, m), &t).unwrap();
+            // Cyclic plans: every digit shift, every `rho` and both signs, on one square and one product;
+            // past 12 limbs, on twist runs of 16 points (blocks of 2 and 3 runs), every `rho` at 16
+            // digits apart and three at the others. Debug builds take three `rho` and one sign each.
+            let rhos = |rho: &u64, sign: Sign| RELEASE || ([0, 1, 15].contains(rho) && (sign == Sign::Plus) == rho.is_multiple_of(2));
+            for m in if RELEASE { &[1, 2, 3, 5, 6, 9, 12, 32, 96][..] } else { &[1, 2, 3, 5, 6, 9, 12, 32][..] } {
+                let m = *m;
+                let plan = checked_plan(m, true, &if m < 32 { t } else { t.with_twist_run(16) });
                 let n = plan.transform_len();
                 let (a, b) = (operand(&mut rng, m, 3), operand(&mut rng, m, 3));
-                for d in 0..n as u64 {
-                    for rho in [0, 1, 7, 15].into_iter().chain([rng.gen_range(0..16)]) {
-                        let sign = if (d + rho) % 3 == 0 { Sign::Minus } else { Sign::Plus };
-                        let (sh1, sh2) = (16 * d + rho, 16 * (n as u64 - d) + 3 * d + rng.gen_range(0..16));
-                        let terms = [(&a[..], &a[..], sh1, sign), (&a[..], &b[..], sh2, Sign::Plus)];
-                        let mut c = vec![0i128; n];
-                        shifted_coefficients(&terms, &mut c, true);
-                        let mut store = vec![0u64; 3 * plan.spectrum_len()];
-                        let mut parts = store.chunks_exact_mut(plan.spectrum_len());
-                        let mut acc = plan.zeroed(parts.next().unwrap());
-                        let (x, y) = (plan.forward(&a, parts.next().unwrap()), plan.forward(&b, parts.next().unwrap()));
-                        mul_add_shifted(&mut acc, &x, &x, sh1, sign);
-                        mul_add_shifted(&mut acc, &x, &y, sh2, Sign::Plus);
-                        let (mut lo, mut mid, mut hi) = (vec![0; m], vec![0; m], vec![0; m]);
-                        plan.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
-                        assert_eq!((lo, mid, hi), band_columns(&c, 0, m), "{name}: m {m}, d {d}, rho {rho}");
+                for (d, rho, sign) in (0..n as u64).flat_map(|d| (0..16).flat_map(move |rho| [(d, rho, Sign::Plus), (d, rho, Sign::Minus)])) {
+                    if !rhos(&rho, sign) || m >= 32 && d % 16 != 0 && ![0, 9, 15].contains(&rho) {
+                        continue;
                     }
+                    let (sh1, sh2) = (16 * d + rho, 16 * (n as u64 - d) + 3 * d + rng.gen_range(0..16));
+                    let terms = [(&a[..], &a[..], sh1, sign), (&a[..], &b[..], sh2, Sign::Plus)];
+                    let mut c = vec![0i128; n];
+                    shifted_coefficients(&terms, &mut c, true);
+                    let mut store = vec![0u64; 3 * plan.spectrum_len()];
+                    let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+                    let mut acc = plan.zeroed(parts.next().unwrap());
+                    let (x, y) = (plan.forward(&a, parts.next().unwrap()), plan.forward(&b, parts.next().unwrap()));
+                    acc.mul_add_shifted(&x, &x, sh1, sign);
+                    acc.mul_add_shifted(&x, &y, sh2, Sign::Plus);
+                    let (mut lo, mut mid, mut hi) = (vec![0; m], vec![0; m], vec![0; m]);
+                    plan.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
+                    assert_eq!((lo, mid, hi), band_columns(&c, 0, m), "{name}: m {m}, d {d}, rho {rho}, {sign:?}");
                 }
             }
         }
@@ -1571,7 +1655,7 @@ mod tests {
                 let (x, y) = (plan.forward(a, parts.next().unwrap()), plan.forward(b, parts.next().unwrap()));
                 for (j, &(_, _, shift, sign)) in terms.iter().enumerate() {
                     let (p, q) = [(&x, &y), (&x, &x), (&y, &x)][j];
-                    mul_add_shifted(&mut acc, p, q, shift, sign);
+                    acc.mul_add_shifted(p, q, shift, sign);
                 }
                 acc
             }
@@ -1607,11 +1691,15 @@ mod tests {
         let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
         let mut sum = plan.zeroed(&mut *accs);
         sum.mul_add(&sx, &sy);
-        mul_add_shifted(&mut sum, &sy, &sy, 64, Sign::Minus);
+        sum.mul_add_shifted(&sy, &sy, 64, Sign::Minus);
         let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
         plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
         assert_eq!((lo, mid, hi), ([15, (-20i64) as u64], [0, u64::MAX], [0, u64::MAX]));
-        // `mul_add_terms`'s: `(lo, mid, hi)[0] = (15, 0, 0)`, `[1] = (-20, MAX, MAX)`.
+        // `mul_add_terms`'s, the same sum: `(lo, mid, hi)[0] = (15, 0, 0)`, `[1] = (-20, MAX, MAX)`.
+        let mut sum = plan.zeroed(&mut *accs);
+        sum.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sy, &sy, 64, Sign::Minus)]);
+        let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+        plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
         assert_eq!((lo[0], mid[0], hi[0]), (15, 0, 0));
         assert_eq!((lo[1], mid[1], hi[1]), (20u64.wrapping_neg(), u64::MAX, u64::MAX));
         // The device doctest's `x y`: limbs 15 and 5.
@@ -1642,16 +1730,19 @@ mod tests {
         let t = Tuning::default();
         let mut rng = StdRng::seed_from_u64(61);
         for m in [1, 3, 5, 12, 27, 45, 96] {
-            let plan = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
+            let guaranteed = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
+            let checked = checked_plan(m, true, &t);
             for i in 0..6 {
                 let a = operand(&mut rng, m, if i % 2 == 0 { 3 } else { 0 });
-                // Full digits only where `2^rho` leaves room to prove them.
+                // Full digits on the guaranteed plan, which bounds them by their length, without a
+                // `2^rho`; small digits, with any, where their norms leave room for it.
                 let shift = rng.gen_range(0..2 * 64 * m as u64) & if i % 2 == 0 { !0 } else { !15 };
+                let plan = if i % 2 == 0 { &checked } else { &guaranteed };
                 let mut store = vec![0u64; 2 * plan.spectrum_len()];
                 let (xs, accs) = store.split_at_mut(plan.spectrum_len());
                 let x = plan.forward(&a, xs);
                 let mut acc = plan.zeroed(accs);
-                mul_add_shifted(&mut acc, &x, &x, shift, Sign::Plus);
+                acc.mul_add_shifted(&x, &x, shift, Sign::Plus);
                 let (mut lo, mut mid, mut hi) = (vec![0; m], vec![0; m], vec![0; m]);
                 plan.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
                 // `sum_j (lo + mid B + hi B^2) B^j`, the top entry signed: fold it modulo `B^m - 1`.
@@ -1758,6 +1849,196 @@ mod tests {
         says(carried(3, false, 0, 4), "a term reaches digit 17");
         // Cyclic plans wrap by design: no reach to check.
         assert_eq!(band(3, true, 0, [3; 3]), None);
+    }
+
+    // `RunTwists`, read by position in order and out of it (each run refilled or kept), has
+    // `twist_factors_for_test`'s bits at every point: every backend, odd part and run length, shifts
+    // of none, one point, the last and others, scales of both signs.
+    #[test]
+    fn test_run_twists_match_the_twist_table() {
+        use crate::simd::{backends, cap_lanes};
+        use crate::spectrum::{run_twist_test, twist_factors_for_test, RunTwists};
+        use rand::seq::SliceRandom;
+        let mut rng = StdRng::seed_from_u64(79);
+        let bits = |c: Complex| (c.re.to_bits(), c.im.to_bits());
+        for (cap, name) in backends() {
+            cap_lanes(cap);
+            for &odd in &FFT_ODD_PARTS {
+                for twos in if RELEASE { &[1, 2, 3, 5, 7, 11][..] } else { &[1, 2, 5, 6][..] } {
+                    let m = odd << twos;
+                    for run in [16, 64, 256, 1024] {
+                        for (d, s) in [(0, 1.0), (1, -1.0), (m - 1, 8.0), (m / 2, 2.0), (rng.gen_range(0..m), -32_768.0)] {
+                            let want = twist_factors_for_test(m, d, s, run);
+                            let mut slot = MaybeUninit::uninit();
+                            let twists = RunTwists::init(&mut slot, m, d, s, run);
+                            let mut order: Vec<usize> = (0..m).collect();
+                            for pass in 0..2 {
+                                for &p in &order {
+                                    let got = run_twist_test(twists, p);
+                                    assert_eq!(bits(got), bits(want[p]), "{name}: m {m}, run {run}, d {d}, s {s}, at {p} (pass {pass})");
+                                }
+                                order.shuffle(&mut rng);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+
+    // What a spectrum's terms have made of it, its bound included (its points unless refused).
+    #[allow(clippy::type_complexity)]
+    fn state(s: &Spectrum<'_>) -> (Option<Vec<(u64, u64)>>, u8, usize, u128, u128, bool, (usize, usize, u128)) {
+        let points = (s.deg == 2 && !s.refused()).then(|| s.points.iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect());
+        (points, s.deg, s.reach, s.s, s.pi, s.prior, s.heavy)
+    }
+
+    // `mul_add_terms` is the `mul_add_shifted`s in turn, bit for bit and bound for bound, for 1 to 32
+    // terms (squares, every shift and sign among them), on linear and cyclic plans, guaranteed (full
+    // digits, small `rho`) or checked (small digits, every `rho`); its sum is the exact oracle's.
+    #[test]
+    fn test_mul_add_terms_is_sequential() {
+        let t = Tuning::default();
+        let mut rng = StdRng::seed_from_u64(83);
+        for count in 1..=32usize {
+            let (cyclic, checked) = (count % 3 == 0, count % 2 == 0);
+            let len = if cyclic { SpectrumPlan::cyclic_len(rng.gen_range(1..40)).unwrap() } else { rng.gen_range(2..40) };
+            let plan = if checked {
+                checked_plan(len, cyclic, &t.with_twist_run(16))
+            } else {
+                let w = 8 * count as u64 * SpectrumPlan::term_weight(len, len);
+                if cyclic { SpectrumPlan::cyclic(len, w, &t) } else { SpectrumPlan::new(len, w, &t) }.unwrap()
+            };
+            let ops: Vec<(Vec<u64>, Vec<u64>, u64, Sign)> = (0..count)
+                .map(|j| {
+                    let (la, lb) = if cyclic {
+                        (rng.gen_range(1..=len), rng.gen_range(1..=len))
+                    } else {
+                        let la = rng.gen_range(1..=len.div_ceil(2));
+                        (la, if j % 4 == 1 { la } else { rng.gen_range(1..=len + 1 - la) })
+                    };
+                    let room = if cyclic { 128 * len as u64 } else { 64 * (len + 1 - la - lb.max(if j % 4 == 1 { la } else { 0 })) as u64 };
+                    let shift = rng.gen_range(0..=room) & if checked { !0 } else { !12 };
+                    let sign = if rng.gen() { Sign::Plus } else { Sign::Minus };
+                    let kind = if checked { 3 } else { j % 3 };
+                    (operand(&mut rng, la, kind), operand(&mut rng, lb, kind), shift, sign)
+                })
+                .collect();
+            let mut store = vec![0u64; (2 * count + 2) * plan.spectrum_len()];
+            let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+            let (mut one, mut all) = (plan.zeroed(parts.next().unwrap()), plan.zeroed(parts.next().unwrap()));
+            let spectra: Vec<(Spectrum<'_>, Spectrum<'_>)> =
+                ops.iter().map(|(x, y, _, _)| (plan.forward(x, parts.next().unwrap()), plan.forward(y, parts.next().unwrap()))).collect();
+            let terms: Vec<(&Spectrum<'_>, &Spectrum<'_>, u64, Sign)> = spectra
+                .iter()
+                .zip(&ops)
+                .enumerate()
+                .map(|(j, ((x, y), &(_, _, shift, sign)))| (x, if j % 4 == 1 { x } else { y }, shift, sign))
+                .collect();
+            for &(x, y, shift, sign) in &terms {
+                one.mul_add_shifted(x, y, shift, sign);
+            }
+            all.mul_add_terms(&terms);
+            let what = format!("{count} terms on {len} limbs (cyclic {cyclic}, checked {checked})");
+            assert!(state(&one) == state(&all), "{what}: mul_add_terms differs from its terms in turn");
+            assert_eq!(one.error_bound().to_bits(), all.error_bound().to_bits());
+            let digits: Vec<(&[u64], &[u64], u64, Sign)> = ops
+                .iter()
+                .enumerate()
+                .map(|(j, (x, y, sh, sg))| (&x[..], if j % 4 == 1 { &x[..] } else { &y[..] }, *sh, *sg))
+                .collect();
+            let mut c = vec![0i128; if cyclic { plan.transform_len() } else { 4 * (len + 2) }];
+            shifted_coefficients(&digits, &mut c, cyclic);
+            let l = if cyclic { len } else { len + 1 };
+            let (mut a, mut b) = (vec![0u64; l], vec![0u64; l]);
+            let (got_one, got_all) = (plan.invert_carried(one, 0, &mut a), plan.invert_carried(all, 0, &mut b));
+            assert_eq!(got_one.clone().map(|carry| (a.clone(), carry)), got_all.map(|carry| (b, carry)), "{what}");
+            if let Ok(carry) = got_one {
+                assert_eq!((a, carry), carried_band(&c, 0, l), "{what}: the oracle");
+            } else {
+                assert!(!checked, "{what}: a checked plan's small digits unproven");
+            }
+        }
+    }
+
+    // `v 2^bits` modulo `B^m - 1` (`m = v.len()`, `v` reduced): a rotation of its bits.
+    fn rotl(v: &[u64], bits: u64) -> Vec<u64> {
+        let m = v.len();
+        let (q, r) = ((bits / 64) as usize % m, (bits % 64) as u32);
+        let mut out = vec![0u64; m];
+        for (i, &l) in v.iter().enumerate() {
+            out[(i + q) % m] |= l << r;
+            if r != 0 {
+                out[(i + q + 1) % m] |= l >> (64 - r);
+            }
+        }
+        out
+    }
+
+    // On a guaranteed plan, which bounds operands by their lengths, a shifted term's `2^rho` weighs
+    // on its bound: full digits shifted by whole digits are exact, by `rho = 15` refused before any
+    // transform. At the guarantee's edge (`m = 4096`) and in the checked range (`m = 14,336`), squares
+    // shifted by whole digits, twisted or odd, have bounds `K` of their kernels' constants larger than
+    // the unshifted one's, and every one proven is the residue's.
+    #[test]
+    fn test_shifted_terms_on_guaranteed_plans() {
+        let t = Tuning::default();
+        let mut rng = StdRng::seed_from_u64(89);
+        let m = 12;
+        let plan = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
+        assert!(plan.guaranteed());
+        let a = vec![HIGH; m];
+        let square = residue(&schoolbook(&a, &a), m);
+        let mut store = vec![0u64; 2 * plan.spectrum_len()];
+        for (shift, ok) in [(16 * 5, true), (16 * 5 + 1, true), (16 * 5 + 15, false)] {
+            let (xs, accs) = store.split_at_mut(plan.spectrum_len());
+            let x = plan.forward(&a, xs);
+            let mut acc = plan.zeroed(accs);
+            acc.mul_add_shifted(&x, &x, shift, Sign::Plus);
+            assert_eq!(acc.error_bound().is_finite(), ok, "shift {shift}");
+            let mut out = vec![u64::MAX; m];
+            match plan.invert_carried(acc, 0, &mut out) {
+                Ok(carry) => assert!(ok && fold_carried(out, carry) == rotl(&square, shift), "shift {shift}"),
+                Err(e) => {
+                    assert!(!ok && e == FftError::Unproven { len_a: m, len_b: m }, "shift {shift}: {e:?}");
+                    assert!(out.iter().all(|&w| w == u64::MAX), "an early refusal wrote the band");
+                }
+            }
+        }
+        for m in if RELEASE { &[4096, 14_336][..] } else { &[4096][..] } {
+            let m = *m;
+            let plan = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
+            assert_eq!(plan.guaranteed(), m == 4096);
+            let a = random_limbs(&mut rng, m);
+            let square = residue(&schoolbook(&a, &a), m);
+            let mut store = vec![0u64; 2 * plan.spectrum_len()];
+            let mut plain = 0.0;
+            let mut proven = 0;
+            for (digits, k) in [(0u64, plan.k), (14, plan.k_even), (1, plan.k_odd), (4 * m as u64 - 1, plan.k_odd), (2 * m as u64 + 6, plan.k_even)] {
+                let (xs, accs) = store.split_at_mut(plan.spectrum_len());
+                let x = plan.forward(&a, xs);
+                let mut acc = plan.zeroed(accs);
+                acc.mul_add_shifted(&x, &x, 16 * digits, Sign::Plus);
+                let bound = acc.error_bound();
+                if digits == 0 {
+                    plain = bound;
+                } else {
+                    let want = plain * k as f64 / plan.k as f64;
+                    assert!(bound > plain && (bound - want).abs() < 1e-9 * want, "m {m}, {digits} digits: {bound} for {want}");
+                }
+                assert!(bound < 1.0, "m {m}, {digits} digits: {bound}");
+                let mut out = vec![0u64; m];
+                match plan.invert_carried(acc, 0, &mut out) {
+                    Ok(carry) => {
+                        assert_eq!(fold_carried(out, carry), rotl(&square, 16 * digits), "m {m}, {digits} digits");
+                        proven += 1;
+                    }
+                    Err(e) => assert!(bound >= 0.5 && e == FftError::Unproven { len_a: m, len_b: m }, "m {m}, {digits} digits: {e:?}"),
+                }
+            }
+            assert!(proven >= 1, "m {m}: nothing proven");
+        }
     }
 
     #[test]

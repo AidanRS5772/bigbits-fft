@@ -17,7 +17,7 @@ use crate::size::{
     fft_table_points, find_product_digits, next_part_size, product_scratch_words, product_table_words, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
-use crate::spectrum::twist_factors_for_test;
+use crate::spectrum::{twist_factors_for_test, RunTwists};
 use crate::tests::{boundary, conv_by, schoolbook, test_sizes};
 use crate::transform::{
     bfly3_core, bfly4_core, bfly5_core, bfly7_core, core_2, frequency, pow2_zp_cutoff, transform_with_tables,
@@ -2000,8 +2000,9 @@ fn test_accumulating_recombination_is_one_add() {
 
 // The shifted recombination's scale on every backend: by `s = ±2^rho` alone (`SCALED`) it is the
 // unshifted recombination times `s` bit for bit, endpoints included (an exact scale), and a twist
-// of `s` at every point (`TWIST`, `cmul` by `(s, 0)`) is that again; accumulating, each component
-// is one IEEE add of it. Its odd-digit swap and twists are held to an exact oracle in `limb.rs`.
+// of `s` at every point (`TWIST` on the run twists of no shift, `cmul` by `(s, 0)`) is that again;
+// accumulating, each component is one IEEE add of it. Its odd-digit swap and twists are held to an
+// exact oracle in `limb.rs`.
 #[test]
 fn test_shifted_recombination_scales_exactly() {
     use crate::product::{recombine_acc, recombine_shift};
@@ -2016,25 +2017,97 @@ fn test_shifted_recombination_scales_exactly() {
         let (za, zb, acc) = (points(&mut rng), points(&mut rng), points(&mut rng));
         let bits = |z: &[Complex]| z.iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect::<Vec<_>>();
         let s = if m % 3 == 0 { -8.0 } else { 32_768.0 };
-        let tau = vec![Complex::new(s, 0.0); m];
         each_backend(|_, on| {
+            let mut slot = core::mem::MaybeUninit::uninit();
+            let tau = RunTwists::init(&mut slot, m, 0, s, 16 << (m % 4));
             let mut plain = acc.clone();
             recombine_acc::<false, true>(&mut plain, &za, &zb, lent.recombine, &roots);
             let want: Vec<Complex> = plain.iter().map(|p| Complex::new(p.re * s, p.im * s)).collect();
             let summed: Vec<Complex> = acc.iter().zip(&want).map(|(a, t)| Complex::new(a.re + t.re, a.im + t.im)).collect();
             let (mut scaled, mut twisted) = (acc.clone(), acc.clone());
-            recombine_shift::<false, true, false, true, false>(&mut scaled, &za, &zb, lent.recombine, &roots, &[], (s, s));
-            recombine_shift::<false, true, false, false, true>(&mut twisted, &za, &zb, lent.recombine, &roots, &tau, (s, s));
+            recombine_shift::<false, true, false, true, false>(&mut scaled, &za, &zb, lent.recombine, &roots, None, (s, s));
+            recombine_shift::<false, true, false, false, true>(&mut twisted, &za, &zb, lent.recombine, &roots, Some(&mut *tau), (s, s));
             assert!(bits(&scaled) == bits(&want), "m={m} ({on}): a scaled recombination is not the scale of it");
             assert!(bits(&twisted) == bits(&want), "m={m} ({on}): a twist by the scale is not the scale");
             let mut added = acc.clone();
-            recombine_shift::<false, false, false, true, false>(&mut added, &za, &zb, lent.recombine, &roots, &[], (s, s));
+            recombine_shift::<false, false, false, true, false>(&mut added, &za, &zb, lent.recombine, &roots, None, (s, s));
             assert!(bits(&added) == bits(&summed), "m={m} ({on}): a scaled accumulation is not one add");
             let (mut sq, mut sq_scaled) = (acc.clone(), acc.clone());
             recombine_acc::<true, true>(&mut sq, &za, &[], lent.recombine, &roots);
-            recombine_shift::<true, true, false, false, true>(&mut sq_scaled, &za, &[], lent.recombine, &roots, &tau, (s, s));
+            recombine_shift::<true, true, false, false, true>(&mut sq_scaled, &za, &[], lent.recombine, &roots, Some(tau), (s, s));
             let want: Vec<Complex> = sq.iter().map(|p| Complex::new(p.re * s, p.im * s)).collect();
             assert!(bits(&sq_scaled) == bits(&want), "m={m} ({on}): a twisted square by the scale is not the scale");
         });
     }
+}
+
+// An output half's rounding error (its two components' 2-norm) in units of `u` relative to the 2-norm
+// of the inputs it is linear in, from its `Tracked` sources grouped by depth as the cores' are
+// (`core_constants`), or as one group, whichever is less.
+fn half_rounding(out: Tc) -> f64 {
+    let sources = SOURCES.with(|s| s.borrow().clone());
+    let used: Vec<usize> = (0..sources.len()).filter(|&o| out.0.err[o] != 0.0 || out.1.err[o] != 0.0).collect();
+    let group = |members: &[usize]| -> f64 {
+        if members.is_empty() {
+            return 0.0;
+        }
+        let gt: Vec<Vec<f64>> = members.iter().map(|&o| vec![out.0.err[o], out.1.err[o]]).collect();
+        let rows: Vec<Vec<f64>> = members.iter().map(|&o| sources[o].lin.to_vec()).collect();
+        let e2 = members.iter().map(|&o| sources[o].e2 * sources[o].e2).sum::<f64>().sqrt();
+        spectral_upper(&gt) * (spectral_upper(&rows) + e2 * SLACK) * SLACK
+    };
+    let max_depth = used.iter().map(|&o| sources[o].depth).max().unwrap_or(0);
+    let by_depth: f64 =
+        (0..=max_depth).map(|d| group(&used.iter().copied().filter(|&o| sources[o].depth == d).collect::<Vec<_>>())).sum();
+    by_depth.min(group(&used)) * SLACK
+}
+
+// `LIMB_MU_EVEN` and `LIMB_MU_ODD` (`bound.rs`, "Limb spectra"), derived on `shift_halves` itself
+// (`Tracked`): each output half's rounding relative to the half it comes from, at roots all around
+// the circle, plus the error of each root it is multiplied by (`BETA_W`: the twist, and an odd
+// digit's pair root `w~`). A scale `±2^rho` alone rounds nothing.
+#[test]
+fn test_limb_shift_constants_cover_derivation() {
+    use crate::bound::{LIMB_MU_EVEN, LIMB_MU_ODD};
+    use crate::product::shift_halves;
+    let bw = BETA_W as f64 / 65_536.0;
+    let input = |i: usize| {
+        let mut v = Tracked::ZERO;
+        v.lin[i] = Dd::ONE;
+        v
+    };
+    let root = |turn: f64| {
+        let (sin, cos) = (turn * core::f64::consts::TAU).sin_cos();
+        (Tracked::splat(cos), Tracked::splat(sin))
+    };
+    let (mut even, mut odd) = (0.0f64, 0.0f64);
+    let steps = if RELEASE { 48 } else { 16 };
+    let turns: Vec<f64> = (0..steps).map(|i| i as f64 / steps as f64).chain([0.125 + 1e-3, 0.3711, 0.6180]).collect();
+    for &tw in &turns {
+        for &ww in &turns {
+            let halves = ((input(0), input(1)), (input(2), input(3)));
+            let one = Tracked::splat(1.0);
+            SOURCES.with(|s| s.borrow_mut().clear());
+            let (ec, oc) = shift_halves::<Tracked, false, false, true>(halves, root(ww), root(tw), one);
+            even = even.max(half_rounding(ec) + bw).max(half_rounding(oc) + bw);
+            SOURCES.with(|s| s.borrow_mut().clear());
+            let (ec, oc) = shift_halves::<Tracked, true, false, true>(halves, root(ww), root(tw), one);
+            odd = odd.max(half_rounding(ec) + 2.0 * bw).max(half_rounding(oc) + bw);
+            SOURCES.with(|s| s.borrow_mut().clear());
+            let (ec, oc) = shift_halves::<Tracked, true, false, false>(halves, root(ww), root(tw), one);
+            assert_eq!(half_rounding(oc), 0.0, "an odd digit's moved half rounds");
+            odd = odd.max(half_rounding(ec) + bw);
+        }
+    }
+    // A scale alone, of either sign, is exact.
+    SOURCES.with(|s| s.borrow_mut().clear());
+    let halves = ((input(0), input(1)), (input(2), input(3)));
+    let _ = shift_halves::<Tracked, false, true, false>(halves, root(0.1), root(0.2), Tracked::splat(-32_768.0));
+    assert!(SOURCES.with(|s| s.borrow().is_empty()), "a scale rounds");
+    for (name, committed, need) in [("LIMB_MU_EVEN", LIMB_MU_EVEN, even), ("LIMB_MU_ODD", LIMB_MU_ODD, odd)] {
+        let got = (committed - MU) as f64 / 65_536.0;
+        assert!(got >= need, "{name}: {got}u past MU below its derivation {need}u");
+        assert!(got < need + 1e-3, "{name}: {got}u past MU loose against {need}u");
+    }
+    println!("limb shift constants: even {even:.6}u, odd {odd:.6}u past MU");
 }

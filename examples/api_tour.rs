@@ -353,7 +353,38 @@ fn limb_spectra() -> Result<(), FftError> {
         assert!(mid[..n - 1].iter().chain(&hi[..n - 1]).all(|&l| l == 0));
         assert_eq!((lo[n - 1], mid[n - 1], hi[n - 1]), (want[len - 1], want[len], 0));
     }
-    println!("limb: a b + c d in one carried inversion; a square modulo B^{m} - 1; ntt-style columns");
+
+    // Shifted, signed terms: `2^(64 * 5 + 16) a b - 4 c d` (`mul_add_terms`, or a `mul_add_shifted`
+    // each). A shift of `16 j + rho` bits moves a term by `j` digits and scales it by `2^rho`, which
+    // the budget weighs: `term_weight * 2^rho`.
+    let (a, b, c, d) = (limbs(60, 21), limbs(50, 22), limbs(40, 23), limbs(30, 24));
+    let len = a.len() + b.len() + 6;
+    let terms = limb::SpectrumPlan::term_weight(a.len(), b.len()) + 4 * limb::SpectrumPlan::term_weight(c.len(), d.len());
+    let plan = limb::SpectrumPlan::new(len, terms, &t)?;
+    let w = plan.spectrum_len();
+    let mut parts = store[..5 * w].chunks_exact_mut(w);
+    let mut next = || parts.next().unwrap();
+    let (sa, sb) = (plan.forward(&a, next()), plan.forward(&b, next()));
+    let (sc, sd) = (plan.forward(&c, next()), plan.forward(&d, next()));
+    let mut sum = plan.zeroed(next());
+    sum.mul_add_terms(&[(&sa, &sb, 64 * 5 + 16, limb::Sign::Plus), (&sc, &sd, 2, limb::Sign::Minus)]);
+    let mut out = vec![0u64; len + 1];
+    assert_eq!(plan.invert_carried(sum, 0, &mut out)?, 0);
+    // `a b` moved up 5 limbs and 16 bits, less `c d` moved up 2 bits.
+    let (ab, cd) = (schoolbook(&a, &b), schoolbook(&c, &d));
+    let mut want = vec![0u64; len + 1];
+    for (i, &l) in ab.iter().enumerate() {
+        want[i + 5] |= l << 16;
+        want[i + 6] |= l >> 48;
+    }
+    let mut borrow = 0i128;
+    for (i, wv) in want.iter_mut().enumerate() {
+        let low = cd.get(i).map_or(0, |&l| l << 2) | i.checked_sub(1).and_then(|j| cd.get(j)).map_or(0, |&l| l >> 62);
+        let s = *wv as i128 - low as i128 + borrow;
+        (*wv, borrow) = (s as u64, s >> 64);
+    }
+    assert_eq!((out, borrow), (want, 0));
+    println!("limb: a b + c d in one carried inversion; a square modulo B^{m} - 1; ntt-style columns; shifted terms");
     Ok(())
 }
 
