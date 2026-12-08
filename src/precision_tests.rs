@@ -2069,7 +2069,11 @@ fn half_rounding(out: Tc) -> f64 {
 // is multiplied by (`BETA_W`: the twist, and an odd digit's pair root `w~`). Each half is checked to
 // be the exact shift of the halves (`(w O, E)`, then `tau` or `s`), a scale (of either sign) to round
 // nothing, and the endpoints (`shift_endpoints`, every combination) to be exact permutations, signs
-// and scales.
+// and scales. The constants are analytic (`bound.rs`: first-order sums of `BETA_W` and `GAMMA`, one
+// unit more each for the second-order terms) and rest on `GAMMA`, a `cmul`'s bound by any unit root,
+// not on this grid's maximum: the grid only confirms them. It holds the octant angles (`|re| = |im|`,
+// a multiple of 8 steps); a finer grid of 232 steps offset from them derives the same 6.242705u and
+// 12.485410u, so the maximum seen is not an artifact of where it samples.
 #[test]
 fn test_limb_shift_constants_cover_derivation() {
     use crate::bound::{LIMB_MU_EVEN, LIMB_MU_ODD};
@@ -2180,7 +2184,10 @@ fn test_limb_shift_constants_cover_derivation() {
 // double-double reference, as `test_recombination_stays_within_mu` holds the plain one: every flag
 // combination (one digit, twists, scales of both signs, squares) and its endpoints, on every backend,
 // within `8 mu |s| |Za| |Zb|` summed over the points, `mu` the kernel's constant (`MU`, `LIMB_MU_EVEN`
-// or `LIMB_MU_ODD`).
+// or `LIMB_MU_ODD`). What that argument rests on is held too, output by output: each output `4 Zc_k`
+// within `|s| x^T (M + eps J) y` (`bound.rs`, `MU` and "Limb spectra"), `M` the recombination's
+// matrix (mul or sqr), `x = (|ea|, |oa|)` and `y = (|eb|, |ob|)` the operands' halves at the pair,
+// `eps` the shift's share of the kernel's constant and `J` all ones.
 #[test]
 fn test_shifted_recombination_stays_within_limb_mu() {
     use crate::bound::{LIMB_MU_EVEN, LIMB_MU_ODD};
@@ -2188,7 +2195,12 @@ fn test_shifted_recombination_stays_within_limb_mu() {
     let t = Tuning::default();
     let mut rng = StdRng::seed_from_u64(97);
     let mut worst = [0.0f64; 3];
+    let mut worst_point = 0.0f64;
     let scale = |a: DdC, s: f64| DdC { re: Dd { hi: a.re.hi * s, lo: a.re.lo * s }, im: Dd { hi: a.im.hi * s, lo: a.im.lo * s } };
+    let (r2, r5, bw) = (2f64.sqrt(), 5f64.sqrt(), BETA_W as f64 / 65_536.0);
+    let m_mul = [[2.0 * r2 + 5.0, 2.0 * r2 + 5.0], [4.0 * r2 + 2.0, 6.0 * r2 + 2.0 + bw]];
+    let m_sqr = [[r5 + 5.0, 3.0 * r2 + 2.0], [3.0 * r2 + 2.0, r5 + 4.0 * r2 + 2.0 + bw]];
+    let abs = |z: DdC| z.re.hi.hypot(z.im.hi);
     for m in test_sizes(if RELEASE { 1 << 13 } else { 1 << 8 }, 1) {
         let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
         let lent = ProductLent::build(2 * m, &mut words);
@@ -2209,17 +2221,20 @@ fn test_shifted_recombination_stays_within_limb_mu() {
                 let mut nat_b: Vec<DdC> = zb.iter().map(|&z| ddc(z)).collect();
                 fft_natural_order(&mut nat_a, &t);
                 fft_natural_order(&mut nat_b, &t);
-                // The product's halves `(4 E_k, 4 O_k)` at every natural `k`.
-                let halves: Vec<(DdC, DdC)> = (0..m)
+                // The product's halves `(4 E_k, 4 O_k)` at every natural `k`, and the operands'
+                // `x_k = (|ea|, |oa|)`, `y_k = (|eb|, |ob|)`.
+                let (halves, xy): (Vec<(DdC, DdC)>, Vec<_>) = (0..m)
                     .map(|k| {
                         let mk = (m - k) % m;
                         let (ea, da) = (dc_add(nat_a[k], dc_conj(nat_a[mk])), dc_sub(nat_a[k], dc_conj(nat_a[mk])));
                         let (eb, db) = (dc_add(nat_b[k], dc_conj(nat_b[mk])), dc_sub(nat_b[k], dc_conj(nat_b[mk])));
                         let oa = DdC { re: da.im, im: da.re.neg() };
                         let ob = DdC { re: db.im, im: db.re.neg() };
-                        (dc_add(ea.mul(eb), oa.mul(ob).mul(root_dd(k, m))), dc_add(ea.mul(ob), oa.mul(eb)))
+                        let h = (dc_add(ea.mul(eb), oa.mul(ob).mul(root_dd(k, m))), dc_add(ea.mul(ob), oa.mul(eb)));
+                        (h, ([abs(ea), abs(oa)], [abs(eb), abs(ob)]))
                     })
-                    .collect();
+                    .unzip();
+                let mat = if sqr { m_sqr } else { m_mul };
                 let norm = |z: &[Complex]| z.iter().map(|c| c.re * c.re + c.im * c.im).sum::<f64>().sqrt();
                 let digits = [0, 0, 1, 2, 3, 2 * m - 1, m, m + 1, 2 * rng.gen_range(1..m), 2 * rng.gen_range(1..m) + 1];
                 for (i, &d) in digits.iter().enumerate() {
@@ -2239,6 +2254,16 @@ fn test_shifted_recombination_stays_within_limb_mu() {
                     fft_transform_order(&mut want, &t);
                     let (which, mu) = if odd { (2, LIMB_MU_ODD) } else if e != 0 { (1, LIMB_MU_EVEN) } else { (0, MU) };
                     let allowed = 8.0 * (mu as f64 / 65_536.0 * U) * s.abs() * norm(&za) * norm(&zb);
+                    // Each output's own bound `|s| x^T (M + eps J) y u`, in the transform's order.
+                    let eps = (mu - MU) as f64 / 65_536.0;
+                    let mut per_point: Vec<f64> = xy
+                        .iter()
+                        .map(|(x, y)| {
+                            let form = (0..2).map(|i| (0..2).map(|j| x[i] * (mat[i][j] + eps) * y[j]).sum::<f64>()).sum::<f64>();
+                            form * U * s.abs() * (1.0 + 1e-9)
+                        })
+                        .collect();
+                    fft_transform_order(&mut per_point, &t);
                     each_backend(|_, on| {
                         let mut got = vec![Complex::new(f64::NAN, f64::NAN); m];
                         let mut slot = core::mem::MaybeUninit::uninit();
@@ -2259,6 +2284,13 @@ fn test_shifted_recombination_stays_within_limb_mu() {
                             (false, true) => go!(false, true),
                             (false, false) => go!(false, false),
                         }
+                        for (p, ((&g, &w), &b)) in got.iter().zip(&want).zip(&per_point).enumerate() {
+                            let err = dc_dist(g, w);
+                            assert!(err <= b, "shifted recombination at m={m}, {d} digits, s {s} (sqr {sqr}, {on}), point {p}: {err} past x^T (M + eps J) y |s| = {b}");
+                            if b > 0.0 {
+                                worst_point = worst_point.max(err / b);
+                            }
+                        }
                         let ratio = got.iter().zip(&want).map(|(&g, &w)| dc_dist(g, w)).sum::<f64>() / allowed;
                         assert!(ratio <= 1.0, "shifted recombination at m={m}, {d} digits, s {s} (sqr {sqr}, {on}): {ratio} of 8 mu |s| |Za| |Zb|");
                         worst[which] = worst[which].max(ratio);
@@ -2268,4 +2300,5 @@ fn test_shifted_recombination_stays_within_limb_mu() {
         }
     }
     println!("shifted recombination: worst {:.4} (scaled), {:.4} (twisted), {:.4} (odd) of 8 mu |s| |Za| |Zb|", worst[0], worst[1], worst[2]);
+    println!("shifted recombination: worst output {worst_point:.4} of its x^T (M + eps J) y |s|");
 }

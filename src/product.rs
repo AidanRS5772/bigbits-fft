@@ -362,7 +362,7 @@ unsafe fn recombine_runs<V: Lanes, const SQR: bool, const TW: bool, const ACC: b
     let mut c = 0;
     while c < len {
         let p = fwd_off + c;
-        debug_assert!(p % twists.run() + piece <= twists.run(), "a range across twist runs");
+        assert!(p % twists.run() + piece <= twists.run(), "a range across twist runs");
         let t = twists.at::<V>(p);
         if piece >= V::N {
             recombine_range::<V, SQR, TW, ACC, ODD, SCALED, true>(dst, za, zb, tp, p, rev_off - c, tw_off + c, piece, block_tw, t, s);

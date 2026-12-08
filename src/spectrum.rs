@@ -1682,7 +1682,7 @@ struct ShiftBases {
     runs_per_block: usize,
     d: usize,
     prescaled: bool,
-    // `V::N` of the backend that pre-deinterleaved `t_run` (debug check against the kernel's).
+    // `V::N` of the backend that pre-deinterleaved `t_run` (checked against the kernel's, `RunTwists::at`).
     lanes: usize,
     block_dd: [MaybeUninit<DdC>; ODD_MAX],
     h_low_hi: [MaybeUninit<Complex>; ANCHOR_BLOCK],
@@ -1930,6 +1930,9 @@ impl RunTwists {
         assert!(is_prescaled(abs_f64(scale)), "a twist scale {scale} outside the prescaled range");
         let (part, twos) = size_parts(n).expect("valid transform size");
         let run = twist_run.min(1usize << twos);
+        // `at` and `product::recombine_runs` keep every piece inside one run, and so inside `buf`,
+        // only for a power-of-two run (`Tuning::with_twist_run` makes one).
+        assert!(run.is_power_of_two() && run <= MAX_TWIST_RUN, "a twist run of {run} points");
         let p = out.as_mut_ptr();
         // SAFETY: every field is written before `assume_init_mut`, but `t_run[run..]` and `buf`, which
         // are `MaybeUninit`; `bases` is written in place through a `MaybeUninit` view of it.
@@ -1955,7 +1958,7 @@ impl RunTwists {
         let run = self.run;
         if p / run != self.filled {
             let bases = &self.bases;
-            debug_assert_eq!(bases.lanes, V::N, "twists built for another backend");
+            assert_eq!(bases.lanes, V::N, "twists built for another backend");
             debug_assert!(bases.prescaled);
             let base = bases.base::<V>(p / bases.core, (p % bases.core) / run);
             let bv = (V::splat(base.re), V::splat(base.im));

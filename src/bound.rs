@@ -145,7 +145,16 @@ pub(crate) fn is_prescaled(abs_s: f64) -> bool {
     abs_s == 1.0 || (DD_SCALE_LO..=DD_SCALE_HI).contains(&abs_s)
 }
 
-// Recombination `mu = ||M||_2 / 2` (larger of mul 9.7328u, sqr 8.7567u; `recombine_range` unfused):
+// Recombination `mu = ||M||_2 / 2` (larger of mul 9.7328u, sqr 8.7567u; `recombine_range` unfused).
+// `M` bounds each single output `4 Zc = ec + i oc` of a mirror pair (at `k` and at `m - k` alike) by
+// `x^T M y`, `x = (|ea|, |oa|)` and `y = (|eb|, |ob|)` the operands' halves at `k`, with the
+// triangle inequality: `|d ec| + |d oc|`, the errors of the computed halves (`recombine_halves`), plus
+// the mirror's rounding `u |4 Zc| <= u (|ec| + |oc|)` (`mirror_pair`, one add a component). Both
+// parts are symmetric in the two halves (a sum of their errors, and of their magnitudes), so `M`
+// still bounds an output whose halves are swapped or rotated by unit roots (the limb spectra's
+// shifts, "Limb spectra" below). Over all `m` outputs, `sum_k |x_k|^2 = 4 ||Za||^2` makes the
+// 1-norm of the error at most `4 ||M||_2 ||Za|| ||Zb|| = 8 mu ||Za|| ||Zb||`
+// (`test_shifted_recombination_stays_within_limb_mu` holds every output to its `x^T M y`):
 // mul `M = [[2 sqrt2 + 5, 2 sqrt2 + 5], [4 sqrt2 + 2, 6 sqrt2 + 2 + BETA_W]] u`,
 // sqr `M = [[sqrt5 + 5, 3 sqrt2 + 2], [3 sqrt2 + 2, sqrt5 + 4 sqrt2 + 2 + BETA_W]] u`.
 // `BETA_W` charges the twiddle `fl(rec_tw * w_m^r)` of two table roots each within `beta`: `rec_tw`
@@ -880,26 +889,36 @@ pub(crate) fn operand_bound(m: usize, norm_a_sq: u128, norm_b_sq: u128) -> f64 {
 //   errors add to the 1-norm of the sum, the backward error and the scale act on the sum of the
 //   terms' 1-norms, so each term's share is the product's, `K u ||x_j|| ||y_j||`.
 // - **Shifted terms** (`mul_add_shifted`: `±2^rho` and `d = 2 e + odd` digits, `recombine_shift`).
-//   `MU` bounds each output `4 Zc_k = ec + i oc` of a pair by a bilinear form `x^T M y` in
-//   `x = (|ea|, |oa|)`, `y = (|eb|, |ob|)` (`mu = ||M||_2 / 2`), from `|d ec| + |d oc|` and the mirror's
-//   roundings, which are symmetric in `ec` and `oc`. The shift (`shift_halves`) turns the computed
-//   halves into `(t w oc, t ec)` (odd) or `(t ec, t oc)`, `|t| = |w| = 1` up to an exact `±2^rho`: their
-//   errors carry over at the same size, and its own roundings and roots add at most `eps |oc|` and
-//   `eps |ec|` (relative to the half each output half comes from). With `|ec| + |oc| <= x^T J y`
-//   (`J` all ones, `||J||_2 = 2`), `M + eps J` bounds the shifted output: `mu + eps`. A twist `fl(t~ h)` is one `cmul` (`GAMMA`) by a root within
-//   `BETA_W` (`spectrum::RunTwists`, `ShiftBases`' runs): `LIMB_MU_EVEN = MU + BETA_W + GAMMA`. An odd
-//   digit adds `fl(w~ oc)`, `w~` the pair's root (`BETA` in block 0, `BETA_W` past it):
-//   `LIMB_MU_ODD = LIMB_MU_EVEN + BETA_W + GAMMA`, with or without a twist. The `±2^rho` scale is
-//   exact, in `w_j`; its endpoint fix-ups (`shift_endpoints`) are exact.
-//   `test_limb_shift_constants_cover_derivation` derives `eps` on `shift_halves` itself (`Tracked`,
-//   every flag combination a kernel runs) and checks the endpoints round nothing;
-//   `test_shifted_recombination_stays_within_limb_mu` holds the whole kernel to `8 mu |s| |Za| |Zb|`
+//   `MU`'s `M` bounds each single output `4 Zc_k = ec + i oc` of a pair by the bilinear form
+//   `x^T M y` in `x = (|ea|, |oa|)`, `y = (|eb|, |ob|)` (`mu = ||M||_2 / 2`), through the triangle
+//   inequality: `|d ec| + |d oc|`, plus the mirror's rounding `u (|ec| + |oc|)`. Both are symmetric
+//   in the halves, a sum of their errors and of their magnitudes, so neither the odd digit's swap nor
+//   a unit rotation of either half changes them (what `M` would not survive is a bound pairing the
+//   halves' components separately). The shift (`shift_halves`) turns the computed halves into
+//   `(t w oc, t ec)` (odd) or `(t ec, t oc)`, `|t| = |w| = 1` up to an exact `±2^rho`: their errors
+//   carry over at the same size, the mirror rounds the same magnitudes, and the shift's own
+//   roundings and roots add at most `eps |oc|` and `eps |ec|` (relative to the half each output half
+//   comes from). With `|ec| + |oc| <= x^T J y` (`J` all ones, `||J||_2 = 2`), `M + eps J` bounds
+//   the shifted output: `mu + eps`. A twist `fl(t~ h)` is one `cmul` (`GAMMA`) by a root within
+//   `BETA_W` (`spectrum::RunTwists`, `ShiftBases`' runs): `eps <= (1 + BETA_W)(1 + GAMMA) - 1`, so
+//   `LIMB_MU_EVEN = MU + BETA_W + GAMMA`. An odd digit adds `fl(w~ oc)`, `w~` the pair's root
+//   (`BETA` in block 0, `BETA_W` past it): `eps <= (1 + BETA_W)^2 (1 + GAMMA)^2 - 1`, so
+//   `LIMB_MU_ODD = LIMB_MU_EVEN + BETA_W + GAMMA`, with or without a twist. These are the analytic
+//   first-order sums of rigorous constants (`BETA_W` and `GAMMA` rounded up to units); each `+ 1`
+//   unit (`1.5e-5 u`) covers the second-order terms (`~58 u^2`) and the cross terms of `eps` with the
+//   halves' own errors (`eps |d h|`, `O(u^2)` too). The `±2^rho` scale is exact, in `w_j`; its
+//   endpoint fix-ups (`shift_endpoints`) are exact. `test_limb_shift_constants_cover_derivation`
+//   confirms `eps` on `shift_halves` itself (`Tracked`, every flag combination a kernel runs) and
+//   checks the endpoints round nothing; `test_shifted_recombination_stays_within_limb_mu` holds the
+//   whole kernel, every output, to `x^T (M + eps J) y |s|` (so the sum to `8 mu |s| |Za| |Zb|`)
 //   against a double-double reference on every backend.
 // - **Adds.** `fl(acc + t)` errs by at most `u |acc + t|` a component, so the `j`-th add by at most
 //   `u ||acc_j||_1 <= u 8m Pi_j (1 + 2^-20)`: `(1 + rho_f)^2 (1 + mu) <= 1 + 2^-21` bounds a term's
-//   1-norm growth, and the earlier adds' errors `2 j u < 2^-25` (each `w >= 1`, so `S < 2^69` admits
-//   fewer than `2^26` adds). The backward transform and the scale (`(1 + rho_b)(1 + sigma) / 4m`) turn
-//   it into `2 u Pi_j (1 + 2^-19)`, which `LIMB_K_ACC = 2 CMADD_ACC (1 + 2^-21) ~ 4u` covers twice over.
+//   1-norm growth, and the earlier adds' errors `2 j u < 2^-25`: fewer than `2^26` adds, as
+//   `S >= LIMB_K_ACC sum_(i added) Pi_i`, `Pi_i >= i` (each `w >= 1`) and `LIMB_K_ACC > 2^18` (in
+//   `2^-69` units, asserted below) make `S >= 2^17 j^2`, under `2^69` only for `j < 2^26`. The
+//   backward transform and the scale (`(1 + rho_b)(1 + sigma) / 4m`) turn it into
+//   `2 u Pi_j (1 + 2^-19)`, which `LIMB_K_ACC = 2 CMADD_ACC (1 + 2^-21) ~ 4u` covers twice over.
 // - **Check.** `S < 2^68` (`B < 1/2`) is exact. Up to `2^69` the scale measures the window's rounding
 //   distance `d` and `fl(B + d) < 1` proves it, as `Product`'s check. Past it the inversion is
 //   refused before any transform. Every `k > 16 u` (proved below), so `S < 2^69` keeps `Pi < 2^49`
@@ -912,9 +931,11 @@ pub(crate) const LIMB_K_ACC: u64 = {
     let k = 2 * CMADD_ACC;
     k + (k >> 21) + 1
 };
-// The recombination constants of shifted terms (`mu + eps` above), each `+ 1` for the cross terms.
+// The recombination constants of shifted terms (`mu + eps` above), each `+ 1` for the second-order
+// and cross terms.
 pub(crate) const LIMB_MU_EVEN: u64 = MU + BETA_W + GAMMA + 1;
 pub(crate) const LIMB_MU_ODD: u64 = LIMB_MU_EVEN + BETA_W + GAMMA + 1;
+const _: () = assert!(LIMB_K_ACC > 1 << 18, "the adds' count bound needs LIMB_K_ACC > 2^18");
 pub(crate) const LIMB_EXACT_S: u128 = 1 << 68;
 pub(crate) const LIMB_CHECKED_S: u128 = 1 << 69;
 

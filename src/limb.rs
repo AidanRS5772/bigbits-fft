@@ -610,9 +610,9 @@ impl<'t> SpectrumPlan<'t> {
 
     /// The limbs of `s` from `from` on, carried: `out` holds the band's value modulo `B^len`
     /// (`len = out.len()`, `B = 2^64`) and the return is the rest, `floor(V / B^len)` (in
-    /// magnitude below `2^35`), where `V` sums the coefficients of `s`'s 16-bit digits `4 from` to
-    /// `4 (from + len) - 1` at their places from `B^from`. Digits below `4 from` are left out,
-    /// carries out of them included. On a linear plan `V` is exactly the band of the product (or
+    /// magnitude below `2^34`), where `V` sums the coefficients of `s`'s 16-bit digits `4 from` to
+    /// `4 (from + len) - 1` at their places from `B^from`. Digits below `4 from`, and the carries
+    /// out of them, are left out. On a linear plan `V` is exactly the band of the product (or
     /// sum of products) `s` stands for; on a cyclic plan it is the band of its residue's digits, so
     /// with `from = 0` and `len = m` the result is congruent to it modulo `B^m - 1` (fold the
     /// returned carry in).
@@ -926,6 +926,9 @@ impl Spectrum<'_> {
     /// term reaches `floor(shift / 16)` digits further, which inversion checks
     /// ([`invert_band`](SpectrumPlan::invert_band)).
     ///
+    /// A shift of two or more digits (modulo the transform's) twists the term with roots built on
+    /// the stack, some 38 KiB of it for the call; a shift by fewer, or a scale alone, needs none.
+    ///
     /// ```
     /// use bigbits_fft::limb::{Sign, SpectrumPlan};
     /// use bigbits_fft::Tuning;
@@ -977,10 +980,36 @@ impl Spectrum<'_> {
             return;
         }
         self.cached = plan_tables(self.plan, self.cached.or(x.cached).or(y.cached));
+        if e != 0 {
+            self.shift_twisted(x, y, (sqr, fresh, odd), e, (s, s1));
+        } else {
+            self.recombine_shifted(x, y, (sqr, fresh, odd), if s != 1.0 { 1 } else { 0 }, None, (s, s1));
+        }
+    }
+
+    // A shift of `e != 0` points: its twists (`RunTwists`, two runs of up to 1,024 points and their
+    // bases, some 38 KiB) live on this frame alone, so a shift by a digit or a scale never reserves
+    // them.
+    #[inline(never)]
+    fn shift_twisted(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>, flags: (bool, bool, bool), e: usize, scales: (f64, f64)) {
+        let plan = self.plan;
         let mut slot = MaybeUninit::uninit();
-        let twists = if e != 0 { Some(RunTwists::init(&mut slot, plan.digits / 2, e, s, plan.tuning.twist_run)) } else { None };
-        // 0: one digit alone; 1: scaled by `s`, exactly; 2: twisted, `s` folded into the twists.
-        let mode = if e != 0 { 2 } else if s != 1.0 { 1 } else { 0 };
+        let twists = RunTwists::init(&mut slot, plan.digits / 2, e, scales.0, plan.tuning.twist_run);
+        self.recombine_shifted(x, y, flags, 2, Some(twists), scales);
+    }
+
+    // `mul_add_shifted`'s recombination by `mode`, 0: one digit alone; 1: scaled by `s`, exactly; 2:
+    // twisted (`twists`), `s` folded into the twists.
+    fn recombine_shifted(
+        &mut self,
+        x: &Spectrum<'_>,
+        y: &Spectrum<'_>,
+        (sqr, fresh, odd): (bool, bool, bool),
+        mode: u8,
+        twists: Option<&mut RunTwists>,
+        (s, s1): (f64, f64),
+    ) {
+        let plan = self.plan;
         let (acc, zb) = (&mut *self.points, if sqr { &[][..] } else { &*y.points });
         on_tables!(plan, self.cached, |tw, rec| {
             let roots = exact_roots(tw, acc.len());
@@ -2071,6 +2100,41 @@ mod tests {
             }
         }
         cap_lanes(usize::MAX);
+    }
+
+    // `RunTwists::at` and `product::recombine_runs` keep a piece inside one run, so inside the twists'
+    // buffer, only for a power-of-two run: any other is refused where the twists are built.
+    #[test]
+    #[should_panic(expected = "a twist run of 24 points")]
+    fn test_run_twists_refuse_a_run_not_a_power_of_two() {
+        use crate::spectrum::RunTwists;
+        let mut slot = MaybeUninit::uninit();
+        RunTwists::init(&mut slot, 64, 1, 1.0, 24);
+    }
+
+    // A shift that twists nothing (one digit, or a scale alone) does not reserve the twists' 38 KiB
+    // of stack: it runs on a thread of 16 KiB. Release builds only, whose frames are the ones that
+    // matter (an unoptimized build needs far more stack elsewhere); WebAssembly has no threads.
+    #[test]
+    #[cfg(all(not(debug_assertions), not(target_family = "wasm")))]
+    fn test_untwisted_shifts_run_on_a_small_stack() {
+        let plan = SpectrumPlan::new(8, 4 * SpectrumPlan::term_weight(2, 2), &Tuning::default()).unwrap();
+        let mut store = vec![0u64; 3 * plan.spectrum_len()];
+        let mut parts = store.chunks_exact_mut(plan.spectrum_len());
+        let (x, y) = (plan.forward(&[3, 1], parts.next().unwrap()), plan.forward(&[5, 9], parts.next().unwrap()));
+        let mut sum = plan.zeroed(parts.next().unwrap());
+        std::thread::scope(|scope| {
+            let small = std::thread::Builder::new().stack_size(16 << 10);
+            let worker = small.spawn_scoped(scope, || {
+                sum.mul_add_shifted(&x, &y, 16, Sign::Minus);
+                sum.mul_add_shifted(&x, &y, 0, Sign::Minus);
+            });
+            worker.expect("a thread").join().expect("an untwisted shift on a small stack");
+        });
+        // -(2^16 + 1) x y, x y = 15 + 32 B + 9 B^2: the negation of 983,055 + 2,097,184 B + 589,833 B^2.
+        let mut out = [0u64; 4];
+        assert_eq!(plan.invert_carried(sum, 0, &mut out), Ok(-1));
+        assert_eq!(out, [983_055u64.wrapping_neg(), !2_097_184, !589_833, u64::MAX]);
     }
 
     // What a spectrum's terms have made of it, its bound included (its points unless refused).

@@ -89,7 +89,7 @@ impl Spectrum<'_> {
 
 **Output layout.** Let c_D be the exact (wrapped) digit coefficients, and let the window be W = [4·from, min(4(from+len+1), N)), with V = Σ_{D∈W} c_D·2^{16(D−4from)}.
 - **`invert_band` / `invert` (from = 0).** On `Ok`, `lo[j]` for j < len−1 is limb j of V, with `mid[j] = hi[j] = 0`. The last entry, `(lo, mid, hi)[len−1]`, is ⌊V/B^{len−1}⌋ in 192-bit two's complement; its magnitude is under 2^162 (8 digits plus a carry), so it always fits. Hence Σ_j (lo_j + mid_j·B + hi_j·B²)·B^j = V **exactly**, which is the identity the NTT's columns satisfy.
-- **`invert_carried`** uses W′ = [4·from, 4(from+len)) (clipped to 4m on cyclic plans). It writes `out` = V′ mod B^len and returns ⌊V′/B^len⌋, which is below 2^35 in magnitude.
+- **`invert_carried`** uses W′ = [4·from, 4(from+len)) (clipped to 4m on cyclic plans). It writes `out` = V′ mod B^len and returns ⌊V′/B^len⌋, which is below 2^34 in magnitude.
 
 **Relation to `bigbits-ntt`.**
 - A full invert gives the same integer. Under the band rule V is the whole value, and the bits are identical wherever the NTT's lower columns lie in [0, 2^64). The NTT doctest `x·y − 2^64·y²` gives lo = [15, −20], mid = [0, MAX], hi = [0, MAX] in both crates.
@@ -174,7 +174,7 @@ impl Spectrum<'_> {
 - S < 2^68: exact.
 - S < 2^69: the CHECK kernels measure dist over the window, and the call is Ok iff fl(B + dist) < 1.
 - Otherwise: `Unproven` before any backward transform. A spectrum is marked doomed once S ≥ 2^69, and later kernels are skipped.
-- Because every k_j > 16u (`bound.rs:759`), S < 2^69 implies Σw < 2^49, hence |c_D| < 2^49. That keeps magic rounding and `limb_value` valid, the top below 2^162, and the carry below 2^35.
+- Because every k_j > 16u (`bound.rs:759`), S < 2^69 implies Σw < 2^49, hence |c_D| < 2^49. That keeps magic rounding and `limb_value` valid, the top below 2^162, and the carry below 2^34.
 
 **Plan.**
 - `find_product_plan` (`bound.rs:687`) is refactored to take p directly. Product passes `norm_product`. The limb plan passes W² with limbs = len+1, and W² ≥ P, so it is never more optimistic than Product.
