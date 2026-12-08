@@ -184,51 +184,158 @@ pub(crate) fn up_div_pos(a: f64, b: f64) -> f64 {
     f64::from_bits(bits + u64::from((a.to_bits() != 0) & (bits < 0x7FF0_0000_0000_0000)))
 }
 
-// Rigorous upper bound on `sqrt(x)` for `x >= 0` (`+Inf` on non-finite/negative; <= 1 ULP).
-#[cfg(feature = "std")]
+// `sqrt(x)` rounded upward: the least `f64` `r` with `r * r >= x` exactly (`+Inf` on a negative or
+// non-finite `x`, `0` on `±0`). Every target and build returns the same bits: a correctly rounded
+// hardware square root plus one exact check where there is one, a Newton search otherwise.
+#[cfg(any(
+    feature = "std",
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[inline(always)]
 pub(crate) fn up_sqrt(x: f64) -> f64 {
-    if !(x >= 0.0 && x.is_finite()) {
-        return f64::INFINITY;
-    }
-    if x == 0.0 {
-        return 0.0;
-    }
-    f64::from_bits(x.sqrt().to_bits() + 1)
+    up_sqrt_with(x, up_root_rounded)
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(any(
+    feature = "std",
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 pub(crate) fn up_sqrt(x: f64) -> f64 {
+    up_sqrt_with(x, up_root_newton)
+}
+
+// `up_sqrt` through `root`, which must return the least `r` with `r * r >= y` for `y` in
+// `[2^-562, 2^512]`. Scaling by `4^±256` is exact both ways: `y` stays a normal `f64` (subnormal `x`
+// included), and the root and its predecessor stay normal after unscaling (at least `2^-537`, at most
+// `2^512`), so the least root of `x` is exactly `2^∓256` times the least root of `y`. That range keeps every `r` near `sqrt(y)` in
+// `[2^-282, 2^257]`, where `square_reaches` is exact.
+#[inline(always)]
+pub(crate) fn up_sqrt_with(x: f64, root: impl FnOnce(f64) -> f64) -> f64 {
     if !(x >= 0.0 && x.is_finite()) {
         return f64::INFINITY;
     }
     if x == 0.0 {
         return 0.0;
     }
-    // Keep `r` in `[2^-450, 2^450]` so Dekker `two_prod(r, r)` never overflows/underflows.
-    const LO_THRESH: f64 = f64::from_bits((1023 - 900) << 52);
-    const HI_THRESH: f64 = f64::from_bits((1023 + 900) << 52);
+    const SMALL: f64 = f64::from_bits((1023 - 512) << 52);
+    const LARGE: f64 = f64::from_bits((1023 + 512) << 52);
+    const UP_512: f64 = LARGE;
+    const DN_512: f64 = SMALL;
     const UP_256: f64 = f64::from_bits((1023 + 256) << 52);
     const DN_256: f64 = f64::from_bits((1023 - 256) << 52);
-    const UP_128: f64 = f64::from_bits((1023 + 128) << 52);
-    const DN_128: f64 = f64::from_bits((1023 - 128) << 52);
-    let (y, unscale) = if x < LO_THRESH {
-        (x * UP_256, DN_128)
-    } else if x > HI_THRESH {
-        (x * DN_256, UP_128)
+    if x < SMALL {
+        root(x * UP_512) * DN_256
+    } else if x > LARGE {
+        root(x * DN_512) * UP_256
     } else {
-        (x, 1.0)
+        root(x)
+    }
+}
+
+// Exactly whether `r * r >= y`, for positive `r` in `[2^-282, 2^257]` and normal `y`: there the
+// error-free product `p + e = r * r` neither overflows nor underflows. With `p = RN(r * r)`: `p > y`
+// puts `r * r` at least halfway from `prev(p) >= y` to `p`, so above `y`; `p < y` puts it below `y`
+// likewise; `p == y` leaves the sign of `e`.
+#[inline(always)]
+fn square_reaches(r: f64, y: f64) -> bool {
+    let (p, e) = Vector::two_prod_f64(r, r);
+    p > y || (p == y && e >= 0.0)
+}
+
+// `sqrt(y)` correctly rounded to nearest (IEEE `squareRoot`, which every one of these is).
+#[cfg(feature = "std")]
+#[inline(always)]
+fn sqrt_rounded(y: f64) -> f64 {
+    y.sqrt()
+}
+
+#[cfg(all(
+    not(feature = "std"),
+    any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))
+))]
+#[inline(always)]
+fn sqrt_rounded(y: f64) -> f64 {
+    sqrt_instruction(y)
+}
+
+// The `core::arch` square root `no_std` builds use (also built in tests, to check it against `std`).
+#[cfg(all(
+    any(not(feature = "std"), test),
+    any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))
+))]
+#[inline(always)]
+#[allow(unused_unsafe)]
+pub(crate) fn sqrt_instruction(y: f64) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of the AArch64 baseline.
+    let r = unsafe {
+        use core::arch::aarch64::{vdup_n_f64, vget_lane_f64, vsqrt_f64};
+        vget_lane_f64::<0>(vsqrt_f64(vdup_n_f64(y)))
     };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of the x86-64 baseline.
+    let r = unsafe {
+        use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_pd};
+        _mm_cvtsd_f64(_mm_sqrt_pd(_mm_set_sd(y)))
+    };
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: this build enables `simd128`.
+    let r = unsafe {
+        use core::arch::wasm32::{f64x2_extract_lane, f64x2_splat, f64x2_sqrt};
+        f64x2_extract_lane::<0>(f64x2_sqrt(f64x2_splat(y)))
+    };
+    r
+}
+
+// The least root from a correctly rounded `s = RN(sqrt(y))`: `s` is `sqrt(y)` rounded down or up, so
+// if `s * s >= y` then `s >= sqrt(y)` and `s` is the upward rounding; otherwise `s < sqrt(y)` is the
+// downward rounding and the upward one is the next `f64`. `s` is never one too high.
+#[cfg(any(
+    feature = "std",
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[inline(always)]
+pub(crate) fn up_root_rounded(y: f64) -> f64 {
+    let s = sqrt_rounded(y);
+    if square_reaches(s, y) {
+        s
+    } else {
+        f64::from_bits(s.to_bits() + 1)
+    }
+}
+
+// The least root without a hardware square root: Newton from a halved exponent (within 6% of `sqrt`,
+// so 6 steps reach an ulp or two), then a walk on `square_reaches`, which is monotone in `r`, to the
+// least `r` it holds for.
+#[cfg(any(
+    all(test, feature = "std"),
+    not(any(
+        feature = "std",
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))
+))]
+pub(crate) fn up_root_newton(y: f64) -> f64 {
     let mut r = f64::from_bits((y.to_bits() >> 1) + (1023u64 << 51));
     for _ in 0..6 {
         r = 0.5 * (r + y / r);
     }
-    loop {
-        let (p, e) = f64::two_prod(r, r);
-        if p > y || (p == y && e >= 0.0) {
-            return r * unscale;
-        }
+    while !square_reaches(r, y) {
         r = f64::from_bits(r.to_bits() + 1);
+    }
+    loop {
+        let below = f64::from_bits(r.to_bits() - 1);
+        if !square_reaches(below, y) {
+            return r;
+        }
+        r = below;
     }
 }
 
@@ -649,70 +756,98 @@ pub(crate) type Vector = Avx2;
 #[allow(dead_code)]
 pub(crate) type Vector = f64;
 
-// Runtime x86-64 CPUID + XCR0 detection in `core`.
-#[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+// Runtime x86-64 CPUID + XCR0 detection in `core`. The pure `decode` also builds in tests on every
+// target, so its gating is checked natively.
+#[cfg(any(all(test, feature = "std"), all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma")))))]
 pub(crate) mod cpu {
-    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
-    use core::sync::atomic::{AtomicU8, Ordering};
-
-    const ASKED: u8 = 1;
     pub(crate) const AVX2: u8 = 2;
     pub(crate) const AVX2_FMA: u8 = 4;
     pub(crate) const AVX512F: u8 = 8;
 
-    static FOUND: AtomicU8 = AtomicU8::new(0);
+    // CPUID.01H:ECX, CPUID.(07H,0):EBX and XCR0 bits.
+    pub(crate) const FMA: u32 = 1 << 12;
+    pub(crate) const XSAVE: u32 = 1 << 26;
+    pub(crate) const OSXSAVE: u32 = 1 << 27;
+    pub(crate) const AVX: u32 = 1 << 28;
+    pub(crate) const F16C: u32 = 1 << 29;
+    pub(crate) const AVX2_BIT: u32 = 1 << 5;
+    pub(crate) const AVX512F_BIT: u32 = 1 << 16;
+    pub(crate) const XCR0_YMM: u64 = 0x6;
+    pub(crate) const XCR0_ZMM: u64 = 0xe0;
 
-    #[inline(always)]
-    pub(crate) fn found() -> u8 {
-        match FOUND.load(Ordering::Relaxed) {
-            0 => ask(),
-            found => found,
+    // The backends `(most, one, seven, xcr0)` allow: `most` = CPUID.00H:EAX, `one` = CPUID.01H:ECX,
+    // `seven` = CPUID.(07H,0):EBX (read only when `most >= 7`), `xcr0` = XGETBV(0) (read only with
+    // OSXSAVE). YMM code needs OSXSAVE, XCR0's SSE+AVX state and the AVX bit (as std asks); AVX-512F
+    // needs AVX2 (its kernels run AVX2 code), XCR0's ZMM state, and FMA+F16C (rustc's avx512f implies
+    // them).
+    pub(crate) const fn decode(most: u32, one: u32, seven: u32, xcr0: u64) -> u8 {
+        if most < 7 || one & XSAVE == 0 || one & OSXSAVE == 0 || xcr0 & XCR0_YMM != XCR0_YMM {
+            return 0;
         }
+        if one & AVX == 0 || seven & AVX2_BIT == 0 {
+            return 0;
+        }
+        let (fma, f16c) = (one & FMA != 0, one & F16C != 0);
+        if !fma {
+            return AVX2;
+        }
+        if xcr0 & XCR0_ZMM == XCR0_ZMM && f16c && seven & AVX512F_BIT != 0 {
+            return AVX2 | AVX2_FMA | AVX512F;
+        }
+        AVX2 | AVX2_FMA
     }
 
-    #[cold]
-    #[inline(never)]
-    fn ask() -> u8 {
-        let found = ASKED | features();
-        FOUND.store(found, Ordering::Relaxed);
-        found
-    }
+    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+    pub(crate) use detect::found;
 
-    // Verify OSXSAVE+XCR0 before YMM/ZMM; rustc's avx512f implies FMA+F16C; SGX faults on CPUID.
-    #[allow(unused_unsafe)]
-    fn features() -> u8 {
-        if cfg!(target_env = "sgx") {
-            return 0;
-        }
-        // SAFETY: every x86-64 CPU has CPUID.
-        let (most, one) = unsafe { (__cpuid(0).eax, __cpuid(1).ecx) };
-        let (xsave, osxsave) = (one & (1 << 26) != 0, one & (1 << 27) != 0);
-        if most < 7 || !xsave || !osxsave {
-            return 0;
-        }
-        // SAFETY: OSXSAVE says the OS enabled XGETBV.
-        let (saved, seven) = unsafe { (_xgetbv(0), __cpuid_count(7, 0).ebx) };
-        if saved & 0x6 != 0x6 {
-            return 0;
-        }
-        let mut found = 0;
-        let (fma, f16c) = (one & (1 << 12) != 0, one & (1 << 29) != 0);
-        if seven & (1 << 5) != 0 {
-            found |= AVX2;
-            if fma {
-                found |= AVX2_FMA;
+    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
+    mod detect {
+        use super::{decode, OSXSAVE, XSAVE};
+        use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+        use core::sync::atomic::{AtomicU8, Ordering};
+
+        const ASKED: u8 = 1;
+
+        static FOUND: AtomicU8 = AtomicU8::new(0);
+
+        #[inline(always)]
+        pub(crate) fn found() -> u8 {
+            match FOUND.load(Ordering::Relaxed) {
+                0 => ask(),
+                found => found,
             }
         }
-        if saved & 0xe0 == 0xe0 && fma && f16c && seven & (1 << 16) != 0 {
-            found |= AVX512F;
+
+        #[cold]
+        #[inline(never)]
+        fn ask() -> u8 {
+            let found = ASKED | features();
+            FOUND.store(found, Ordering::Relaxed);
+            found
         }
-        found
+
+        // SGX faults on CPUID.
+        #[allow(unused_unsafe)]
+        fn features() -> u8 {
+            if cfg!(target_env = "sgx") {
+                return 0;
+            }
+            // SAFETY: every x86-64 CPU has CPUID.
+            let (most, one) = unsafe { (__cpuid(0).eax, __cpuid(1).ecx) };
+            if most < 7 || one & XSAVE == 0 || one & OSXSAVE == 0 {
+                return 0;
+            }
+            // SAFETY: OSXSAVE says the OS enabled XGETBV; `most >= 7` says leaf 7 exists.
+            let (xcr0, seven) = unsafe { (_xgetbv(0), __cpuid_count(7, 0).ebx) };
+            decode(most, one, seven, xcr0)
+        }
     }
 }
 
-// Active dispatch mode: 8 = AVX-512F, 4 = AVX2+FMA, 3 = AVX2 unfused, 2 = NEON/Wasm, 1 = scalar.
+// The widest backend this build runs on this CPU: 8 = AVX-512F, 4 = AVX2+FMA, 3 = AVX2 unfused,
+// 2 = NEON/Wasm, 1 = scalar.
 #[inline(always)]
-pub(crate) fn dispatch_mode() -> usize {
+fn widest_mode() -> usize {
     #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma"))))]
     let mode = match cpu::found() {
         found if found & cpu::AVX512F != 0 => 8,
@@ -722,13 +857,36 @@ pub(crate) fn dispatch_mode() -> usize {
     };
     #[cfg(not(all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma")))))]
     let mode = Vector::N;
-    #[cfg(all(test, feature = "std"))]
-    let mode = capped(mode);
     mode
 }
 
-/// The number of `f64` lanes the FFT kernels run in: 8 with AVX-512F, 4 with AVX2, 2 with NEON or
-/// WebAssembly `simd128`, 1 otherwise (and on generic x86-64 builds, what the CPU supports).
+// The production backend for the widest one (PERF2-L4): until the AVX-512 backend has fast hooks it is
+// slower than AVX2+FMA, so generic x86-64 builds run AVX-512F CPUs on the AVX2+FMA kernels (`cpu`
+// reports AVX-512F only with AVX2+FMA). Builds compiled with avx512f (`Vector = Avx512`) still run it,
+// which is why `bound.rs` keeps charging its two literal radix-2 bottom layers to every backend.
+#[inline(always)]
+const fn routed(widest: usize) -> usize {
+    if widest == 8 && !cfg!(target_feature = "avx512f") {
+        4
+    } else {
+        widest
+    }
+}
+
+// Active dispatch mode, numbered as `widest_mode`: 8 only on an AVX-512F CPU, 4 only with AVX2+FMA,
+// 3 only with AVX2.
+#[inline(always)]
+pub(crate) fn dispatch_mode() -> usize {
+    let widest = widest_mode();
+    #[cfg(all(test, feature = "std"))]
+    return capped(widest);
+    #[cfg(not(all(test, feature = "std")))]
+    routed(widest)
+}
+
+/// The number of `f64` lanes the FFT kernels run in: 8 in builds compiled with AVX-512F
+/// (`-C target-feature=+avx512f`), 4 with AVX2 (generic x86-64 builds ask the CPU at run time, and
+/// run AVX-512F CPUs on the AVX2 kernels), 2 with NEON or WebAssembly `simd128`, 1 otherwise.
 #[inline(always)]
 pub fn fft_lanes() -> usize {
     match dispatch_mode() {
@@ -742,22 +900,62 @@ std::thread_local! {
     static LANES_CAP: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
 }
 
+// Test-only backend choice for this thread: `usize::MAX` (the default) is the production choice; a
+// mode number of `widest_mode` (8, 4, 3, 2 or 1) forces that backend where this CPU runs it, else the
+// widest one below it. A cap of 8 reaches the AVX-512 kernels that generic builds no longer dispatch.
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn cap_lanes(cap: usize) {
     LANES_CAP.with(|c| c.set(cap));
 }
 
 #[cfg(all(test, feature = "std"))]
-fn capped(mode: usize) -> usize {
+fn capped(widest: usize) -> usize {
     let cap = LANES_CAP.with(|c| c.get());
-    let lanes = if mode == 3 { 4 } else { mode };
-    if lanes <= cap {
-        mode
-    } else if lanes == 8 && cap >= 4 {
-        4
-    } else {
-        1
+    if cap == usize::MAX {
+        return routed(widest);
     }
+    let runs = |mode: usize| match mode {
+        1 => true,
+        2 => widest == 2,
+        3 | 4 => widest >= mode,
+        8 => widest == 8 || (widest == 4 && avx512_under_fixed_avx2()),
+        _ => false,
+    };
+    [8, 4, 3, 2, 1].into_iter().find(|&mode| mode <= cap && runs(mode)).unwrap_or(1)
+}
+
+// An AVX-512F CPU running a build compiled with AVX2+FMA, which has no `cpu` detection to report it.
+#[cfg(all(test, feature = "std"))]
+fn avx512_under_fixed_avx2() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    return std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("f16c");
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    false
+}
+
+// Test-only: every backend this CPU runs, as `(cap, name)` for `cap_lanes`, in ascending order with
+// the production choice last as `usize::MAX`.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn backends() -> std::vec::Vec<(usize, &'static str)> {
+    let name = |mode: usize| match mode {
+        8 => "AVX-512F",
+        4 => "AVX2+FMA",
+        3 => "AVX2 unfused",
+        2 if cfg!(target_arch = "aarch64") => "NEON",
+        2 => "simd128",
+        _ => "scalar",
+    };
+    let saved = LANES_CAP.with(|c| c.get());
+    let mode_at = |cap: usize| {
+        cap_lanes(cap);
+        dispatch_mode()
+    };
+    let native = mode_at(usize::MAX);
+    let mut out: std::vec::Vec<(usize, &'static str)> =
+        [1, 2, 3, 4, 8].into_iter().filter(|&mode| mode != native && mode_at(mode) == mode).map(|mode| (mode, name(mode))).collect();
+    out.push((usize::MAX, name(native)));
+    cap_lanes(saved);
+    out
 }
 
 // --- Scalar backend (1 f64 lane) ---
@@ -1930,7 +2128,8 @@ macro_rules! by_arch {
                 unsafe fn avx2<$($decl)*>($($arg: $ty),*) $(-> $ret)? {
                     $kernel::<$crate::simd::Avx2NoFma, $($pass)*>($($arg),*)
                 }
-                // SAFETY: `dispatch_mode` reports 8 only with AVX-512F, 4 only with AVX2+FMA, 3 only with AVX2.
+                // SAFETY: `dispatch_mode` reports 8 only on an AVX-512F CPU, 4 only with AVX2+FMA, 3 only
+                // with AVX2.
                 match $crate::simd::dispatch_mode() {
                     8 => unsafe { avx512::<$($pass)*>($($arg),*) },
                     4 => unsafe { avx2_fma::<$($pass)*>($($arg),*) },
