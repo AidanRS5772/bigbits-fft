@@ -4,7 +4,7 @@
 
 use core::mem::MaybeUninit;
 
-use super::bound::{transform_rhos, SpectrumError, NORM_BLOCK, NORM_FACTOR};
+use super::bound::{is_prescaled, transform_rhos, SpectrumError, NORM_BLOCK, NORM_FACTOR};
 use super::simd::{
     abs_f64, align_slice, by_arch, cmul, cmul_conj, csqr, is_exact_int, magic_unbias_i64, root_dd_on, round_ties_even,
     up_add_nonneg, up_mul_nonneg, up_sqrt, Complex, Dd, DdC, Lanes, MAX_LANES, ROUND_MAGIC,
@@ -1396,8 +1396,6 @@ by_arch!(
 // -----------------------------------------------------------------------------
 
 const MAX_TWIST_RUN: usize = 1024;
-const DD_SCALE_LO: f64 = f64::from_bits((1023 - 500) << 52);
-const DD_SCALE_HI: f64 = f64::from_bits((1023 + 500) << 52);
 // Re-anchor squaring chains every 9 steps: max depth 8 keeps every bit root within `2^-91` of exact.
 const SQ_REANCHOR: usize = 9;
 const MAX_SQ_LEN: usize = 24;
@@ -1518,7 +1516,7 @@ impl ShiftBases {
         (&raw mut (*p).scale).write(scale);
 
         let abs_s = abs_f64(scale);
-        let prescaled = abs_s == 1.0 || (DD_SCALE_LO..=DD_SCALE_HI).contains(&abs_s);
+        let prescaled = is_prescaled(abs_s);
         (&raw mut (*p).prescaled).write(prescaled);
         let seed0 = if prescaled { DdC { re: Dd { hi: scale, lo: 0.0 }, im: Dd::ZERO } } else { DdC::ONE };
 

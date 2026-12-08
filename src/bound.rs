@@ -109,6 +109,17 @@ const SUBNORMAL_FLOOR: f64 = f64::from_bits((1023 - 1000) << 52); // 2^-1000
 const SUBNORMAL_SQ_FLOOR: f64 = f64::from_bits(1u64 << 4); // 2^-1070
 const OVERFLOW_CEIL: f64 = f64::from_bits((1023 + 500) << 52); // 2^500
 
+// Shift scales `|s|` in `[2^-500, 2^500]` (or exactly 1) are folded into the double-double twist
+// seed (`ShiftBases` "prescaled"); any other scale is applied after the twist.
+pub(crate) const DD_SCALE_LO: f64 = f64::from_bits((1023 - 500) << 52);
+pub(crate) const DD_SCALE_HI: f64 = f64::from_bits((1023 + 500) << 52);
+
+// Whether a shifted operation with scale magnitude `abs_s` folds the scale into its twist seed.
+#[inline(always)]
+pub(crate) fn is_prescaled(abs_s: f64) -> bool {
+    abs_s == 1.0 || (DD_SCALE_LO..=DD_SCALE_HI).contains(&abs_s)
+}
+
 // Recombination `mu = ||M||_2 / 2` (larger of mul 9.7328u, sqr 8.7567u; `recombine_range` unfused):
 // mul `M = [[2 sqrt2 + 5, 2 sqrt2 + 5], [4 sqrt2 + 2, 6 sqrt2 + 2 + BETA_W]] u`,
 // sqr `M = [[sqrt5 + 5, 3 sqrt2 + 2], [3 sqrt2 + 2, sqrt5 + 4 sqrt2 + 2 + BETA_W]] u`.

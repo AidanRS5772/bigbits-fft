@@ -5,7 +5,7 @@ use crate::dev::{
     fft_transform_order, find_fft_size, find_product_digits, product_raw, FftBackward, FftForward,
     FftSpectrum, SliceFftTwiddles, FFT_ODD_PARTS,
 };
-use crate::simd::{cap_lanes, root_dd, round_ties_even, Complex};
+use crate::simd::{cap_lanes, max_nan, root_dd, round_ties_even, Complex};
 use crate::twiddles::CACHE_FETCHES;
 use crate::{Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
@@ -116,6 +116,18 @@ fn test_round_ties_even_matches_std() {
     for _ in 0..10_000 {
         let x: f64 = rng.gen_range(-1e15..1e15);
         assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "random mismatch at {x:?}");
+    }
+}
+
+#[test]
+fn test_max_nan_propagates_nan() {
+    assert!(max_nan(f64::NAN, 1.0).is_nan());
+    assert!(max_nan(1.0, f64::NAN).is_nan());
+    assert!(max_nan(f64::NAN, f64::NAN).is_nan());
+    assert!(max_nan(f64::NAN, f64::INFINITY).is_nan());
+    assert!(max_nan(f64::NEG_INFINITY, f64::NAN).is_nan());
+    for (a, b) in [(1.0, 2.0), (2.0, 1.0), (-3.0, -0.5), (0.0, f64::INFINITY), (f64::NEG_INFINITY, -1e300), (5.0, 5.0)] {
+        assert_eq!(max_nan(a, b), a.max(b), "max_nan({a}, {b})");
     }
 }
 

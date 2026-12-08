@@ -106,6 +106,21 @@ pub(crate) fn abs_f64(x: f64) -> f64 {
     f64::from_bits(x.to_bits() & !(1u64 << 63))
 }
 
+// The larger of `a` and `b`, NaN if either is NaN (`f64::max` drops a NaN operand, which would let a
+// poisoned error bound look finite). Unused until the COR-H1 fixes (units U2/U3) route bound and norm
+// maxima through it.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn max_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
 // Pure-core IEEE-754 round-to-nearest-even (bit-identical to `f64::round_ties_even` on finites).
 #[inline(always)]
 pub(crate) fn round_ties_even(x: f64) -> f64 {
