@@ -2826,12 +2826,11 @@ unsafe fn avx2_alt_sign(v: f64, inv: bool) -> core::arch::x86_64::__m256d {
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_feature = "avx512f", allow(dead_code))]
 #[inline(always)]
-unsafe fn avx2_odd_pair<const SAFE: bool, const ZP: bool>(
+unsafe fn avx2_odd_pair<const SAFE: bool, const ZP: bool, const INV: bool>(
     pa: *const f64,
     pb: *const f64,
     wa: *const f64,
     wb: *const f64,
-    inv: bool,
 ) -> (core::arch::x86_64::__m256d, core::arch::x86_64::__m256d) {
     use core::arch::x86_64::*;
     let mut xa = _mm256_loadu_pd(pa);
@@ -2839,56 +2838,54 @@ unsafe fn avx2_odd_pair<const SAFE: bool, const ZP: bool>(
         return (xa, xa);
     }
     let mut xb = _mm256_loadu_pd(pb);
-    if inv {
+    if INV {
         xa = avx2_cmul_aos::<SAFE>(xa, wa, true);
         xb = avx2_cmul_aos::<SAFE>(xb, wb, true);
     }
     (_mm256_add_pd(xa, xb), _mm256_sub_pd(xa, xb))
 }
 
+// The output pair `(a + b, a - b)`, twiddled by `wa`/`wb` when forward. Returned, not stored: every
+// `avx2_odd_step` arm loads all of its twiddles before its first store, so no store into the
+// buffer can 4K-alias a later twiddle load.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_feature = "avx512f", allow(dead_code))]
 #[inline(always)]
-unsafe fn avx2_odd_store<const SAFE: bool>(
+unsafe fn avx2_odd_finish<const SAFE: bool, const INV: bool>(
     a: core::arch::x86_64::__m256d,
     b: core::arch::x86_64::__m256d,
-    pa: *mut f64,
-    pb: *mut f64,
     wa: *const f64,
     wb: *const f64,
-    inv: bool,
-) {
+) -> (core::arch::x86_64::__m256d, core::arch::x86_64::__m256d) {
     use core::arch::x86_64::*;
     let (mut ya, mut yb) = (_mm256_add_pd(a, b), _mm256_sub_pd(a, b));
-    if !inv {
+    if !INV {
         ya = avx2_cmul_aos::<SAFE>(ya, wa, false);
         yb = avx2_cmul_aos::<SAFE>(yb, wb, false);
     }
-    _mm256_storeu_pd(pa, ya);
-    _mm256_storeu_pd(pb, yb);
+    (ya, yb)
 }
 
 // One twiddled radix-3 butterfly on two AoS points per register, in registers: forward
-// `avx2_odd_pair`'s sums, the core, then `avx2_odd_store`'s sums and twiddles (`avx2_cmul_aos`);
-// backward the twiddles first. Twiddle `k` (1 or 2) is at `w + (k - 1) * stride` `f64`s (the halves
-// take the two pointers); `SAFE` as in `avx2_cmul_aos`. `ZP` (forward): `x[2]` is zero and unread.
-// `avx2_odd_step::<3>` (AVX2+FMA's `pass_odd_fast::<3>`) and the fused `avx2_pass9_step` both run
-// it, so a finite value takes the same ops in each and the fused pass is bit-identical to two
-// radix-3 passes (a NaN's payload may differ: LLVM may commute an add's operands, which picks the
-// NaN x86 propagates). In two halves, `avx2_bfly3_head` (the sums and the core: `[y0, m1, m2]`) and
-// `avx2_bfly3_tail` (outputs 1 and 2), so `avx2_odd_step::<3>` stores `y0` before the twiddles as it
-// did before the fused pass: its loops keep their instructions (up to register moves and an add's
-// operand order).
+// `avx2_odd_pair`'s sums, the core, then `avx2_odd_finish`'s sums and twiddles (`avx2_cmul_aos`);
+// backward the twiddles first. Twiddle `k` (1 or 2) is at `w + (k - 1) * stride` `f64`s; `SAFE` as in
+// `avx2_cmul_aos`. `ZP` (forward): `x[2]` is zero and unread. `avx2_odd_step::<3>` (AVX2+FMA's
+// `pass_odd_fast::<3>`) and the fused `avx2_pass9_step` both run it, so a finite value takes the same
+// ops in each and the fused pass is bit-identical to two radix-3 passes (a NaN's payload may differ:
+// LLVM may commute an add's operands, which picks the NaN x86 propagates). It returns all three
+// outputs, so `avx2_odd_step::<3>`, like its other arms, loads every twiddle before its first store.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_feature = "avx512f", allow(dead_code))]
 #[inline(always)]
-unsafe fn avx2_bfly3_head<const SAFE: bool, const ZP: bool>(
+unsafe fn avx2_bfly3_aos<const SAFE: bool, const ZP: bool>(
     x: [core::arch::x86_64::__m256d; 3],
-    (w1, w2): (*const f64, *const f64),
+    w: *const f64,
+    stride: usize,
     inv: bool,
 ) -> [core::arch::x86_64::__m256d; 3] {
     use super::transform::R3_S1;
     use core::arch::x86_64::*;
+    let (w1, w2) = (w, w.add(stride));
     let (t1, t2) = if ZP {
         (x[1], x[1])
     } else {
@@ -2902,53 +2899,22 @@ unsafe fn avx2_bfly3_head<const SAFE: bool, const ZP: bool>(
     let y0 = _mm256_add_pd(x[0], t1);
     let m1 = _mm256_fnmadd_pd(_mm256_set1_pd(0.5), t1, x[0]);
     let m2 = _mm256_mul_pd(_mm256_permute_pd::<0x5>(t2), avx2_alt_sign(R3_S1, inv));
-    [y0, m1, m2]
-}
-
-// `avx2_bfly3_head`'s second half: outputs `1` and `2` from `m1` and `m2`.
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
-#[inline(always)]
-unsafe fn avx2_bfly3_tail<const SAFE: bool>(
-    m1: core::arch::x86_64::__m256d,
-    m2: core::arch::x86_64::__m256d,
-    (w1, w2): (*const f64, *const f64),
-    inv: bool,
-) -> [core::arch::x86_64::__m256d; 2] {
-    use core::arch::x86_64::*;
     let (mut ya, mut yb) = (_mm256_add_pd(m1, m2), _mm256_sub_pd(m1, m2));
     if !inv {
         ya = avx2_cmul_aos::<SAFE>(ya, w1, false);
         yb = avx2_cmul_aos::<SAFE>(yb, w2, false);
     }
-    [ya, yb]
-}
-
-// The whole butterfly (`avx2_bfly3_head`, then `avx2_bfly3_tail`), for `avx2_pass9_step`.
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
-#[inline(always)]
-unsafe fn avx2_bfly3_aos<const SAFE: bool, const ZP: bool>(
-    x: [core::arch::x86_64::__m256d; 3],
-    w: *const f64,
-    stride: usize,
-    inv: bool,
-) -> [core::arch::x86_64::__m256d; 3] {
-    let w12 = (w, w.add(stride));
-    let [y0, m1, m2] = avx2_bfly3_head::<SAFE, ZP>(x, w12, inv);
-    let [ya, yb] = avx2_bfly3_tail::<SAFE>(m1, m2, w12, inv);
     [y0, ya, yb]
 }
 
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_feature = "avx512f", allow(dead_code))]
 #[inline(always)]
-unsafe fn avx2_odd_step<const R: usize, const SAFE: bool, const ZP: bool>(
+unsafe fn avx2_odd_step<const R: usize, const SAFE: bool, const ZP: bool, const INV: bool>(
     base: *mut f64,
     tw: *const f64,
     stride: usize,
     off: usize,
-    inv: bool,
 ) {
     use core::arch::x86_64::*;
     use super::transform::{R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3};
@@ -2957,39 +2923,38 @@ unsafe fn avx2_odd_step<const R: usize, const SAFE: bool, const ZP: bool>(
     let x0 = _mm256_loadu_pd(p(0));
     match R {
         3 => {
-            // (`avx2_bfly3_aos` in its two halves, the butterfly `avx2_pass9_step` runs too.)
             let x1 = _mm256_loadu_pd(p(1));
             let x2 = if ZP { x1 } else { _mm256_loadu_pd(p(2)) };
-            let [y0, m1, m2] = avx2_bfly3_head::<SAFE, ZP>([x0, x1, x2], (w(1), w(2)), inv);
+            let [y0, y1, y2] = avx2_bfly3_aos::<SAFE, ZP>([x0, x1, x2], w(1), stride, INV);
             _mm256_storeu_pd(p(0), y0);
-            let [y1, y2] = avx2_bfly3_tail::<SAFE>(m1, m2, (w(1), w(2)), inv);
             _mm256_storeu_pd(p(1), y1);
             _mm256_storeu_pd(p(2), y2);
         }
         5 => {
-            let (t1, t3) = avx2_odd_pair::<SAFE, ZP>(p(1), p(4), w(1), w(4), inv);
-            let (t2, t4) = avx2_odd_pair::<SAFE, ZP>(p(2), p(3), w(2), w(3), inv);
+            let (t1, t3) = avx2_odd_pair::<SAFE, ZP, INV>(p(1), p(4), w(1), w(4));
+            let (t2, t4) = avx2_odd_pair::<SAFE, ZP, INV>(p(2), p(3), w(2), w(3));
             let t5 = _mm256_add_pd(t1, t2);
             let y0 = _mm256_add_pd(x0, t5);
             let m1 = _mm256_fnmadd_pd(_mm256_set1_pd(0.25), t5, x0);
             let m2 = _mm256_mul_pd(_mm256_set1_pd(R5_C2), _mm256_sub_pd(t1, t2));
             let (a1, a2) = (_mm256_add_pd(m1, m2), _mm256_sub_pd(m1, m2));
             let (t3s, t4s) = (_mm256_permute_pd::<0x5>(t3), _mm256_permute_pd::<0x5>(t4));
-            let (s1, s2) = (avx2_alt_sign(R5_S1, inv), avx2_alt_sign(R5_S2, inv));
+            let (s1, s2) = (avx2_alt_sign(R5_S1, INV), avx2_alt_sign(R5_S2, INV));
             let ib1 = _mm256_fmadd_pd(s2, t4s, _mm256_mul_pd(s1, t3s));
             let ib2 = _mm256_fnmadd_pd(s1, t4s, _mm256_mul_pd(s2, t3s));
+            let (y1, y4) = avx2_odd_finish::<SAFE, INV>(a1, ib1, w(1), w(4));
+            let (y2, y3) = avx2_odd_finish::<SAFE, INV>(a2, ib2, w(2), w(3));
             _mm256_storeu_pd(p(0), y0);
-            avx2_odd_store::<SAFE>(a1, ib1, p(1), p(4), w(1), w(4), inv);
-            avx2_odd_store::<SAFE>(a2, ib2, p(2), p(3), w(2), w(3), inv);
+            _mm256_storeu_pd(p(1), y1);
+            _mm256_storeu_pd(p(2), y2);
+            _mm256_storeu_pd(p(3), y3);
+            _mm256_storeu_pd(p(4), y4);
         }
         7 => {
-            let (u1, v1) = avx2_odd_pair::<SAFE, ZP>(p(1), p(6), w(1), w(6), inv);
-            let (u2, v2) = avx2_odd_pair::<SAFE, ZP>(p(2), p(5), w(2), w(5), inv);
-            let (u3, v3) = avx2_odd_pair::<SAFE, ZP>(p(3), p(4), w(3), w(4), inv);
+            let (u1, v1) = avx2_odd_pair::<SAFE, ZP, INV>(p(1), p(6), w(1), w(6));
+            let (u2, v2) = avx2_odd_pair::<SAFE, ZP, INV>(p(2), p(5), w(2), w(5));
+            let (u3, v3) = avx2_odd_pair::<SAFE, ZP, INV>(p(3), p(4), w(3), w(4));
             let y0 = _mm256_add_pd(_mm256_add_pd(x0, u1), _mm256_add_pd(u2, u3));
-            if !ZP {
-                _mm256_storeu_pd(p(0), y0);
-            }
             let (c1, c2, c3) = (_mm256_set1_pd(R7_C1), _mm256_set1_pd(R7_C2), _mm256_set1_pd(R7_C3));
             let r1 = _mm256_fmadd_pd(c3, u3, _mm256_fmadd_pd(c2, u2, _mm256_fmadd_pd(c1, u1, x0)));
             let r2 = _mm256_fmadd_pd(c1, u3, _mm256_fmadd_pd(c3, u2, _mm256_fmadd_pd(c2, u1, x0)));
@@ -2999,33 +2964,36 @@ unsafe fn avx2_odd_step<const R: usize, const SAFE: bool, const ZP: bool>(
                 _mm256_permute_pd::<0x5>(v2),
                 _mm256_permute_pd::<0x5>(v3),
             );
-            let (s1, s2, s3) = (avx2_alt_sign(R7_S1, inv), avx2_alt_sign(R7_S2, inv), avx2_alt_sign(R7_S3, inv));
+            let (s1, s2, s3) = (avx2_alt_sign(R7_S1, INV), avx2_alt_sign(R7_S2, INV), avx2_alt_sign(R7_S3, INV));
             let iq1 = _mm256_fmadd_pd(s3, v3s, _mm256_fmadd_pd(s2, v2s, _mm256_mul_pd(s1, v1s)));
             let iq2 = _mm256_fnmadd_pd(s1, v3s, _mm256_fnmadd_pd(s3, v2s, _mm256_mul_pd(s2, v1s)));
             let iq3 = _mm256_fmadd_pd(s2, v3s, _mm256_fnmadd_pd(s1, v2s, _mm256_mul_pd(s3, v1s)));
-            if ZP {
-                _mm256_storeu_pd(p(0), y0);
-            }
-            avx2_odd_store::<SAFE>(r1, iq1, p(1), p(6), w(1), w(6), inv);
-            avx2_odd_store::<SAFE>(r2, iq2, p(2), p(5), w(2), w(5), inv);
-            avx2_odd_store::<SAFE>(r3, iq3, p(3), p(4), w(3), w(4), inv);
+            let (y1, y6) = avx2_odd_finish::<SAFE, INV>(r1, iq1, w(1), w(6));
+            let (y2, y5) = avx2_odd_finish::<SAFE, INV>(r2, iq2, w(2), w(5));
+            let (y3, y4) = avx2_odd_finish::<SAFE, INV>(r3, iq3, w(3), w(4));
+            _mm256_storeu_pd(p(0), y0);
+            _mm256_storeu_pd(p(1), y1);
+            _mm256_storeu_pd(p(2), y2);
+            _mm256_storeu_pd(p(3), y3);
+            _mm256_storeu_pd(p(4), y4);
+            _mm256_storeu_pd(p(5), y5);
+            _mm256_storeu_pd(p(6), y6);
         }
         _ => unreachable!(),
     }
 }
 
+// `INV` is a const so the loop has no per-step direction branch and keeps no `inv` on the stack.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_feature = "avx512f", allow(dead_code))]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn avx2_odd_loop<const R: usize, const ZP: bool, const PF: bool>(
+unsafe fn avx2_odd_loop<const R: usize, const ZP: bool, const PF: bool, const INV: bool>(
     buf: *mut Complex,
     total: usize,
     len: usize,
     leg: usize,
     tw: *const Complex,
     whole: usize,
-    inv: bool,
     pa: usize,
 ) {
     let (stride, end, pa_f, tw_f) = (2 * leg, 2 * whole, 2 * pa, tw as *const f64);
@@ -3043,8 +3011,8 @@ unsafe fn avx2_odd_loop<const R: usize, const ZP: bool, const PF: bool>(
                     }
                 }
             }
-            avx2_odd_step::<R, false, ZP>(base, tw_f, stride, off, inv);
-            avx2_odd_step::<R, true, ZP>(base, tw_f, stride, off + 4, inv);
+            avx2_odd_step::<R, false, ZP, INV>(base, tw_f, stride, off);
+            avx2_odd_step::<R, true, ZP, INV>(base, tw_f, stride, off + 4);
             off += 8;
         }
         if ZP {
@@ -3496,9 +3464,9 @@ impl_avx2_lanes!(Avx2, {
             let b = _mm256_loadu_pd(bp);
             if !inv {
                 _mm256_storeu_pd(ap, _mm256_add_pd(a, b));
-                _mm256_storeu_pd(bp, avx2_cmul_aos::<true>(_mm256_sub_pd(a, b), wp, false));
+                _mm256_storeu_pd(bp, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(a, b), wp, false));
             } else {
-                let bw = avx2_cmul_aos::<true>(b, wp, true);
+                let bw = avx2_cmul_aos::<SAFE>(b, wp, true);
                 _mm256_storeu_pd(ap, _mm256_add_pd(a, bw));
                 _mm256_storeu_pd(bp, _mm256_sub_pd(a, bw));
             }
@@ -3506,6 +3474,12 @@ impl_avx2_lanes!(Avx2, {
 
         let (a, b, tw_f, end) = (x as *mut f64, x.add(h) as *mut f64, tw as *const f64, 2 * h);
         let mut off = 0;
+        // Two pairs (64 B of twiddles) per iteration, as in `quad_fast`. The first reads its
+        // twiddles as two load-port `vmovddup`s of `wp` and `wp + 1`: `f64`s `off..off + 5`, inside
+        // the table (`end` is a multiple of 8) and, since `top_rad2` starts on a 64-byte boundary
+        // like every twiddle sub-table, lent or cached, inside one cache line. The second keeps
+        // the single 32 B load, as its `wp + 1` would cross into the next line and, on the last
+        // pair, run past the table.
         while off < end {
             step::<false, ZP>(a.add(off), b.add(off), tw_f.add(off), inv);
             let off2 = off + 4;
@@ -3789,10 +3763,12 @@ impl_avx2_lanes!(Avx2, {
         prefetch: Option<usize>,
     ) -> bool {
         debug_assert!(whole.is_multiple_of(4) && (!ZP || (!inv && total == len)));
-        if let Some(pa) = prefetch {
-            avx2_odd_loop::<R, ZP, true>(buf, total, len, leg, tw, whole, inv, pa);
-        } else {
-            avx2_odd_loop::<R, ZP, false>(buf, total, len, leg, tw, whole, inv, 0);
+        // `ZP` only runs forward (asserted above), so the inverse arms need no zero-padded copy.
+        match (inv, prefetch) {
+            (false, Some(pa)) => avx2_odd_loop::<R, ZP, true, false>(buf, total, len, leg, tw, whole, pa),
+            (false, None) => avx2_odd_loop::<R, ZP, false, false>(buf, total, len, leg, tw, whole, 0),
+            (true, Some(pa)) => avx2_odd_loop::<R, false, true, true>(buf, total, len, leg, tw, whole, pa),
+            (true, None) => avx2_odd_loop::<R, false, false, true>(buf, total, len, leg, tw, whole, 0),
         }
         true
     }
