@@ -2,7 +2,7 @@
 //! convolutions, and big-integer products & squares.
 
 use bigbits_fft::dev::{dyn_fft_table, transform, FftBackward, FftForward};
-use bigbits_fft::{Complex, Convolution, Product, Shape, Tuning};
+use bigbits_fft::{Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -138,5 +138,100 @@ fn bench_product_tables(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_complex_fft, bench_convolution, bench_product, bench_product_tables);
+fn bench_spectrum(c: &mut Criterion) {
+    let mut group = c.benchmark_group("spectrum");
+    let t = Tuning::default();
+    for n in [1024usize, 4096, 16_384] {
+        let plan = SpectrumPlan::new(Shape::Span { len: n }, &t).unwrap();
+        let w = plan.spectrum_len();
+        let cx = make_complex(n / 2);
+        let rx: Vec<f64> = cx.iter().map(|z| z.re).collect();
+        let ix: Vec<i64> = (0..n / 2).map(|k| ((k as i64 * 13_337) % 65_536) - 32_768).collect();
+        let iy: Vec<i64> = (0..n / 2).map(|k| ((k as i64 * 27_109) % 65_536) - 32_768).collect();
+        let (mut bx, mut by, mut ba) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+        {
+            let mut s_reuse = plan.zeroed(&mut bx);
+            group.bench_with_input(BenchmarkId::new("fwd_complex", n), &n, |b, _| {
+                b.iter(|| plan.forward_into(black_box(&cx), black_box(&mut s_reuse)));
+            });
+            group.bench_with_input(BenchmarkId::new("fwd_real", n), &n, |b, _| {
+                b.iter(|| plan.forward_real_into(black_box(&rx), black_box(&mut s_reuse)));
+            });
+            group.bench_with_input(BenchmarkId::new("fwd_i64", n), &n, |b, _| {
+                b.iter(|| plan.forward_i64_into(black_box(&ix), black_box(&mut s_reuse)));
+            });
+        }
+        let sx = plan.forward_i64(&ix, &mut bx);
+        let sy = plan.forward_i64(&iy, &mut by);
+        {
+            let mut acc = plan.zeroed(&mut ba);
+            group.bench_with_input(BenchmarkId::new("mul_add", n), &n, |b, _| {
+                b.iter(|| {
+                    acc.clear();
+                    acc.mul_add(black_box(&sx), black_box(&sy));
+                    black_box(acc.error_bound());
+                });
+            });
+            group.bench_with_input(BenchmarkId::new("mul_add_shifted", n), &n, |b, _| {
+                b.iter(|| {
+                    acc.clear();
+                    acc.mul_add_shifted(black_box(&sx), black_box(&sy), 17, 2.0, Sign::Plus);
+                    black_box(acc.error_bound());
+                });
+            });
+        }
+        let mut out = vec![0i64; n];
+        group.bench_with_input(BenchmarkId::new("e2e_i64", n), &n, |b, _| {
+            b.iter(|| {
+                let mut acc = plan.zeroed(&mut ba);
+                acc.mul_add(black_box(&sx), black_box(&sy));
+                plan.invert_i64(acc, black_box(&mut out)).unwrap();
+                black_box(&out);
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_mt_cached_product(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mt_cached_product_6t");
+    let t = Tuning::default();
+    let threads = 6usize;
+    let iters_per_thread = 200usize;
+    for n in [64usize, 128, 256] {
+        let a = make_limbs(n, 11);
+        let b_in = make_limbs(n, 22);
+        let prod = Product::new(n, n, &t).unwrap();
+        // Warm cache once before measuring steady-state contention.
+        let mut warm_out = vec![0u64; 2 * n];
+        let mut warm_scr = vec![0u64; prod.scratch_len()];
+        prod.mul(&a, &b_in, &mut warm_out, &mut warm_scr).unwrap();
+        group.bench_with_input(BenchmarkId::new("mul", n), &n, |b, _| {
+            b.iter(|| {
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| {
+                            let mut out = vec![0u64; 2 * n];
+                            let mut scr = vec![0u64; prod.scratch_len()];
+                            for _ in 0..iters_per_thread {
+                                black_box(prod.mul(black_box(&a), black_box(&b_in), &mut out, &mut scr).unwrap());
+                            }
+                        });
+                    }
+                });
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_complex_fft,
+    bench_convolution,
+    bench_product,
+    bench_product_tables,
+    bench_spectrum,
+    bench_mt_cached_product
+);
 criterion_main!(benches);
