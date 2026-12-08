@@ -12,7 +12,7 @@ use crate::bound::{
 };
 use crate::dev::{fft_natural_order, fft_transform_order, product_raw, transform};
 use crate::product::{digit_norm_sq, recombine};
-use crate::simd::{cadd, cap_lanes, csub, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
+use crate::simd::{backends, cadd, cap_lanes, csub, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
 use crate::size::{
     fft_table_points, find_product_digits, next_part_size, product_scratch_words, product_table_words, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
@@ -35,8 +35,10 @@ const RELEASE: bool = !cfg!(debug_assertions);
 const SLACK: f64 = 1.0 + 1.0 / (1u64 << 40) as f64;
 const BETA_U: f64 = BETA as f64 / 65_536.0;
 
+// Runs `f` under every backend this CPU runs: scalar, then NEON / `simd128`, or AVX2 unfused, AVX2+FMA
+// and AVX-512F, with the uncapped (widest) one last as `cap == usize::MAX`.
 fn each_backend(mut f: impl FnMut(usize, &'static str)) {
-    for (cap, name) in [(1, "scalar"), (usize::MAX, "native SIMD")] {
+    for (cap, name) in backends() {
         cap_lanes(cap);
         f(cap, name);
     }
@@ -589,9 +591,9 @@ fn test_tables_are_bit_identical_across_backends() {
     for n in test_sizes(if RELEASE { 1 << 15 } else { 1 << 9 }, 1) {
         cap_lanes(1);
         let scalar = build(2 * n);
-        for cap in [2, 4, usize::MAX] {
+        for (cap, name) in backends() {
             cap_lanes(cap);
-            assert!(build(2 * n) == scalar, "tables differ from scalar at n={n} with {cap} lanes");
+            assert!(build(2 * n) == scalar, "tables differ from scalar at n={n} on {name}");
         }
     }
     cap_lanes(usize::MAX);

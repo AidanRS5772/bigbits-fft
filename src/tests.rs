@@ -167,14 +167,224 @@ fn test_shuffle_tables() {
 fn test_the_cpu_is_asked_as_std_asks() {
     use crate::simd::cpu;
     let found = cpu::found();
-    let std_avx2 = std::is_x86_feature_detected!("avx2");
+    let std_avx2 = std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("avx2");
     let std_fma = std::is_x86_feature_detected!("fma");
-    let std_avx512 = std::is_x86_feature_detected!("avx512f")
+    let std_avx512 = std_avx2
+        && std::is_x86_feature_detected!("avx512f")
         && std::is_x86_feature_detected!("fma")
         && std::is_x86_feature_detected!("f16c");
     assert_eq!(found & cpu::AVX2 != 0, std_avx2, "AVX2 mismatch against std");
     assert_eq!(found & cpu::AVX2_FMA != 0, std_avx2 && std_fma, "AVX2+FMA mismatch against std");
     assert_eq!(found & cpu::AVX512F != 0, std_avx512, "AVX-512F mismatch against std");
+}
+
+// COR-L1: YMM code needs CPUID's AVX bit, and the AVX-512 kernels (which also run AVX2 code) need AVX2.
+#[test]
+fn test_cpu_decode_requires_avx_before_avx2_and_avx2_before_avx512() {
+    use crate::simd::cpu::*;
+    let one = XSAVE | OSXSAVE | AVX | FMA | F16C;
+    let seven = AVX2_BIT | AVX512F_BIT;
+    let xcr0 = XCR0_YMM | XCR0_ZMM | 1;
+    let all = AVX2 | AVX2_FMA | AVX512F;
+    assert_eq!(decode(7, one, seven, xcr0), all);
+    assert_eq!(decode(0x20, one, seven, xcr0), all);
+    assert_eq!(decode(6, one, seven, xcr0), 0, "no leaf 7");
+    assert_eq!(decode(7, one & !XSAVE, seven, xcr0), 0, "no XSAVE");
+    assert_eq!(decode(7, one & !OSXSAVE, seven, xcr0), 0, "no OSXSAVE");
+    assert_eq!(decode(7, one, seven, 0x3), 0, "OS saves no YMM state");
+    assert_eq!(decode(7, one, seven, XCR0_YMM | 1), AVX2 | AVX2_FMA, "OS saves no ZMM state");
+    assert_eq!(decode(7, one & !AVX, seven, xcr0), 0, "AVX2 and AVX-512F without AVX");
+    assert_eq!(decode(7, one, AVX512F_BIT, xcr0), 0, "AVX-512F without AVX2");
+    assert_eq!(decode(7, one & !FMA, seven, xcr0), AVX2, "no FMA");
+    assert_eq!(decode(7, one & !F16C, seven, xcr0), AVX2 | AVX2_FMA, "no F16C");
+    assert_eq!(decode(7, one, AVX2_BIT, xcr0), AVX2 | AVX2_FMA, "no AVX-512F");
+}
+
+// COR-L3 / PERF2-L4: each lane cap selects the backend it names wherever the CPU (or build) has it, so
+// the per-backend tests reach AVX2 unfused, AVX2+FMA and AVX-512F, not just scalar and native.
+#[test]
+fn test_lane_caps_select_every_backend() {
+    use crate::simd::dispatch_mode;
+    let mode_at = |cap| {
+        cap_lanes(cap);
+        dispatch_mode()
+    };
+    assert_eq!(mode_at(1), 1, "scalar");
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        assert_eq!(mode_at(2), 2, "2-lane SIMD");
+        assert_eq!(mode_at(usize::MAX), 2, "native");
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    assert_eq!(mode_at(usize::MAX), 1, "native");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let fixed = cfg!(all(target_feature = "avx2", target_feature = "fma"));
+        let avx2 = fixed || (std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("avx2"));
+        let fma = fixed || (avx2 && std::is_x86_feature_detected!("fma"));
+        let avx512 = cfg!(target_feature = "avx512f")
+            || (fma && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("f16c"));
+        assert_eq!(mode_at(2), 1, "x86-64 has no 2-lane backend");
+        if avx2 {
+            assert_eq!(mode_at(3), 3, "AVX2 unfused");
+        }
+        if fma {
+            assert_eq!(mode_at(4), 4, "AVX2+FMA");
+        }
+        if avx512 {
+            assert_eq!(mode_at(8), 8, "AVX-512F");
+        }
+        // Uncapped is the widest backend the build dispatches: AVX-512F at run time only in generic
+        // builds (which route it to the AVX2+FMA kernels in production, PERF2-L4).
+        let widest = if cfg!(target_feature = "avx512f") || (!fixed && avx512) {
+            8
+        } else if fma {
+            4
+        } else if avx2 {
+            3
+        } else {
+            1
+        };
+        assert_eq!(mode_at(usize::MAX), widest, "uncapped");
+        let production = if cfg!(target_feature = "avx512f") { widest } else { widest.min(4) };
+        assert_eq!(crate::simd::routed(widest), production, "production");
+        assert_eq!(mode_at(production), production, "production backend under its own cap");
+    }
+    // `backends()` (what the per-backend tests loop over) lists each distinct backend once, the
+    // uncapped one last.
+    let listed: Vec<usize> = crate::simd::backends().iter().map(|&(cap, _)| mode_at(cap)).collect();
+    let mut want: Vec<usize> = [1, 2, 3, 4, 8].into_iter().filter(|&mode| mode_at(mode) == mode).collect();
+    let native = mode_at(usize::MAX);
+    want.retain(|&mode| mode != native);
+    want.push(native);
+    assert_eq!(listed, want, "backends()");
+    cap_lanes(usize::MAX);
+}
+
+// PERF2-L4 / COR-L3: tests that loop over a fixed caps list (`[1, 2, 4, usize::MAX]`, `[1, usize::MAX]`)
+// meant lane counts with `usize::MAX` as the widest backend. Routing AVX-512F CPUs to AVX2+FMA in
+// production must not change what those caps select, or such lists silently stop running AVX-512.
+#[test]
+fn test_fixed_cap_lists_keep_their_backends() {
+    use crate::simd::{capped, routed};
+    // The lane-count caps as they were before PERF2-L4 (3 = AVX2 unfused has 4 lanes).
+    let before = |widest: usize, cap: usize| {
+        let lanes = if widest == 3 { 4 } else { widest };
+        if lanes <= cap {
+            widest
+        } else if lanes == 8 && cap >= 4 {
+            4
+        } else {
+            1
+        }
+    };
+    for widest in [1, 2, 3, 4, 8] {
+        for cap in [1, 2, 4, usize::MAX] {
+            cap_lanes(cap);
+            assert_eq!(capped(widest), before(widest, cap), "cap {cap} with widest backend {widest}");
+        }
+    }
+    cap_lanes(usize::MAX);
+    for mode in [1, 2, 3, 4] {
+        assert_eq!(routed(mode), mode);
+    }
+    assert_eq!(routed(8), if cfg!(target_feature = "avx512f") { 8 } else { 4 });
+}
+
+// Exactly `r * r >= y` for positive finite `r` and `y`, in integers.
+fn square_at_least(r: f64, y: f64) -> bool {
+    fn parts(x: f64) -> (u128, i32) {
+        let bits = x.to_bits();
+        let (exp, frac) = ((bits >> 52) as i32, (bits & ((1u64 << 52) - 1)) as u128);
+        if exp == 0 {
+            (frac, -1074)
+        } else {
+            (frac | (1u128 << 52), exp - 1075)
+        }
+    }
+    let ((mr, er), (my, ey)) = (parts(r), parts(y));
+    let (a, ea, b, eb) = (mr * mr, 2 * er, my, ey);
+    let (ta, tb) = (127 - a.leading_zeros() as i32 + ea, 127 - b.leading_zeros() as i32 + eb);
+    if ta != tb {
+        return ta > tb;
+    }
+    if ea >= eb {
+        a << (ea - eb) >= b
+    } else {
+        a >= b << (eb - ea)
+    }
+}
+
+// The `f64`s `up_sqrt` is held to: every binade edge, subnormals, `f64::MAX`, exact squares and their
+// neighbours, rounded squares and their neighbours, and random bit patterns.
+fn up_sqrt_samples() -> Vec<f64> {
+    let mut rng = StdRng::seed_from_u64(0x5157);
+    let mut xs = vec![f64::MAX, f64::MIN_POSITIVE, f64::EPSILON, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 1e300, 1e-300];
+    let pow2 = |k: i32| if k >= -1022 { f64::from_bits(((k + 1023) as u64) << 52) } else { f64::from_bits(1u64 << (k + 1074)) };
+    let neighbours = |xs: &mut Vec<f64>, x: f64| {
+        if x == 0.0 {
+            return;
+        }
+        for x in [f64::from_bits(x.to_bits() - 1), x, f64::from_bits(x.to_bits() + 1)] {
+            if x > 0.0 && x.is_finite() {
+                xs.push(x);
+            }
+        }
+    };
+    for k in -1074..=1023 {
+        neighbours(&mut xs, pow2(k));
+    }
+    for bits in 1..=64u64 {
+        xs.push(f64::from_bits(bits));
+        xs.push(f64::from_bits((1u64 << 52) - bits));
+    }
+    let count = if cfg!(debug_assertions) { 4_000 } else { 60_000 };
+    for _ in 0..count {
+        // An exact square: a 26-bit significand at any exponent whose square is a normal `f64`.
+        let r = (rng.gen_range(1u64..1 << 26) as f64) * pow2(rng.gen_range(-480..=485));
+        neighbours(&mut xs, r * r);
+        // A rounded square and its neighbours.
+        let r = f64::from_bits(rng.gen_range(f64::MIN_POSITIVE.to_bits()..f64::MAX.sqrt().to_bits()));
+        neighbours(&mut xs, r * r);
+        // Any positive finite `f64`, subnormal or normal.
+        xs.push(f64::from_bits(rng.gen_range(1..f64::INFINITY.to_bits())));
+        xs.push(f64::from_bits(rng.gen_range(1..1u64 << 52)));
+    }
+    xs
+}
+
+// API-M8: `up_sqrt` is `sqrt` rounded upward, the least `f64` whose square reaches its argument, so `std`
+// and `no_std` builds agree to the bit (exact squares come out exact).
+#[test]
+fn test_up_sqrt_is_the_least_upper_root() {
+    use crate::simd::up_sqrt;
+    for x in up_sqrt_samples() {
+        let r = up_sqrt(x);
+        assert!(r.is_finite() && r > 0.0, "up_sqrt({x:e}) = {r:e}");
+        assert!(square_at_least(r, x), "up_sqrt({x:e}) = {r:e} is below sqrt");
+        let below = f64::from_bits(r.to_bits() - 1);
+        assert!(!square_at_least(below, x), "up_sqrt({x:e}) = {r:e} is not the least upper root");
+    }
+    for (x, want) in [(0.0, 0.0), (-0.0, 0.0), (4.0, 2.0), (0.25, 0.5), (f64::MIN_POSITIVE, f64::from_bits((1023 - 511) << 52))] {
+        assert_eq!(up_sqrt(x).to_bits(), f64::to_bits(want), "up_sqrt({x:e})");
+    }
+    for x in [-1.0, -f64::MIN_POSITIVE, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert_eq!(up_sqrt(x), f64::INFINITY, "up_sqrt({x:e})");
+    }
+}
+
+// API-M8 / PERF-M8.1: the hardware path (`std`'s `sqrt`, or the `core::arch` instruction in `no_std`)
+// and the Newton fallback (`wasm32` without `simd128`) return the same bits.
+#[test]
+fn test_up_sqrt_paths_agree() {
+    use crate::simd::{up_root_newton, up_root_rounded, up_sqrt, up_sqrt_with};
+    for x in up_sqrt_samples() {
+        let (rounded, newton) = (up_sqrt_with(x, up_root_rounded), up_sqrt_with(x, up_root_newton));
+        assert_eq!(rounded.to_bits(), newton.to_bits(), "up_sqrt({x:e}): hardware {rounded:e}, Newton {newton:e}");
+        assert_eq!(up_sqrt(x).to_bits(), rounded.to_bits(), "up_sqrt({x:e})");
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+        assert_eq!(crate::simd::sqrt_instruction(x).to_bits(), x.sqrt().to_bits(), "core::arch sqrt({x:e})");
+    }
 }
 
 #[test]
@@ -236,8 +446,9 @@ fn test_large_roundtrip_and_depth_first() {
 
 #[test]
 fn test_vector_lanes_agree_with_scalar() {
-    let native_lanes = fft_lanes();
     let t = Tuning::default().with_leaf_log(6);
+    // Every backend this CPU runs (AVX2 unfused, AVX2+FMA and AVX-512F included), against scalar.
+    let backends = crate::simd::backends();
 
     for n in test_sizes(1536, 0) {
         let x = complex_vec(n, 2000 + n as u64);
@@ -251,11 +462,14 @@ fn test_vector_lanes_agree_with_scalar() {
             (fwd, bwd)
         };
         let (scalar_fwd, scalar_bwd) = run(1);
-        let (simd_fwd, simd_bwd) = run(usize::MAX);
-        let rel_f = max_diff(&simd_fwd, &scalar_fwd) / max_norm(&scalar_fwd);
-        let rel_b = max_diff(&simd_bwd, &scalar_bwd) / max_norm(&scalar_bwd);
-        assert!(rel_f < 1e-12, "SIMD ({native_lanes} lanes) vs scalar forward mismatch at n={n}: {rel_f}");
-        assert!(rel_b < 1e-12, "SIMD ({native_lanes} lanes) vs scalar backward mismatch at n={n}: {rel_b}");
+        for &(cap, name) in &backends {
+            let (simd_fwd, simd_bwd) = run(cap);
+            let lanes = fft_lanes();
+            let rel_f = max_diff(&simd_fwd, &scalar_fwd) / max_norm(&scalar_fwd);
+            let rel_b = max_diff(&simd_bwd, &scalar_bwd) / max_norm(&scalar_bwd);
+            assert!(rel_f < 1e-12, "{name} ({lanes} lanes) vs scalar forward mismatch at n={n}: {rel_f}");
+            assert!(rel_b < 1e-12, "{name} ({lanes} lanes) vs scalar backward mismatch at n={n}: {rel_b}");
+        }
     }
 
     for &(la, lb) in &[(1, 1), (3, 5), (17, 19), (64, 64), (100, 150), (333, 277), (700, 512)] {
@@ -271,9 +485,11 @@ fn test_vector_lanes_agree_with_scalar() {
             (out, sq_out)
         };
         let (s_out, s_sq) = run(1);
-        let (v_out, v_sq) = run(usize::MAX);
-        assert_eq!(v_out, s_out, "Product mul SIMD vs scalar mismatch at {la}x{lb}");
-        assert_eq!(v_sq, s_sq, "Product sqr SIMD vs scalar mismatch at {la}");
+        for &(cap, name) in &backends {
+            let (v_out, v_sq) = run(cap);
+            assert_eq!(v_out, s_out, "Product mul {name} vs scalar mismatch at {la}x{lb}");
+            assert_eq!(v_sq, s_sq, "Product sqr {name} vs scalar mismatch at {la}");
+        }
     }
     cap_lanes(usize::MAX);
 }

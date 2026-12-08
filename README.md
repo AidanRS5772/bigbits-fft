@@ -225,7 +225,7 @@ fn main() -> Result<(), FftError> {
 ## Targets & SIMD
 
 - **AArch64**: NEON (`float64x2_t`, 2 `f64` lanes, hardware FMA, `vld2q_f64`/`vst2q_f64`, `vrndnq_f64`).
-- **x86-64**: AVX-512F (8 `f64` lanes, FMA) and AVX2+FMA (4 `f64` lanes, in-lane unpack layout with zero cross-lane permutes in wide passes), either compiled in (`-C target-cpu=native` / `-C target-feature=+avx512f`) or detected at runtime via `core`-only CPUID + XCR0 (works in `no_std`).
+- **x86-64**: AVX-512F (8 `f64` lanes, FMA) and AVX2+FMA (4 `f64` lanes, in-lane unpack layout with zero cross-lane permutes in wide passes), either compiled in (`-C target-cpu=native` / `-C target-feature=+avx512f`) or detected at runtime via `core`-only CPUID + XCR0 (works in `no_std`). Runtime detection runs AVX-512F CPUs on the AVX2+FMA kernels; only builds compiled with `avx512f` use AVX-512.
 - **WebAssembly**: `wasm32` with `simd128` (`v128`, 2 `f64` lanes) and scalar fallback without `simd128`.
 - **Supported sizes (Pass 1)**: `o * 2^k` for `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}` (radix-2/4 core under up to three outer radix-3, radix-5 and radix-7 stages).
 
