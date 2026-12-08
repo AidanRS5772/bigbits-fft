@@ -45,7 +45,8 @@
 //! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`): `MU`. Its
 //! out-of-place `ACC` variant (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an
 //! accumulator, one rounding a component (`LIMB_K_ACC`, "Limb spectra" below). Its shifted variant
-//! (`recombine_shift`: `shift_halves` between the two, twists from `spectrum::RunTwists`):
+//! (`recombine_shift`: `shift_halves` between the two, `shift_endpoints` at slots 0 and 1, twists
+//! from `spectrum::RunTwists`):
 //! `LIMB_MU_EVEN` (a twist) and `LIMB_MU_ODD` (an odd digit, twisted or not) in place of `MU`.
 //!
 //! A `2^t` core runs: untwiddled radix-2 (`t = 1`); top twiddled radix-2 (`t >= 3` odd);
@@ -889,8 +890,11 @@ pub(crate) fn operand_bound(m: usize, norm_a_sq: u128, norm_b_sq: u128) -> f64 {
 //   `BETA_W` (`spectrum::RunTwists`, `ShiftBases`' runs): `LIMB_MU_EVEN = MU + BETA_W + GAMMA`. An odd
 //   digit adds `fl(w~ oc)`, `w~` the pair's root (`BETA` in block 0, `BETA_W` past it):
 //   `LIMB_MU_ODD = LIMB_MU_EVEN + BETA_W + GAMMA`, with or without a twist. The `±2^rho` scale is
-//   exact, in `w_j`; its endpoint fix-ups are exact. `test_limb_constants_cover_derivation` derives
-//   `eps` on `shift_halves` itself (`Tracked`).
+//   exact, in `w_j`; its endpoint fix-ups (`shift_endpoints`) are exact.
+//   `test_limb_shift_constants_cover_derivation` derives `eps` on `shift_halves` itself (`Tracked`,
+//   every flag combination a kernel runs) and checks the endpoints round nothing;
+//   `test_shifted_recombination_stays_within_limb_mu` holds the whole kernel to `8 mu |s| |Za| |Zb|`
+//   against a double-double reference on every backend.
 // - **Adds.** `fl(acc + t)` errs by at most `u |acc + t|` a component, so the `j`-th add by at most
 //   `u ||acc_j||_1 <= u 8m Pi_j (1 + 2^-20)`: `(1 + rho_f)^2 (1 + mu) <= 1 + 2^-21` bounds a term's
 //   1-norm growth, and the earlier adds' errors `2 j u < 2^-25` (each `w >= 1`, so `S < 2^69` admits

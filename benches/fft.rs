@@ -1,8 +1,8 @@
 //! Benchmarks comparing `bigbits-fft` against `rustfft` on complex transforms, complex
-//! convolutions, and big-integer products & squares.
+//! convolutions, big-integer products & squares, and limb spectra.
 
 use bigbits_fft::dev::{dyn_fft_table, transform, FftBackward, FftForward};
-use bigbits_fft::{Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning};
+use bigbits_fft::{limb, Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -207,6 +207,74 @@ fn bench_spectrum(c: &mut Criterion) {
     group.finish();
 }
 
+// Limb spectra against `Product::mul` at the same limbs: a whole product (two forward transforms, a
+// product in the spectrum, a carried inversion), a middle product `long[2n - 1] x short[n]` (its band
+// of `n + 2` limbs from `n - 1`, against the whole product it replaces), and four shifted, signed
+// terms accumulated into one spectrum (`mul_add_terms`, no inversion).
+fn bench_limb(c: &mut Criterion) {
+    let mut group = c.benchmark_group("limb");
+    let t = Tuning::default();
+    for n in [256usize, 1024, 4096] {
+        let (a, b_in) = (make_limbs(n, 1), make_limbs(n, 2));
+        let prod = Product::new(n, n, &t).unwrap();
+        let mut out = vec![0u64; 2 * n];
+        let mut scr = vec![0u64; prod.scratch_len()];
+        group.bench_with_input(BenchmarkId::new("product_mul", n), &n, |b, _| {
+            b.iter(|| prod.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut scr).unwrap());
+        });
+        let plan = limb::SpectrumPlan::new(2 * n - 1, limb::SpectrumPlan::term_weight(n, n), &t).unwrap();
+        let w = plan.spectrum_len();
+        let mut store = vec![0u64; 2 * w];
+        group.bench_with_input(BenchmarkId::new("mul", n), &n, |b, _| {
+            b.iter(|| {
+                let (xs, ys) = store.split_at_mut(w);
+                let mut x = plan.forward(black_box(&a), xs);
+                x.mul_assign(&plan.forward(black_box(&b_in), ys));
+                plan.invert_carried(x, 0, black_box(&mut out)).unwrap()
+            });
+        });
+
+        let long = make_limbs(2 * n - 1, 3);
+        let mid = Product::new(2 * n - 1, n, &t).unwrap();
+        let mut whole = vec![0u64; 3 * n - 1];
+        let mut mid_scr = vec![0u64; mid.scratch_len()];
+        group.bench_with_input(BenchmarkId::new("product_middle", n), &n, |b, _| {
+            b.iter(|| mid.mul(black_box(&long), black_box(&a), black_box(&mut whole), &mut mid_scr).unwrap());
+        });
+        let plan = limb::SpectrumPlan::new(2 * n, limb::SpectrumPlan::term_weight(2 * n - 1, n), &t).unwrap();
+        let w = plan.spectrum_len();
+        let mut store = vec![0u64; 2 * w];
+        let mut band = vec![0u64; n + 2];
+        group.bench_with_input(BenchmarkId::new("middle", n), &n, |b, _| {
+            b.iter(|| {
+                let (xs, ys) = store.split_at_mut(w);
+                let mut x = plan.forward(black_box(&long), xs);
+                x.mul_assign(&plan.forward(black_box(&a), ys));
+                plan.invert_carried(x, n - 1, black_box(&mut band)).unwrap()
+            });
+        });
+
+        let ops: Vec<Vec<u64>> = (0..8).map(|i| make_limbs(n, 10 + i)).collect();
+        let shifts = [(0, Sign::Plus), (64, Sign::Minus), (16 * 7 + 3, Sign::Plus), (1, Sign::Minus)];
+        let terms = shifts.iter().map(|&(shift, _)| limb::SpectrumPlan::term_weight(n, n) << (shift % 16)).sum();
+        let plan = limb::SpectrumPlan::new(2 * n + 2, terms, &t).unwrap();
+        let w = plan.spectrum_len();
+        let mut store = vec![0u64; 9 * w];
+        let (acc_s, rest) = store.split_at_mut(w);
+        let spectra: Vec<limb::Spectrum> = rest.chunks_exact_mut(w).zip(&ops).map(|(s, x)| plan.forward(x, s)).collect();
+        let list: Vec<(&limb::Spectrum, &limb::Spectrum, u64, Sign)> =
+            shifts.iter().enumerate().map(|(j, &(shift, sign))| (&spectra[2 * j], &spectra[2 * j + 1], shift, sign)).collect();
+        group.bench_with_input(BenchmarkId::new("mul_add_4", n), &n, |b, _| {
+            b.iter(|| {
+                let mut acc = plan.zeroed(&mut *acc_s);
+                acc.mul_add_terms(black_box(&list));
+                black_box(acc.error_bound())
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_mt_cached_product(c: &mut Criterion) {
     let mut group = c.benchmark_group("mt_cached_product_6t");
     let t = Tuning::default();
@@ -246,6 +314,7 @@ criterion_group!(
     bench_product,
     bench_product_tables,
     bench_spectrum,
+    bench_limb,
     bench_mt_cached_product
 );
 criterion_main!(benches);

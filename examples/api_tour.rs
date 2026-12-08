@@ -384,7 +384,37 @@ fn limb_spectra() -> Result<(), FftError> {
         (*wv, borrow) = (s as u64, s >> 64);
     }
     assert_eq!((out, borrow), (want, 0));
-    println!("limb: a b + c d in one carried inversion; a square modulo B^{m} - 1; ntt-style columns; shifted terms");
+
+    // A middle product `long[2 s - 1] x short[s]` (`nr_rcp`'s): its plan of `2 s` limbs, one product
+    // in the spectrum, and the band from limb `s - 1`, `s + 2` limbs, carried. The band leaves out
+    // the digits below it, so it is the product's limbs less the spill from below: under `2^34`
+    // units of its first limb. The plan guarantees every `s` to 2,990 (checks them to 10,642).
+    let s = 300;
+    let (long, short) = (limbs(2 * s - 1, 25), limbs(s, 26));
+    let plan = limb::SpectrumPlan::new(2 * s, limb::SpectrumPlan::term_weight(2 * s - 1, s), &t)?;
+    assert!(plan.guaranteed());
+    let w = plan.spectrum_len();
+    let (xs, ys) = store[..2 * w].split_at_mut(w);
+    let mut x = plan.forward(&long, xs);
+    x.mul_assign(&plan.forward(&short, ys));
+    let bound = x.error_bound();
+    let mut band = vec![0u64; s + 2];
+    let carry = plan.invert_carried(x, s - 1, &mut band)?;
+    let product = schoolbook(&long, &short);
+    let mut borrow = 0i128;
+    let spill: Vec<u64> = product[s - 1..2 * s + 1]
+        .iter()
+        .zip(&band)
+        .map(|(&p, &l)| {
+            let d = p as i128 - l as i128 + borrow;
+            borrow = d >> 64;
+            d as u64
+        })
+        .collect();
+    let (low, rest) = (spill[0], &spill[1..]);
+    assert!((rest.iter().all(|&l| l == 0) && low < 1 << 34) || (rest.iter().all(|&l| l == u64::MAX) && low > 0u64.wrapping_sub(1 << 34)));
+    assert!(carry.unsigned_abs() < 1 << 35);
+    println!("limb: a b + c d in one carried inversion; a square modulo B^{m} - 1; ntt-style columns; shifted terms; a middle product of {s} limbs (error bound {bound:.3e})");
     Ok(())
 }
 

@@ -2063,13 +2063,17 @@ fn half_rounding(out: Tc) -> f64 {
 }
 
 // `LIMB_MU_EVEN` and `LIMB_MU_ODD` (`bound.rs`, "Limb spectra"), derived on `shift_halves` itself
-// (`Tracked`): each output half's rounding relative to the half it comes from, at roots all around
-// the circle, plus the error of each root it is multiplied by (`BETA_W`: the twist, and an odd
-// digit's pair root `w~`). A scale `±2^rho` alone rounds nothing.
+// (`Tracked`) under every flag combination a kernel runs (`(ODD, SCALED, TWIST)`: none, a scale, a
+// twist, one digit, one digit and a scale, one digit and a twist): each output half's rounding
+// relative to the half it comes from, at roots all around the circle, plus the error of each root it
+// is multiplied by (`BETA_W`: the twist, and an odd digit's pair root `w~`). Each half is checked to
+// be the exact shift of the halves (`(w O, E)`, then `tau` or `s`), a scale (of either sign) to round
+// nothing, and the endpoints (`shift_endpoints`, every combination) to be exact permutations, signs
+// and scales.
 #[test]
 fn test_limb_shift_constants_cover_derivation() {
     use crate::bound::{LIMB_MU_EVEN, LIMB_MU_ODD};
-    use crate::product::shift_halves;
+    use crate::product::{shift_endpoints, shift_halves};
     let bw = BETA_W as f64 / 65_536.0;
     let input = |i: usize| {
         let mut v = Tracked::ZERO;
@@ -2080,34 +2084,188 @@ fn test_limb_shift_constants_cover_derivation() {
         let (sin, cos) = (turn * core::f64::consts::TAU).sin_cos();
         (Tracked::splat(cos), Tracked::splat(sin))
     };
+    // `(re, im)` of a half as complex coefficients on the inputs `(E, O)` (inputs 0, 1 and 2, 3).
+    let coefs = |h: Tc| -> [(f64, f64); 2] {
+        let at = |i: usize| (h.0.lin[2 * i].hi, h.1.lin[2 * i].hi);
+        for i in 0..2 {
+            let (a, b) = ((h.0.lin[2 * i + 1].hi, h.1.lin[2 * i + 1].hi), at(i));
+            assert!((a.0 + b.1).abs() < 1e-12 && (a.1 - b.0).abs() < 1e-12, "a shifted half is not complex-linear");
+        }
+        [at(0), at(1)]
+    };
+    let close = |got: [(f64, f64); 2], want: [(f64, f64); 2], what: &str| {
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g.0 - w.0).abs() < 1e-12 && (g.1 - w.1).abs() < 1e-12, "{what}: {got:?} for {want:?}");
+        }
+    };
+    let cmul = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
     let (mut even, mut odd) = (0.0f64, 0.0f64);
     let steps = if RELEASE { 48 } else { 16 };
     let turns: Vec<f64> = (0..steps).map(|i| i as f64 / steps as f64).chain([0.125 + 1e-3, 0.3711, 0.6180]).collect();
     for &tw in &turns {
         for &ww in &turns {
-            let halves = ((input(0), input(1)), (input(2), input(3)));
-            let one = Tracked::splat(1.0);
-            SOURCES.with(|s| s.borrow_mut().clear());
-            let (ec, oc) = shift_halves::<Tracked, false, false, true>(halves, root(ww), root(tw), one);
-            even = even.max(half_rounding(ec) + bw).max(half_rounding(oc) + bw);
-            SOURCES.with(|s| s.borrow_mut().clear());
-            let (ec, oc) = shift_halves::<Tracked, true, false, true>(halves, root(ww), root(tw), one);
-            odd = odd.max(half_rounding(ec) + 2.0 * bw).max(half_rounding(oc) + bw);
-            SOURCES.with(|s| s.borrow_mut().clear());
-            let (ec, oc) = shift_halves::<Tracked, true, false, false>(halves, root(ww), root(tw), one);
-            assert_eq!(half_rounding(oc), 0.0, "an odd digit's moved half rounds");
-            odd = odd.max(half_rounding(ec) + bw);
+            let (t, w) = (root(tw), root(ww));
+            let (tv, wv) = ((t.0.konst.unwrap(), t.1.konst.unwrap()), (w.0.konst.unwrap(), w.1.konst.unwrap()));
+            for s in [1.0, -32_768.0] {
+                macro_rules! shifted {
+                    ($odd:literal, $scaled:literal, $twist:literal) => {{
+                        SOURCES.with(|src| src.borrow_mut().clear());
+                        let halves = ((input(0), input(1)), (input(2), input(3)));
+                        let (ec, oc) = shift_halves::<Tracked, $odd, $scaled, $twist>(halves, w, t, Tracked::splat(s));
+                        // The exact shift: `(E, O)`, or `(w O, E)`, times `tau` or `s` (`tau` carries `s`
+                        // in the kernels; here it is a unit root).
+                        let (one, zero) = ((1.0, 0.0), (0.0, 0.0));
+                        let (mut we, mut wo) = if $odd { ([zero, wv], [one, zero]) } else { ([one, zero], [zero, one]) };
+                        let k = if $twist { tv } else if $scaled { (s, 0.0) } else { one };
+                        we = we.map(|c| cmul(c, k));
+                        wo = wo.map(|c| cmul(c, k));
+                        let what = format!("(odd {}, scaled {}, twist {}) at {tw}, {ww}, s {s}", $odd, $scaled, $twist);
+                        close(coefs(ec), we, &what);
+                        close(coefs(oc), wo, &what);
+                        // Roots each half is multiplied by: the twist, and (odd) `w~` on the even half.
+                        let roots = |moved: bool| f64::from(u8::from($twist) + u8::from($odd && moved));
+                        let scale = if $scaled { s.abs() } else { 1.0 };
+                        let (re, ro) = (half_rounding(ec) / scale, half_rounding(oc) / scale);
+                        if !$twist && !$odd {
+                            assert_eq!(SOURCES.with(|src| src.borrow().len()), 0, "{what}: an unshifted or scaled half rounds");
+                        }
+                        if $odd && !$twist {
+                            assert_eq!(ro, 0.0, "{what}: an odd digit's moved half rounds");
+                        }
+                        (re + bw * roots(true), ro + bw * roots(false))
+                    }};
+                }
+                let _ = shifted!(false, false, false);
+                let _ = shifted!(false, true, false);
+                let (e, o) = shifted!(false, false, true);
+                even = even.max(e).max(o);
+                for (e, o) in [shifted!(true, false, false), shifted!(true, true, false), shifted!(true, false, true)] {
+                    odd = odd.max(e).max(o);
+                }
+            }
         }
     }
-    // A scale alone, of either sign, is exact.
-    SOURCES.with(|s| s.borrow_mut().clear());
-    let halves = ((input(0), input(1)), (input(2), input(3)));
-    let _ = shift_halves::<Tracked, false, true, false>(halves, root(0.1), root(0.2), Tracked::splat(-32_768.0));
-    assert!(SOURCES.with(|s| s.borrow().is_empty()), "a scale rounds");
+    // The endpoints: slot 0 to `(Oc, Ec)` and slot 1 to `(-Oc, Ec)` for one digit, both times `s` and
+    // `s1` for a twist or scale, with no rounding.
+    for (s, s1) in [(1.0, 1.0), (1.0, -1.0), (-32_768.0, 32_768.0), (2.0, 2.0)] {
+        macro_rules! ends {
+            ($odd:literal, $scale:literal) => {{
+                SOURCES.with(|src| src.borrow_mut().clear());
+                let (e0, e1) = shift_endpoints::<Tracked, $odd, $scale>(((input(0), input(1)), (input(2), input(3))), (Tracked::splat(s), Tracked::splat(s1)));
+                assert_eq!(SOURCES.with(|src| src.borrow().len()), 0, "endpoints (odd {}, scale {}) round", $odd, $scale);
+                let (k0, k1) = if $scale { (s, s1) } else { (1.0, 1.0) };
+                let want: [(usize, f64); 4] = if $odd { [(1, k0), (0, k0), (3, -k1), (2, k1)] } else { [(0, k0), (1, k0), (2, k1), (3, k1)] };
+                for (out, (from, k)) in [e0.0, e0.1, e1.0, e1.1].iter().zip(want) {
+                    for i in 0..4 {
+                        let c = if i == from { k } else { 0.0 };
+                        assert_eq!((out.lin[i].hi, out.lin[i].lo), (c, 0.0), "endpoints (odd {}, scale {}), s {s}, s1 {s1}", $odd, $scale);
+                    }
+                }
+            }};
+        }
+        ends!(false, false);
+        ends!(false, true);
+        ends!(true, false);
+        ends!(true, true);
+    }
     for (name, committed, need) in [("LIMB_MU_EVEN", LIMB_MU_EVEN, even), ("LIMB_MU_ODD", LIMB_MU_ODD, odd)] {
         let got = (committed - MU) as f64 / 65_536.0;
         assert!(got >= need, "{name}: {got}u past MU below its derivation {need}u");
         assert!(got < need + 1e-3, "{name}: {got}u past MU loose against {need}u");
     }
     println!("limb shift constants: even {even:.6}u, odd {odd:.6}u past MU");
+}
+
+// The shifted recombination (`recombine_shift`, `limb::Spectrum::mul_add_shifted`'s kernel) against a
+// double-double reference, as `test_recombination_stays_within_mu` holds the plain one: every flag
+// combination (one digit, twists, scales of both signs, squares) and its endpoints, on every backend,
+// within `8 mu |s| |Za| |Zb|` summed over the points, `mu` the kernel's constant (`MU`, `LIMB_MU_EVEN`
+// or `LIMB_MU_ODD`).
+#[test]
+fn test_shifted_recombination_stays_within_limb_mu() {
+    use crate::bound::{LIMB_MU_EVEN, LIMB_MU_ODD};
+    use crate::product::recombine_shift;
+    let t = Tuning::default();
+    let mut rng = StdRng::seed_from_u64(97);
+    let mut worst = [0.0f64; 3];
+    let scale = |a: DdC, s: f64| DdC { re: Dd { hi: a.re.hi * s, lo: a.re.lo * s }, im: Dd { hi: a.im.hi * s, lo: a.im.lo * s } };
+    for m in test_sizes(if RELEASE { 1 << 13 } else { 1 << 8 }, 1) {
+        let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
+        let lent = ProductLent::build(2 * m, &mut words);
+        let roots = exact_roots(&lent.complex, m);
+        for kind in 0..2 {
+            let spectrum = |rng: &mut StdRng| -> Vec<Complex> {
+                (0..m)
+                    .map(|k| match kind {
+                        0 => Complex::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0)),
+                        _ => if k % 61 < 3 { Complex::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0)) } else { Complex::ZERO },
+                    })
+                    .collect()
+            };
+            let (za, zb0) = (spectrum(&mut rng), spectrum(&mut rng));
+            for sqr in [false, true] {
+                let zb = if sqr { za.clone() } else { zb0.clone() };
+                let mut nat_a: Vec<DdC> = za.iter().map(|&z| ddc(z)).collect();
+                let mut nat_b: Vec<DdC> = zb.iter().map(|&z| ddc(z)).collect();
+                fft_natural_order(&mut nat_a, &t);
+                fft_natural_order(&mut nat_b, &t);
+                // The product's halves `(4 E_k, 4 O_k)` at every natural `k`.
+                let halves: Vec<(DdC, DdC)> = (0..m)
+                    .map(|k| {
+                        let mk = (m - k) % m;
+                        let (ea, da) = (dc_add(nat_a[k], dc_conj(nat_a[mk])), dc_sub(nat_a[k], dc_conj(nat_a[mk])));
+                        let (eb, db) = (dc_add(nat_b[k], dc_conj(nat_b[mk])), dc_sub(nat_b[k], dc_conj(nat_b[mk])));
+                        let oa = DdC { re: da.im, im: da.re.neg() };
+                        let ob = DdC { re: db.im, im: db.re.neg() };
+                        (dc_add(ea.mul(eb), oa.mul(ob).mul(root_dd(k, m))), dc_add(ea.mul(ob), oa.mul(eb)))
+                    })
+                    .collect();
+                let norm = |z: &[Complex]| z.iter().map(|c| c.re * c.re + c.im * c.im).sum::<f64>().sqrt();
+                let digits = [0, 0, 1, 2, 3, 2 * m - 1, m, m + 1, 2 * rng.gen_range(1..m), 2 * rng.gen_range(1..m) + 1];
+                for (i, &d) in digits.iter().enumerate() {
+                    let (e, odd) = (d / 2, d % 2 == 1);
+                    let s = if i % 2 == 0 { 1.0 } else { -1.0 } * f64::from(1u32 << (3 * i % 16));
+                    let s1 = if e % 2 == 1 { -s } else { s };
+                    // The exact shift: `(E, O)` to `(w O, E)` for one digit, both times `w^(e k) s`.
+                    let mut want: Vec<DdC> = (0..m)
+                        .map(|k| {
+                            let (ec, oc) = halves[k];
+                            let (ec, oc) = if odd { (oc.mul(root_dd(k, m)), ec) } else { (ec, oc) };
+                            let tau = scale(root_dd(e * k % m, m), s);
+                            let (ec, oc) = (ec.mul(tau), oc.mul(tau));
+                            dc_add(ec, DdC { re: oc.im.neg(), im: oc.re })
+                        })
+                        .collect();
+                    fft_transform_order(&mut want, &t);
+                    let (which, mu) = if odd { (2, LIMB_MU_ODD) } else if e != 0 { (1, LIMB_MU_EVEN) } else { (0, MU) };
+                    let allowed = 8.0 * (mu as f64 / 65_536.0 * U) * s.abs() * norm(&za) * norm(&zb);
+                    each_backend(|_, on| {
+                        let mut got = vec![Complex::new(f64::NAN, f64::NAN); m];
+                        let mut slot = core::mem::MaybeUninit::uninit();
+                        let twists = (e != 0).then(|| RunTwists::init(&mut slot, m, e, s, 16 << (i % 4)));
+                        let zbs: &[Complex] = if sqr { &[] } else { &zb };
+                        macro_rules! go {
+                            ($sqr:literal, $odd:literal) => {
+                                match (e != 0, s != 1.0) {
+                                    (true, _) => recombine_shift::<$sqr, true, $odd, false, true>(&mut got, &za, zbs, lent.recombine, &roots, twists, (s, s1)),
+                                    (false, true) => recombine_shift::<$sqr, true, $odd, true, false>(&mut got, &za, zbs, lent.recombine, &roots, None, (s, s1)),
+                                    (false, false) => recombine_shift::<$sqr, true, $odd, false, false>(&mut got, &za, zbs, lent.recombine, &roots, None, (s, s1)),
+                                }
+                            };
+                        }
+                        match (sqr, odd) {
+                            (true, true) => go!(true, true),
+                            (true, false) => go!(true, false),
+                            (false, true) => go!(false, true),
+                            (false, false) => go!(false, false),
+                        }
+                        let ratio = got.iter().zip(&want).map(|(&g, &w)| dc_dist(g, w)).sum::<f64>() / allowed;
+                        assert!(ratio <= 1.0, "shifted recombination at m={m}, {d} digits, s {s} (sqr {sqr}, {on}): {ratio} of 8 mu |s| |Za| |Zb|");
+                        worst[which] = worst[which].max(ratio);
+                    });
+                }
+            }
+        }
+    }
+    println!("shifted recombination: worst {:.4} (scaled), {:.4} (twisted), {:.4} (odd) of 8 mu |s| |Za| |Zb|", worst[0], worst[1], worst[2]);
 }

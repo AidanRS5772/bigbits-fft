@@ -255,6 +255,24 @@ pub(crate) fn shift_halves<V: Lanes, const ODD: bool, const SCALED: bool, const 
     }
 }
 
+// A shifted term's self-conjugate endpoints (`recombine_to`'s slots 0 and 1, `w = +1` and `-1`),
+// their real halves `(Ec, Oc)` as `(re, im)`: one digit (`ODD`) maps slot 0's to `(Oc, Ec)` and slot
+// 1's to `(-Oc, Ec)`; a twist or scale (`SCALE`) multiplies them by `s` and `s1 = (-1)^e s`, powers of
+// two. Every op is exact (`bound.rs`, "Limb spectra").
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn shift_endpoints<V: Lanes, const ODD: bool, const SCALE: bool>(
+    (e0, e1): ((V, V), (V, V)),
+    (s, s1): (V, V),
+) -> ((V, V), (V, V)) {
+    let (e0, e1) = if ODD { ((e0.1, e0.0), (e1.1.vneg(), e1.0)) } else { (e0, e1) };
+    if SCALE {
+        ((e0.0.vmul(s), e0.1.vmul(s)), (e1.0.vmul(s1), e1.1.vmul(s1)))
+    } else {
+        (e0, e1)
+    }
+}
+
 // Stages'-order real-FFT recombination: `za[k], za[m-k]` (+ `zb` if `!SQR`) -> `4 Zc` in `dst`,
 // stored (`!ACC`; `dst` may be `za`, in place) or added to `dst` by `cadd` (`ACC`: one rounding a
 // component, `bound::LIMB_K_ACC`); shifted as `shift_halves` (`tau_f` the twists from `fwd_off` on, `s`).
@@ -379,18 +397,19 @@ unsafe fn recombine_to<V: Lanes, const SQR: bool, const ACC: bool, const ODD: bo
 
     // Self-conjugate endpoints in block 0: slot 0 (`w = +1`) and slot 1 (`w = -1`). Their halves are
     // real, `(Ec, Oc)` as `(re, im)`: a digit's shift maps slot 0's to `(Oc, Ec)` and slot 1's to
-    // `(-Oc, Ec)`, and the twist there is `1` and `(-1)^e`, all exact.
+    // `(-Oc, Ec)`, and the twist there is `1` and `(-1)^e`, all exact (`shift_endpoints`).
     let (a0, a1) = (*za, *za.add(1));
     let (b0, b1) = if SQR { (a0, a1) } else { (*zb, *zb.add(1)) };
     let mut e0 = Complex::new(4.0 * (a0.re * b0.re + a0.im * b0.im), 4.0 * (a0.re * b0.im + a0.im * b0.re));
     let mut e1 = Complex::new(4.0 * (a1.re * b1.re - a1.im * b1.im), 4.0 * (a1.re * b1.im + a1.im * b1.re));
-    if ODD {
-        e0 = Complex::new(e0.im, e0.re);
-        e1 = Complex::new(-e1.im, e1.re);
-    }
-    if SCALED || TWIST {
-        e0 = Complex::new(e0.re * s, e0.im * s);
-        e1 = Complex::new(e1.re * s1, e1.im * s1);
+    if ODD || SCALED || TWIST {
+        let halves = ((e0.re, e0.im), (e1.re, e1.im));
+        let (f0, f1) = if SCALED || TWIST {
+            shift_endpoints::<f64, ODD, true>(halves, (s, s1))
+        } else {
+            shift_endpoints::<f64, ODD, false>(halves, (s, s1))
+        };
+        (e0, e1) = (Complex::new(f0.0, f0.1), Complex::new(f1.0, f1.1));
     }
     if ACC {
         let (d0, d1) = ((*dst).re, (*dst).im);

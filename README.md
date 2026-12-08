@@ -17,9 +17,12 @@ every length its transforms hold (`takes`).
 | 1 | `Product` | big integers' `u64` limbs in, carried product `u64` limbs out (balanced 16-bit digits, half-length stages'-order real-FFT packing) |
 | 2 | `Convolution` | two `Complex` (`f64`) sequences' linear or cyclic convolution |
 | 2 | `SpectrumPlan` | `Complex` operands kept as spectra in stages' order, shifted/scaled signed sums made there, inverted once |
+| 2 | `limb::SpectrumPlan` | big integers' `u64` limbs kept as spectra on `Product`'s transforms (`bigbits-ntt`'s `SpectrumPlan`), shifted signed sums of products made there, each proven exact and inverted once into limbs or `bigbits-ntt`'s columns |
 
 The entire public API is 10 names: `Complex`, `Product`, `Convolution`, `Shape`, `SpectrumPlan`,
-`Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, and `Tuning`. `cargo run --example api_tour`
+`Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, and `Tuning`, and the `limb` module, whose
+`SpectrumPlan`, `Spectrum`, `SpectrumStorage` and `Sign` are `bigbits-ntt`'s names (so BigBits
+switches with `use bigbits_fft::limb as fft`). `cargo run --example api_tour`
 exercises every name and checks every result.
 
 ### A product
@@ -175,6 +178,68 @@ reaches 1 or a value reaches `2^53`; `out` is then unspecified. `invert`, `inver
 `invert_real` and `invert_band_real` invert approximately. `Sign` composes with a signed `scale`:
 `add_shifted(&x, 0, -2.0, Sign::Minus)` adds `2 x`.
 
+### Limb spectra
+
+```rust
+use bigbits_fft::limb::{Sign, SpectrumPlan};
+use bigbits_fft::Tuning;
+
+fn main() -> Result<(), bigbits_fft::FftError> {
+    // x = 3 + 2^64 and y = 5, on a plan of 3 limbs for the weight of `x y` and `y^2`.
+    let (x, y) = ([3u64, 1], [5u64]);
+    let terms = SpectrumPlan::term_weight(2, 1) + SpectrumPlan::term_weight(1, 1);
+    let plan = SpectrumPlan::new(3, terms, &Tuning::default())?;
+    let w = plan.spectrum_len();
+    let mut store = vec![0u64; 3 * w];
+    let (xs, rest) = store.split_at_mut(w);
+    let (ys, acc) = rest.split_at_mut(w);
+    let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
+    // x y + 2^64 y^2 = 15 + 30 B (B = 2^64), carried into limbs.
+    let mut sum = plan.zeroed(&mut *acc);
+    sum.mul_add(&sx, &sy);
+    sum.mul_add_shifted(&sy, &sy, 64, Sign::Plus);
+    assert!(sum.error_bound() < 0.5);
+    let mut out = [0u64; 4];
+    assert_eq!(plan.invert_carried(sum, 0, &mut out)?, 0);
+    assert_eq!(out, [15, 30, 0, 0]);
+    // x y - 2^64 y^2 = 15 - 20 B, as `bigbits-ntt`'s columns: limbs under a signed 192-bit top.
+    let mut sum = plan.zeroed(acc);
+    sum.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sy, &sy, 64, Sign::Minus)]);
+    let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+    plan.invert(sum, &mut lo, &mut mid, &mut hi)?;
+    assert_eq!((lo, mid, hi), ([15, 20u64.wrapping_neg()], [0, u64::MAX], [0, u64::MAX]));
+    Ok(())
+}
+```
+
+`bigbits_fft::limb` keeps big integers' spectra between calls, as `bigbits-ntt`'s `SpectrumPlan`
+does: each operand is transformed once (`forward`: `Product`'s balanced 16-bit digits and
+half-length packing, the same kernels and bits), products and sums of products, shifted by any
+number of bits and signed, are made in the spectrum (`mul_assign`, `square`, `mul_add`,
+`mul_add_shifted`, `mul_add_terms`), and each result is brought back once: carried into limbs with
+a signed carry (`invert_carried`, for middle products and `B^m - 1` folds), or as `bigbits-ntt`'s
+`(lo, mid, hi)` columns (`invert`, `invert_band`), so the same accumulation code takes either.
+`SpectrumPlan::new(len, terms)` plans results of `len` limbs on `Product`'s transform for `len + 1`;
+`cyclic(m, terms)` plans them modulo `B^m - 1` on exactly `4 m` digits (`cyclic_len` gives the
+sizes). A spectrum's degree is at most 2: an operand's transform multiplies once.
+
+`terms` is a weight budget: a product of `a`- and `b`-limb operands weighs
+`term_weight(a, b) = ceil(sqrt((4a + 3)(4b + 3)))`, and a shift of `16 j + rho` bits `2^rho` times
+that. Every spectrum carries an exact upper bound on its error (`error_bound`), and every inversion
+proves its limbs or returns `FftError::Unproven`, from the bound alone before any transform (the
+limbs untouched) or after it from the measured rounding (the limbs then unspecified):
+- **guaranteed** (`guaranteed()`): every single product within the budget, always `Ok`;
+- **checked** per call: sums and shifted terms, and plans past the guarantee, from the operands'
+  exact digit norms;
+- **refused** at plan time past what a check can reach: `FftError::Imprecise`.
+
+| Use | Guaranteed | Checked |
+|---|---|---|
+| middle product `long[2s - 1] x short[s]` (`new(2s, term_weight(2s - 1, s))`) | `s` to 2,990 | to 10,642 |
+| square modulo `B^m - 1` (`cyclic(m, term_weight(m, m))`) | `m` to 4,096 | to 14,336 |
+
+Past them, and for every `Unproven`, use an NTT.
+
 ## Static callers & `no_std`
 
 With `default-features = false`, the crate is `#![no_std]` with **zero dependencies** and zero heap
@@ -192,6 +257,8 @@ never straddle a cache line, and the `EXTRA` words cover the skip.
 | `Convolution` | scratch | `Complex` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `6 N + 3` |
 | `SpectrumPlan` | tables | `Complex` | `TABLE_SLOPE`, `TABLE_EXTRA` | `4 N + 18` |
 | `SpectrumPlan` | spectrum | `Complex` | `SPECTRUM_SLOPE`, `SPECTRUM_EXTRA` | `4 N + 4` |
+| `limb::SpectrumPlan` | tables | `u64` | `TABLE_SLOPE`, `TABLE_EXTRA` | `7 len + 56` (`len` limbs) |
+| `limb::SpectrumPlan` | spectrum | `u64` | `SPECTRUM_SLOPE`, `SPECTRUM_EXTRA` | `5 len + 12` (`len` limbs) |
 
 ```rust
 use bigbits_fft::{FftError, Product, Tuning};
