@@ -39,8 +39,8 @@ impl FftDir for FftBackward {
     const INV: bool = true;
 }
 
-/// Tables for a complex transform: the process's cache ([`dyn_fft_table`]) or ones built in lent
-/// memory ([`SliceFftTwiddles`]). Sealed.
+/// Tables for a complex transform: the process's cache (`dyn_fft_table`, with `std`) or ones built
+/// in lent memory ([`SliceFftTwiddles`]). Sealed.
 pub trait FftTwiddles: Tables {}
 
 pub trait Tables: Send + Sync {
@@ -1039,6 +1039,7 @@ impl<'t> ProductLent<'t> {
         assert!(words.len() >= need_words, "a product's tables take {need_words} words and were lent {}", words.len());
         let m = digits / 2;
         let points = as_complex_mut(align_slice(&mut words[..need_words]));
+        debug_assert_eq!(points.as_ptr() as usize % ALIGN, 0, "product tables not on a 64-byte boundary");
         let (c_buf, r_buf) = points.split_at_mut(fft_table_points(m));
         let mut oracle_slot = MaybeUninit::<RootOracle>::uninit();
         let oracle = RootOracle::init(&mut oracle_slot, m);

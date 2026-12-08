@@ -75,12 +75,16 @@ pub enum FftError {
     Imprecise { len_a: usize, len_b: usize },
     /// A product of `len_a` and `len_b` limbs past `Product`'s a-priori guarantee whose operands
     /// the per-call check could not prove exact: their digits are too large. The output holds no
-    /// product. Multiply these operands with an NTT instead.
+    /// product: its first `len_a + len_b - 1` limbs are untouched when the check fails before the
+    /// transforms (from the digit norms) and unspecified when it fails after them (from the
+    /// rounding distance). Multiply these operands with an NTT instead.
     Unproven { len_a: usize, len_b: usize },
     /// An exact spectrum inversion of `len` coefficients could not be proven exact: its error
     /// bound (with any measured rounding distance) reached 1, an integer value exceeded exact
     /// `f64` integer precision, or a non-integer, non-real (for `invert_i64`), or non-finite
-    /// operand/scale entered the spectrum. The output holds no verified result.
+    /// operand/scale entered the spectrum. The output holds no verified result: it is untouched
+    /// when the inversion is refused before the backward FFT, and unspecified when the check fails
+    /// after it.
     UnprovenSpectrum { len: usize },
 }
 

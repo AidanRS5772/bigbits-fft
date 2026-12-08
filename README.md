@@ -168,8 +168,12 @@ for wraparound spectra mod `z^n - 1` (including `conj`, `mul_conj_assign`, and `
 Every `Spectrum` tracks a rigorous upper bound on its post-inversion floating-point error
 (`error_bound`, tightened dynamically via fused SIMD norm measurements across chained products
 and cancelling sums). Integer-valued and Gaussian-integer spectra can be inverted with an
-exactness proof via `invert_exact`, `invert_band_exact`, `invert_i64`, and `invert_band_i64`
-(returning `FftError::UnprovenSpectrum` before running the backward FFT if `error_bound() >= 1`).
+exactness proof via `invert_exact`, `invert_band_exact`, `invert_i64`, and `invert_band_i64`.
+They return `FftError::UnprovenSpectrum` before running the backward FFT if `error_bound() >= 1`,
+leaving `out` untouched, or after it if a bound in `[0.5, 1)` plus the measured rounding distance
+reaches 1 or a value reaches `2^53`; `out` is then unspecified. `invert`, `invert_band`,
+`invert_real` and `invert_band_real` invert approximately. `Sign` composes with a signed `scale`:
+`add_shifted(&x, 0, -2.0, Sign::Minus)` adds `2 x`.
 
 ## Static callers & `no_std`
 
@@ -203,7 +207,7 @@ impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
         Words { rows: [[0; N]; K], extra: [0; E] }
     }
     fn words(&mut self) -> &mut [u64] {
-        unsafe { std::slice::from_raw_parts_mut((self as *mut Self).cast(), K * N + E) }
+        unsafe { core::slice::from_raw_parts_mut((self as *mut Self).cast(), K * N + E) }
     }
 }
 

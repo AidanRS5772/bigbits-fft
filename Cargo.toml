@@ -2,8 +2,10 @@
 name = "bigbits-fft"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.91"
 description = "SIMD-accelerated f64 fast Fourier transforms: big-integer products via balanced 16-bit digits, complex convolutions and spectra, with no_std support"
 readme = "README.md"
+repository = "https://github.com/AidanRS5772/bigbits-fft"
 publish = false
 
 [dependencies]
