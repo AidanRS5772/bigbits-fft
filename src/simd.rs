@@ -208,30 +208,36 @@ pub(crate) fn max_nan(a: f64, b: f64) -> f64 {
     }
 }
 
-// Pure-core IEEE-754 round-to-nearest-even (bit-identical to `f64::round_ties_even` on finites).
+// Pure-core IEEE-754 round-to-nearest-even, bit-identical to `f64::round_ties_even` (which `core`
+// lacks) on every finite and infinite input, and NaN for NaN.
 #[inline(always)]
 pub(crate) fn round_ties_even(x: f64) -> f64 {
-    let bits = x.to_bits();
-    let sign = bits & (1u64 << 63);
-    let abs = bits & !(1u64 << 63);
-    // |x| >= 2^52, infinity, or NaN: already an integer or non-finite.
-    if abs >= (1023 + 52) << 52 {
-        return x;
+    // `FRINTN` is roundToIntegralTiesToEven; NEON is in the AArch64 baseline.
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a register-only NEON operation.
+    unsafe {
+        use core::arch::aarch64::{vdup_n_f64, vget_lane_f64, vrndn_f64};
+        vget_lane_f64::<0>(vrndn_f64(vdup_n_f64(x)))
     }
-    let exp = (abs >> 52) as i32 - 1023;
-    if exp < 0 {
-        // |x| < 1.0: ties at exact 0.5 round to 0.0 (even).
-        return f64::from_bits(sign | if abs > (1022u64 << 52) { 1023u64 << 52 } else { 0 });
+    #[cfg(not(target_arch = "aarch64"))]
+    round_ties_even_soft(x)
+}
+
+// `round_ties_even` from IEEE `+`/`-` alone (tested on every target).
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline(always)]
+pub(crate) fn round_ties_even_soft(x: f64) -> f64 {
+    const TWO_52: f64 = 4_503_599_627_370_496.0;
+    let a = abs_f64(x);
+    // False for NaN; `|x| >= 2^52` and the infinities are already integers.
+    if a < TWO_52 {
+        // `a + 2^52` lies in `[2^52, 2^53)`, whose ulp is 1: the sum rounds `a` to an integer, ties
+        // to even, and the subtraction is exact. The sign is `x`'s (`-0.3` -> `-0.0`).
+        let r = (a + TWO_52) - TWO_52;
+        f64::from_bits(r.to_bits() | (x.to_bits() & (1u64 << 63)))
+    } else {
+        x
     }
-    let frac_bits = 52 - exp as u32;
-    let half = 1u64 << (frac_bits - 1);
-    let mask = (1u64 << frac_bits) - 1;
-    let frac = abs & mask;
-    let mut out = abs & !mask;
-    if frac > half || (frac == half && (out & (1u64 << frac_bits)) != 0) {
-        out += 1u64 << frac_bits;
-    }
-    f64::from_bits(sign | out)
 }
 
 // IEEE-754 magic rounding bias `3 * 2^51`: for `|x| < 2^51`, `x + ROUND_MAGIC` rounds to even

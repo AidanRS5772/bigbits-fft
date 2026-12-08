@@ -5,7 +5,7 @@ use crate::dev::{
     fft_transform_order, find_fft_size, find_product_digits, product_raw, FftBackward, FftForward,
     FftSpectrum, SliceFftTwiddles, FFT_ODD_PARTS,
 };
-use crate::simd::{cap_lanes, max_nan, root_dd, round_ties_even, Complex};
+use crate::simd::{cap_lanes, max_nan, root_dd, round_ties_even, round_ties_even_soft, Complex};
 use crate::twiddles::{Tables, CACHE_FETCHES};
 use crate::{Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
@@ -85,6 +85,12 @@ pub(crate) fn test_sizes(max: usize, min_twos: u32) -> Vec<usize> {
 
 #[test]
 fn test_round_ties_even_matches_std() {
+    for round_ties_even in [round_ties_even, round_ties_even_soft] {
+        round_ties_even_matches_std(round_ties_even);
+    }
+}
+
+fn round_ties_even_matches_std(round_ties_even: fn(f64) -> f64) {
     let cases: &[f64] = &[
         0.0,
         0.25,
@@ -116,6 +122,19 @@ fn test_round_ties_even_matches_std() {
     for _ in 0..10_000 {
         let x: f64 = rng.gen_range(-1e15..1e15);
         assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "random mismatch at {x:?}");
+    }
+    // Random bit patterns (every exponent, subnormals and both signs), and halfway points by exponent.
+    for _ in 0..100_000 {
+        let x = f64::from_bits(rng.gen());
+        if !x.is_nan() {
+            assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "bits mismatch at {x:?}");
+        }
+    }
+    for e in 0..54 {
+        let half = (1u64 << e) as f64 - 0.5;
+        for x in [half, half + 1.0, -half, -half - 1.0] {
+            assert_eq!(round_ties_even(x).to_bits(), x.round_ties_even().to_bits(), "halfway mismatch at {x:?}");
+        }
     }
 }
 
