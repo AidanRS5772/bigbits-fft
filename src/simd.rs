@@ -1289,6 +1289,74 @@ impl Lanes for Neon {
         }
         true
     }
+    // 4 limbs per step: the AVX2 kernel's scale, magic-bias round to unsigned 52-bit digits, digit
+    // packing (lanes = limbs `k`, `k + 1`) and carry, with the `CHECK` distance kept in vectors.
+    #[inline(always)]
+    unsafe fn scale_and_accumulate_4<const CHECK: bool>(
+        coefs: *const f64,
+        out: *mut u64,
+        n_limbs: usize,
+        inv_s: f64,
+        carry: &mut i64,
+        dist: &mut f64,
+    ) -> bool {
+        use super::product::carry_limb;
+        use core::arch::aarch64::*;
+        debug_assert!(n_limbs.is_multiple_of(4));
+        let inv = vdupq_n_f64(inv_s);
+        let magic = vdupq_n_f64(ROUND_MAGIC);
+        // Two limbs from 8 coefficients at `p`: `(lo, hi)` per lane, as `limb_value` of the digits.
+        #[inline(always)]
+        unsafe fn pair<const CHECK: bool>(
+            p: *const f64,
+            inv: float64x2_t,
+            magic: float64x2_t,
+            dmax: &mut float64x2_t,
+        ) -> (uint64x2_t, uint64x2_t) {
+            let x = [vld1q_f64(p), vld1q_f64(p.add(2)), vld1q_f64(p.add(4)), vld1q_f64(p.add(6))];
+            let v = [0, 1, 2, 3].map(|i| vfmaq_f64(magic, x[i], inv));
+            if CHECK {
+                for i in 0..4 {
+                    let d = vabsq_f64(vsubq_f64(vmulq_f64(x[i], inv), vsubq_f64(v[i], magic)));
+                    *dmax = vmaxq_f64(*dmax, d);
+                }
+            }
+            // `u_k = d_k + 2^51` (`d_k` the signed digit); lanes: limb `k`, limb `k + 1`.
+            let mask52 = vdupq_n_u64((1u64 << 52) - 1);
+            let r = v.map(|v| vandq_u64(vreinterpretq_u64_f64(v), mask52));
+            let (u0, u1) = (vtrn1q_u64(r[0], r[2]), vtrn2q_u64(r[0], r[2]));
+            let (u2, u3) = (vtrn1q_u64(r[1], r[3]), vtrn2q_u64(r[1], r[3]));
+            // The bias of the packed `u_k` is `2^51 + ((1 << 3) + (1 << 19) + (1 << 35)) 2^64`.
+            let low16 = |u: uint64x2_t| vshlq_n_u64::<16>(vandq_u64(u, vdupq_n_u64(0xFFFF)));
+            let a = vaddq_u64(u0, low16(u1));
+            let b = vsubq_u64(vaddq_u64(vsraq_n_u64::<16>(u2, u1), low16(u3)), vdupq_n_u64(1 << 19));
+            let b2 = vsraq_n_u64::<32>(b, a);
+            let lo = vorrq_u64(vandq_u64(a, vdupq_n_u64(0xFFFF_FFFF)), vshlq_n_u64::<32>(b2));
+            let hi = vsubq_u64(vsraq_n_u64::<32>(vshrq_n_u64::<16>(u3), b2), vdupq_n_u64((1 << 3) | (1 << 19) | (1 << 35)));
+            (lo, hi)
+        }
+        let mut c = *carry;
+        let (mut d0, mut d1) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+        let mut k = 0;
+        while k < n_limbs {
+            let p = coefs.add(4 * k);
+            let (lo0, hi0) = pair::<CHECK>(p, inv, magic, &mut d0);
+            let (lo1, hi1) = pair::<CHECK>(p.add(8), inv, magic, &mut d1);
+            let dst = out.add(k);
+            *dst = carry_limb((vgetq_lane_u64::<0>(lo0), vgetq_lane_u64::<0>(hi0) as i64), &mut c);
+            *dst.add(1) = carry_limb((vgetq_lane_u64::<1>(lo0), vgetq_lane_u64::<1>(hi0) as i64), &mut c);
+            *dst.add(2) = carry_limb((vgetq_lane_u64::<0>(lo1), vgetq_lane_u64::<0>(hi1) as i64), &mut c);
+            *dst.add(3) = carry_limb((vgetq_lane_u64::<1>(lo1), vgetq_lane_u64::<1>(hi1) as i64), &mut c);
+            k += 4;
+        }
+        *carry = c;
+        if CHECK {
+            // `FMAX` propagates NaN, and so does `max_nan`.
+            let m = vmaxq_f64(d0, d1);
+            *dist = max_nan(*dist, max_nan(vgetq_lane_f64::<0>(m), vgetq_lane_f64::<1>(m)));
+        }
+        true
+    }
     // Fused radix-16 leaf: `pass_4(q=4)` + 4-point butterflies over each 16-point block, one complex
     // `(re, im)` per register. Same op graph as `double_layer(q=4)` + `narrow_radix4` up to product
     // fusion (`bound.rs` models a FMA as a rounded product then a rounded sum): `bfly4_core` adds,
