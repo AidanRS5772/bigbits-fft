@@ -333,6 +333,103 @@ fn bench_limb(c: &mut Criterion) {
     group.finish();
 }
 
+// A `len`-element window of `buf` that starts on a 4 KiB page boundary. Lent tables and buffers
+// all placed so are co-aligned mod 4096: the 4K-aliasing worst case (PERF2-H1) for a plan that
+// starts its data where the buffer starts.
+fn page_window<T: Clone>(buf: &mut Vec<T>, len: usize, fill: T) -> &mut [T] {
+    let size = std::mem::size_of::<T>();
+    buf.clear();
+    buf.resize(len + 4096 / size, fill);
+    let at = (buf.as_ptr() as usize).wrapping_neg() % 4096;
+    assert_eq!(at % size, 0, "a page boundary is not a whole number of elements in");
+    &mut buf[at / size..at / size + len]
+}
+
+// `Product` on lent tables and scratch both on page boundaries (`product_lent`), against the
+// cached plans of `product_limbs`. The sizes span power-of-two transforms from 1024 points (256
+// limbs) up and odd ones (300 limbs: 5 * 2^8 points on AArch64; 3000: 3 * 2^12; 7680: 15 * 2^11),
+// where `core_even` follows the outer stages' tables. Sizes are the planner's, so they may differ
+// by backend (`Product::transform_len`).
+fn bench_product_lent(c: &mut Criterion) {
+    let mut group = c.benchmark_group("product_lent");
+    let t = Tuning::default();
+    let (mut tables, mut scratch) = (Vec::new(), Vec::new());
+    for n in [256usize, 300, 1000, 3000, 4096, 7680, 8192, 15_809] {
+        let (a, b_in) = (make_limbs(n, 1), make_limbs(n, 2));
+        let tables = page_window(&mut tables, Product::table_len(n, n, &t).unwrap(), 0u64);
+        let prod = Product::new_in(n, n, tables, &t).unwrap();
+        let scr = page_window(&mut scratch, prod.scratch_len(), 0u64);
+        let mut out = vec![0u64; 2 * n];
+        group.bench_with_input(BenchmarkId::new("mul", n), &n, |b, _| {
+            b.iter(|| {
+                prod.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut *scr).unwrap();
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("sqr", n), &n, |b, _| {
+            b.iter(|| {
+                prod.sqr(black_box(&a), black_box(&mut out), &mut *scr).unwrap();
+            });
+        });
+    }
+    group.finish();
+}
+
+// `SpectrumPlan` and `Convolution` on lent tables, spectra, scratch and outputs all on page
+// boundaries. `conv_cyclic`'s plan length is its transform size, so it transforms `x` in the
+// caller's `out` itself, where it lies: a data layout choice can move only `y`'s transform there.
+fn bench_spectrum_lent(c: &mut Criterion) {
+    let mut group = c.benchmark_group("spectrum_lent");
+    let t = Tuning::default();
+    let (mut tables, mut bx, mut by, mut ba, mut scratch) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for n in [16_384usize, 65_536] {
+        let shape = Shape::Span { len: n };
+        let plan = SpectrumPlan::new_in(shape, page_window(&mut tables, SpectrumPlan::table_len(shape).unwrap(), Complex::ZERO), &t).unwrap();
+        let w = plan.spectrum_len();
+        let ix: Vec<i64> = (0..n / 2).map(|k| ((k as i64 * 13_337) % 65_536) - 32_768).collect();
+        let iy: Vec<i64> = (0..n / 2).map(|k| ((k as i64 * 27_109) % 65_536) - 32_768).collect();
+        let (bx, by, ba) = (page_window(&mut bx, w, Complex::ZERO), page_window(&mut by, w, Complex::ZERO), page_window(&mut ba, w, Complex::ZERO));
+        {
+            let mut s_reuse = plan.zeroed(&mut *bx);
+            group.bench_with_input(BenchmarkId::new("fwd_i64", n), &n, |b, _| {
+                b.iter(|| plan.forward_i64_into(black_box(&ix), black_box(&mut s_reuse)));
+            });
+        }
+        let sx = plan.forward_i64(&ix, &mut *bx);
+        let sy = plan.forward_i64(&iy, &mut *by);
+        let mut out = vec![0i64; n];
+        group.bench_with_input(BenchmarkId::new("e2e_i64", n), &n, |b, _| {
+            b.iter(|| {
+                let mut acc = plan.zeroed(&mut *ba);
+                acc.mul_add(black_box(&sx), black_box(&sy));
+                plan.invert_i64(acc, black_box(&mut out)).unwrap();
+                black_box(&out);
+            });
+        });
+
+        let (x, y) = (make_complex(n), make_complex(n + 1));
+        let shape = Shape::Cyclic { n };
+        let mut c_tables = Vec::new();
+        let conv = Convolution::new_in(shape, page_window(&mut c_tables, Convolution::table_len(shape).unwrap(), Complex::ZERO), &t).unwrap();
+        let scr = page_window(&mut scratch, conv.scratch_len(), Complex::ZERO);
+        let mut c_out = Vec::new();
+        let cout = page_window(&mut c_out, n, Complex::ZERO);
+        group.bench_with_input(BenchmarkId::new("conv_cyclic", n), &n, |b, _| {
+            b.iter(|| conv.mul(black_box(&x), black_box(&y[..n]), black_box(&mut *cout), &mut *scr));
+        });
+        let shape = Shape::Linear { a: n / 2, b: n / 2 };
+        let mut l_tables = Vec::new();
+        let mut l_scratch = Vec::new();
+        let conv = Convolution::new_in(shape, page_window(&mut l_tables, Convolution::table_len(shape).unwrap(), Complex::ZERO), &t).unwrap();
+        let scr = page_window(&mut l_scratch, conv.scratch_len(), Complex::ZERO);
+        let mut l_out = Vec::new();
+        let lout = page_window(&mut l_out, conv.len(), Complex::ZERO);
+        group.bench_with_input(BenchmarkId::new("conv_linear", n), &n, |b, _| {
+            b.iter(|| conv.mul(black_box(&x[..n / 2]), black_box(&y[..n / 2]), black_box(&mut *lout), &mut *scr));
+        });
+    }
+    group.finish();
+}
+
 fn bench_mt_cached_product(c: &mut Criterion) {
     let mut group = c.benchmark_group("mt_cached_product_6t");
     let t = Tuning::default();
@@ -372,7 +469,9 @@ criterion_group!(
     bench_product,
     bench_product_lopsided,
     bench_product_tables,
+    bench_product_lent,
     bench_spectrum,
+    bench_spectrum_lent,
     bench_limb,
     bench_mt_cached_product
 );
