@@ -2421,8 +2421,8 @@ impl Lanes for Wasm {
         }
         debug_assert!(n.is_multiple_of(16));
         let sign = wasm_i_sign(inv);
-        // Row `k` (`w1`, `w2`, `w3`), column `j` at `4 k + j`: `(wr, wr)`, and `(-wi, wi)` forward or
-        // `(wi, -wi)` backward.
+        // Rows `k = 1..3` (`w1`, `w2`, `w3`), column `j` at `4 (k - 1) + j`: `(wr, wr)`, and
+        // `(-wi, wi)` forward or `(wi, -wi)` backward.
         let mut wc = [f64x2_splat(0.0); 12];
         let mut ws = [f64x2_splat(0.0); 12];
         let mut t = 0;

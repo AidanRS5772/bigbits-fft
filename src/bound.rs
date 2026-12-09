@@ -44,7 +44,8 @@
 //! `test_neon_aos_kernels_match_generic_bit_for_bit`, `test_neon_recombine_matches_generic_bit_for_bit`).
 //! simd128's `leaf_16_fast` (no FMA) runs the unfused generic graph bit for bit the same way, `cmul` /
 //! `cmul_conj` as `fl(z (wr, wr)) + fl(swap(z) (∓wi, ±wi))` and `x ∓ i d` as `x + (swap(d) ^ sign)`
-//! (`test_neon_aos_kernels_match_generic_bit_for_bit` under WASI). So the constants below cover them
+//! (`test_neon_aos_kernels_match_generic_bit_for_bit` under WASI; `test_wasm_leaf_16_keeps_signed_zeros`
+//! for the exactly-1 twiddles it applies where NEON skips them). So the constants below cover them
 //! unchanged:
 //! - `pass_3/5/7` & `pass_odd_fast`: `bfly3/5/7_core` + twiddles (AVX2: `avx2_cmul_aos` fused `cmul`;
 //!   NEON: the generic graph);

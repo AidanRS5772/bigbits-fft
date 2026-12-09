@@ -156,7 +156,7 @@ step clippy-wasm-nostd --needs-target wasm32-wasip1 -- \
     cargo clippy --target wasm32-wasip1 --lib --no-default-features -- -D warnings
 step clippy-wasm-simd --needs-target wasm32-wasip1 -- \
     env CARGO_TARGET_DIR="$T/wasm-simd" RUSTFLAGS="-C target-feature=+simd128" \
-    cargo clippy --target wasm32-wasip1 --lib -- -D warnings
+    cargo clippy --target wasm32-wasip1 --lib --tests -- -D warnings
 step clippy-wasm-simd-nostd --needs-target wasm32-wasip1 -- \
     env CARGO_TARGET_DIR="$T/wasm-simd" RUSTFLAGS="-C target-feature=+simd128" \
     cargo clippy --target wasm32-wasip1 --lib --no-default-features -- -D warnings
