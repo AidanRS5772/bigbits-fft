@@ -221,7 +221,9 @@ impl<'t> Convolution<'t> {
     /// and room to start them on a 64-byte boundary wherever `scratch` starts: up to 3, or from
     /// 1024 points up to 255, to start them half a 4 KiB page from the plan's tables (see
     /// [`Product::scratch_len`](crate::Product::scratch_len)). The start is chosen from where the
-    /// scratch and the tables are, and the results never depend on it.
+    /// scratch and the tables are, and the results never depend on it. A plan whose
+    /// [`len`](Self::len) is its transform size (every cyclic one) transforms `x` in `out` itself,
+    /// where it lies.
     pub fn scratch_len(&self) -> usize {
         complex_scratch_points(self.size)
     }

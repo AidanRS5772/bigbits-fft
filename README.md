@@ -263,11 +263,16 @@ allocations. Every plan has a `new_in` constructor on caller-lent twiddle tables
 is bounded at compile time by linear `SLOPE` / `EXTRA` constants (even slopes counting elements or
 words per element/limb of each of two `N`-length operands: `SLOPE * N + EXTRA`). A buffer may
 start anywhere: each plan starts its data on a 64-byte boundary, so vector loads never straddle a
-cache line, and on transforms of 1024 points and more half a 4 KiB page from its tables, so that
-no twiddle load waits on an unrelated store at the same page offset (4K aliasing on x86-64). The
-start is chosen on each call from where the buffers are, so every placement runs alike and gives
-the same bits, and the room it takes is in the lengths and the bounds (`Product`'s scratch
-`EXTRA` of 511 words is mostly that room).
+cache line. On transforms of 1024 points and more, `Product`'s scratch, `SpectrumPlan`'s spectra
+and `Convolution`'s scratch also start half a 4 KiB page from the plan's tables, so that no
+twiddle load waits on an unrelated store at the same page offset (4K aliasing on x86-64). That
+start is chosen on each call from where the buffers are, so wherever they are lent those buffers
+run alike, and every placement gives the same bits; the room it takes is in the lengths and the
+bounds (`Product`'s scratch `EXTRA` of 511 words is mostly that room). Two buffers are used where
+they lie: a `Convolution` whose length is its transform size (every cyclic one) transforms one
+operand in the caller's `out`, and `limb::Spectrum` storage starts on its first 64-byte boundary
+only. Smaller transforms also start their data on the first boundary, so their speed may still
+depend on where the caller puts the buffers.
 
 | Plan | Buffer | Element | Constants | Bound (`N` by `N`) |
 |---|---|---|---|---|

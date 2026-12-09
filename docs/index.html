@@ -430,9 +430,9 @@
                     <td><code>Product</code></td>
                     <td><code>scratch</code></td>
                     <td><code>u64</code></td>
-                    <td><code>2 * digits + 7</code> (64B aligned)</td>
+                    <td><code>2 * digits + 7</code> (64B aligned); <code>2 * digits + 511</code> from <code>m = digits / 2 &ge; 1024</code> (skew room)</td>
                     <td><code>SCRATCH_SLOPE</code>, <code>SCRATCH_EXTRA</code></td>
-                    <td class="num-col"><code>20 N + 7</code></td>
+                    <td class="num-col"><code>20 N + 511</code></td>
                   </tr>
                   <tr>
                     <td><code>Convolution</code></td>
@@ -446,7 +446,7 @@
                     <td><code>Convolution</code></td>
                     <td><code>scratch</code></td>
                     <td><code>Complex</code></td>
-                    <td><code>2 * size + 3</code> (64B aligned)</td>
+                    <td><code>2 * size + 3</code> (64B aligned); <code>2 * size + 255</code> from <code>size &ge; 1024</code> (skew room)</td>
                     <td><code>SCRATCH_SLOPE</code>, <code>SCRATCH_EXTRA</code></td>
                     <td class="num-col"><code>6 N + 3</code></td>
                   </tr>
@@ -462,7 +462,7 @@
                     <td><code>SpectrumPlan</code></td>
                     <td><code>spectrum</code></td>
                     <td><code>Complex</code></td>
-                    <td><code>size + 3</code> (0 when empty; 64B aligned)</td>
+                    <td><code>size + 3</code> (0 when empty; 64B aligned); <code>size + 255</code> from <code>size &ge; 1024</code> (skew room)</td>
                     <td><code>SPECTRUM_SLOPE</code>, <code>SPECTRUM_EXTRA</code></td>
                     <td class="num-col"><code>4 N + 4</code></td>
                   </tr>
@@ -474,7 +474,9 @@
               <code>L = len_a + len_b</code> (or <code>Shape::Span</code> / <code>Shape::Cyclic</code> length) with
               half-slopes <code>COMPLEX_TABLE_LINE = (2, 18)</code>, <code>COMPLEX_SCRATCH_LINE = (3, 3)</code>,
               <code>COMPLEX_SPECTRUM_LINE = (2, 4)</code>, <code>PRODUCT_TABLE_LINE = (7, 49)</code>,
-              <code>PRODUCT_SCRATCH_LINE = (10, 7)</code> (covering 64-byte alignment slack), then doubles them for
+              <code>PRODUCT_SCRATCH_LINE = (10, 511)</code> (covering 64-byte alignment slack and, from 1024-point
+              transforms, the skip of up to 511 words or 255 points that starts a data buffer half a 4 KiB page
+              from its tables; the complex slopes already absorb that skip), then doubles them for
               equal-length <code>N &times; N</code> operands so <code>SLOPE * (a + b) / 2 + EXTRA</code> works cleanly
               for asymmetric shapes too.
             </p>

@@ -1298,8 +1298,9 @@ impl<'t> Product<'t> {
     /// words, or on transforms of 1024 points and more ([`transform_len`](Self::transform_len)),
     /// up to 511, to start them half a 4 KiB page from the plan's tables. Two buffers at the
     /// same offset in a page make some x86-64 cores stall each twiddle load on an unrelated store
-    /// (4K aliasing); the start is chosen on every call from where `scratch` and the tables are,
-    /// so any placement runs alike, and the results never depend on it.
+    /// (4K aliasing); on those transforms the start is chosen on every call from where `scratch`
+    /// and the tables are, so any placement of `scratch` runs alike. The results never depend on
+    /// where it starts.
     pub fn scratch_len(&self) -> usize {
         product_scratch_words(self.digits).expect("checked at plan time")
     }

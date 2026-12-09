@@ -240,7 +240,8 @@ fn on_the_stack<const N: usize>() -> Result<(), FftError> {
     let a: [u64; N] = core::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let b: [u64; N] = core::array::from_fn(|i| !(i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
     // `14 N + 49` words of tables; `20 N + 511` of scratch: the digits, and room to start them half
-    // a 4 KiB page from the tables on transforms of 1024 points and up (`N = 512` here).
+    // a 4 KiB page from the tables on transforms of 1024 points and up (`N = 512` skews; `N = 64`,
+    // a 256-point transform, only aligns).
     assert_eq!((Product::TABLE_SLOPE, Product::TABLE_EXTRA), (14, 49));
     assert_eq!((Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA), (20, 511));
     let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();

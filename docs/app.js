@@ -61,10 +61,30 @@
     return m === core ? core / 2 : core;
   }
 
+  // Buffer sizes as `size.rs` counts them: lent tables pad each sub-table to 64 bytes
+  // (`FFT_TABLE_PAD` = 18 points), and a data buffer of a transform of `SKEW_FROM` points or more
+  // has room to start half a 4 KiB page from its tables (`SKEW_POINTS` / `SKEW_WORDS`), smaller
+  // ones only to reach a 64-byte boundary (3 points / 7 words).
+  const FFT_TABLE_PAD = 18;
+  const SKEW_FROM = 1024;
+  function fftTablePoints(n) {
+    return n <= 1 ? 0 : n - 1 + FFT_TABLE_PAD;
+  }
+  function leadPoints(n) {
+    return n >= SKEW_FROM ? 255 : 3;
+  }
+  function leadWords(m) {
+    return m >= SKEW_FROM ? 511 : 7;
+  }
+
   function productTableWords(digits) {
     if (digits === 0) return 0;
     const m = digits / 2;
-    return 2 * (Math.max(0, m - 1) + recombineTwLen(m));
+    return 2 * (fftTablePoints(m) + 3 + recombineTwLen(m)) + 7;
+  }
+
+  function productScratchWords(digits) {
+    return digits === 0 ? 0 : 2 * digits + leadWords(digits / 2);
   }
 
   function extractStages(n) {
@@ -1203,10 +1223,10 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
         transformN = m;
         const outLen = empty ? 0 : sum - 1;
         const tableWords = productTableWords(digits);
-        const scratchWords = 2 * digits;
+        const scratchWords = productScratchWords(digits);
         const nMax = Math.max(a, b);
-        const tableBound = 14 * nMax;
-        const scratchBound = 20 * nMax;
+        const tableBound = 14 * nMax + 49;
+        const scratchBound = 20 * nMax + 511;
         const pow2Digits = empty ? 0 : Math.pow(2, Math.ceil(Math.log2(Math.max(4, 4 * sum))));
         const savedPct = pow2Digits > 0 ? Math.max(0, (1 - digits / pow2Digits) * 100) : 0;
 
@@ -1214,12 +1234,12 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
           { k: "16-bit Digits / Packed m", v: empty ? "0" : `${fmtNum(digits)} / ${fmtNum(m)}`, sub: empty ? "Empty product" : `m = ${sizeParts(m).odd} × 2^${sizeParts(m).twos} Complex` },
           { k: "out_len()", v: `${fmtNum(outLen)} u64`, sub: formatBytes(outLen * 8) + " (+ top limb)" },
           { k: "table_len() [new_in]", v: `${fmtNum(tableWords)} u64`, sub: formatBytes(tableWords * 8) + ` (rec: ${empty ? 0 : recombineTwLen(m)} C)` },
-          { k: "scratch_len()", v: `${fmtNum(scratchWords)} u64`, sub: formatBytes(scratchWords * 8) + " (za + zb_buf)" },
+          { k: "scratch_len()", v: `${fmtNum(scratchWords)} u64`, sub: formatBytes(scratchWords * 8) + ` (za + zb_buf + ${empty ? 0 : leadWords(m)} lead)` },
         ];
 
         boundBars = [
-          { label: `tables: ${fmtNum(tableWords)} / ${fmtNum(tableBound)} u64 (14 * N)`, used: tableWords, max: Math.max(1, tableBound), cls: "amber" },
-          { label: `scratch: ${fmtNum(scratchWords)} / ${fmtNum(scratchBound)} u64 (20 * N)`, used: scratchWords, max: Math.max(1, scratchBound), cls: "cyan" },
+          { label: `tables: ${fmtNum(tableWords)} / ${fmtNum(tableBound)} u64 (14 * N + 49)`, used: tableWords, max: Math.max(1, tableBound), cls: "amber" },
+          { label: `scratch: ${fmtNum(scratchWords)} / ${fmtNum(scratchBound)} u64 (20 * N + 511)`, used: scratchWords, max: Math.max(1, scratchBound), cls: "cyan" },
         ];
 
         reuseHtml = empty
@@ -1230,11 +1250,11 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
         const len = empty ? 0 : a + b - 1;
         const size = empty ? 0 : findFftSize(len);
         transformN = size;
-        const tableLen = Math.max(0, size - 1);
-        const scratchLen = 2 * size;
+        const tableLen = fftTablePoints(size);
+        const scratchLen = size === 0 ? 0 : 2 * size + leadPoints(size);
         const nMax = Math.max(a, b);
-        const tableBound = 4 * nMax;
-        const scratchBound = 6 * nMax;
+        const tableBound = 4 * nMax + 18;
+        const scratchBound = 6 * nMax + 3;
         const pow2 = empty ? 0 : Math.pow(2, Math.ceil(Math.log2(Math.max(1, len))));
         const savedPct = pow2 > 0 ? Math.max(0, (1 - size / pow2) * 100) : 0;
 
@@ -1246,8 +1266,8 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
         ];
 
         boundBars = [
-          { label: `tables: ${fmtNum(tableLen)} / ${fmtNum(tableBound)} Complex (4 * N)`, used: tableLen, max: Math.max(1, tableBound), cls: "amber" },
-          { label: `scratch: ${fmtNum(scratchLen)} / ${fmtNum(scratchBound)} Complex (6 * N)`, used: scratchLen, max: Math.max(1, scratchBound), cls: "cyan" },
+          { label: `tables: ${fmtNum(tableLen)} / ${fmtNum(tableBound)} Complex (4 * N + 18)`, used: tableLen, max: Math.max(1, tableBound), cls: "amber" },
+          { label: `scratch: ${fmtNum(scratchLen)} / ${fmtNum(scratchBound)} Complex (6 * N + 3)`, used: scratchLen, max: Math.max(1, scratchBound), cls: "cyan" },
         ];
 
         reuseHtml = empty
@@ -1262,10 +1282,10 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
         } else {
           transformN = a;
         }
-        const tableLen = Math.max(0, transformN - 1);
-        const scratchLen = 2 * transformN;
-        const tableBound = 2 * transformN;
-        const scratchBound = 3 * transformN;
+        const tableLen = fftTablePoints(transformN);
+        const scratchLen = transformN === 0 ? 0 : 2 * transformN + leadPoints(transformN);
+        const tableBound = 2 * transformN + 18;
+        const scratchBound = 3 * transformN + 3;
 
         summaryCards = [
           { k: "Shape::Cyclic { n }", v: cyclicInvalid ? `Err(NotASize { n: ${fmtNum(a)} })` : fmtNum(a), sub: cyclicInvalid ? `cyclic_len(${fmtNum(a)}) = ${fmtNum(nextValid)}` : `${parts.odd} × 2^${parts.twos} (Valid)` },
@@ -1275,8 +1295,8 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
         ];
 
         boundBars = [
-          { label: `tables: ${fmtNum(tableLen)} / ${fmtNum(tableBound)} Complex (TABLE_SLOPE * n / 2 = 2n)`, used: tableLen, max: Math.max(1, tableBound), cls: "amber" },
-          { label: `scratch: ${fmtNum(scratchLen)} / ${fmtNum(scratchBound)} Complex (SCRATCH_SLOPE * n / 2 = 3n)`, used: scratchLen, max: Math.max(1, scratchBound), cls: "cyan" },
+          { label: `tables: ${fmtNum(tableLen)} / ${fmtNum(tableBound)} Complex (TABLE_SLOPE * n / 2 + TABLE_EXTRA = 2n + 18)`, used: tableLen, max: Math.max(1, tableBound), cls: "amber" },
+          { label: `scratch: ${fmtNum(scratchLen)} / ${fmtNum(scratchBound)} Complex (SCRATCH_SLOPE * n / 2 + SCRATCH_EXTRA = 3n + 3)`, used: scratchLen, max: Math.max(1, scratchBound), cls: "cyan" },
         ];
 
         reuseHtml = cyclicInvalid
@@ -1286,15 +1306,15 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
         // SpectrumPlan (Shape::Span { len: a })
         const size = a === 0 ? 0 : findFftSize(a);
         transformN = size;
-        const tableLen = size <= 1 ? 0 : size - 1 + 18;
-        const specLen = size === 0 ? 0 : size + 3;
+        const tableLen = fftTablePoints(size);
+        const specLen = size === 0 ? 0 : size + leadPoints(size);
         const tableBound = 2 * a + 18;
         const specBound = 2 * a + 4;
         const pow2 = a === 0 ? 0 : Math.pow(2, Math.ceil(Math.log2(a)));
         const savedPct = pow2 === 0 ? 0 : Math.max(0, (1 - size / pow2) * 100);
 
         summaryCards = [
-          { k: "spectrum_len() / size", v: fmtNum(specLen), sub: size === 0 ? "Empty span (0 Complex)" : `${fmtNum(size)} (${sizeParts(size).odd} × 2^${sizeParts(size).twos}) + 3 align` },
+          { k: "spectrum_len() / size", v: fmtNum(specLen), sub: size === 0 ? "Empty span (0 Complex)" : `${fmtNum(size)} (${sizeParts(size).odd} × 2^${sizeParts(size).twos}) + ${leadPoints(size)} lead` },
           { k: "plan.len() (Shape::Span)", v: `${fmtNum(a)} coeffs`, sub: formatBytes(a * 16) },
           { k: "table_len()", v: `${fmtNum(tableLen)} Complex`, sub: formatBytes(tableLen * 16) },
           { k: "1 Spectrum storage", v: formatBytes(specLen * 16), sub: `${fmtNum(specLen)} Complex (64B aligned)` },
