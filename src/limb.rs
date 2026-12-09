@@ -94,8 +94,9 @@ macro_rules! on_tables {
 /// exact:
 ///
 /// - **Linear** (`new`, [`new_in`](Self::new_in)): results of `len` limbs (and a carry
-///   limb), on [`Product`](crate::Product)'s transform for `len + 1` limbs, made longer where a
-///   longer one guarantees `terms`.
+///   limb), on the least transform [`Product`](crate::Product)'s search considers for `len + 1`
+///   limbs, made longer where a longer one guarantees `terms`. (`Product` itself may take a
+///   larger transform of the same tier where one is faster on the target; a limb plan does not.)
 /// - **Cyclic** (`cyclic`, [`cyclic_in`](Self::cyclic_in)): results modulo
 ///   `B^m - 1` (`B = 2^64`), on exactly `4 m` digits, for every `m` whose `2 m` points are a
 ///   transform size ([`cyclic_len`](Self::cyclic_len)).
@@ -1423,12 +1424,18 @@ mod tests {
                 assert_eq!((plan.len(), plan.is_empty(), plan.is_cyclic(), plan.terms()), (len, len == 0, false, terms));
             }
         }
-        // Squares: the plan for `2n - 1` limbs and one square's weight is `Product`'s for the
-        // square, and guaranteed exactly when it is (a square's weight is exact).
-        for n in [1, 100, 4095, 4096, 4097, 8000, 15_809] {
+        // Squares: the plan for `2n - 1` limbs and one square's weight is on the least size
+        // `Product`'s search finds for the square (a square's weight is exact), and guaranteed
+        // exactly when the square is. `Product`'s own plan is that size, or a faster one of the same
+        // tier (`bound.rs`, "Product plan cost"; on the M1 `n = 15` and `30` move, the others here
+        // do not); never a smaller one.
+        for n in [1, 15, 30, 100, 4095, 4096, 4097, 8000, 15_809] {
             let plan = SpectrumPlan::new(2 * n - 1, SpectrumPlan::term_weight(n, n), &t).unwrap();
             assert_eq!(plan.guaranteed(), Product::is_guaranteed(n, n), "{n}");
-            assert_eq!(plan.transform_len(), Product::new(n, n, &t).unwrap().digits(), "{n}");
+            assert_eq!(plan.transform_len(), find_product_plan_for(2 * n, norm_product(n, n)).unwrap().0, "{n}");
+            let product = Product::new(n, n, &t).unwrap();
+            assert!(plan.transform_len() <= product.digits(), "{n}");
+            assert_eq!(product.guarantees(n, n), plan.guaranteed(), "{n}");
         }
         let past = SpectrumPlan::term_weight(15_810, 15_810);
         assert_eq!(SpectrumPlan::new(2 * 15_810 - 1, past, &t).unwrap_err(), imprecise(2 * 15_810 - 1, past));

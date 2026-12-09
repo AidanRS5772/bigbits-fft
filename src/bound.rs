@@ -927,20 +927,47 @@ pub(crate) const fn max_checked_norm_product(digits: usize) -> u128 {
     (CHECKED_NORM_LIMIT - 1) / (k * k)
 }
 
-// Least `(digits, k_sq)` in the guaranteed range, else checked range, within table/scratch slopes.
+// `Product`'s plan for `len_a` by `len_b` limbs: `find_product_plan_for`'s least size of the pair's
+// tier, or the size of that tier `fastest_product_plan` measured faster.
 pub(crate) const fn find_product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     let Some(limbs) = len_a.checked_add(len_b) else { return None };
-    find_product_plan_for(limbs, norm_product(len_a, len_b))
+    let p = norm_product(len_a, len_b);
+    match find_product_plan_for(limbs, p) {
+        Some(least) => Some(fastest_product_plan(limbs, p, least)),
+        None => None,
+    }
+}
+
+// The most words of tables and scratch a plan holding `limbs` limbs may take: `PRODUCT_*_LINE`.
+#[inline(always)]
+const fn product_caps(limbs: usize) -> (u128, u128) {
+    (
+        PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128,
+        PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128,
+    )
+}
+
+// Whether a plan on `digits` holding `limbs` limbs keeps its tables and scratch within `PRODUCT_*_LINE`.
+#[inline(always)]
+const fn within_lines(limbs: usize, digits: usize) -> bool {
+    let (table_cap, scratch_cap) = product_caps(limbs);
+    match (product_table_words(digits), product_scratch_words(digits)) {
+        (Some(words), Some(scratch)) => words as u128 <= table_cap && scratch as u128 <= scratch_cap,
+        _ => false,
+    }
+}
+
+// `K^2` of the candidate `FFT_ODD_PARTS[part] << twos` limbs (`m = 2 * size` packed points).
+#[inline(always)]
+const fn candidate_k_sq(part: usize, twos: u32) -> u128 {
+    let k = error_k_parts(part, twos as usize + 1) as u128;
+    k * k
 }
 
 // Least `(digits, k_sq)` holding `limbs` limbs with `p K^2` in the guaranteed range, else in the
 // checked range, among the sizes whose tables and scratch are within `PRODUCT_*_LINE` of `limbs`.
 // `Product` passes its pair's `(4 len_a + 3)(4 len_b + 3)`, a limb spectrum its squared weight budget.
 pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usize, u128)> {
-    let (table_cap, scratch_cap) = (
-        PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128,
-        PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128,
-    );
     let (mut best_exact, mut best_checked) = ((usize::MAX, 0u128), (usize::MAX, 0u128));
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
@@ -956,21 +983,158 @@ pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usiz
             part += 1;
             continue;
         }
-        if let (Some(words), Some(scratch)) = (product_table_words(digits), product_scratch_words(digits)) {
-            if words as u128 <= table_cap && scratch as u128 <= scratch_cap {
-                let k = error_k_parts(part, twos as usize + 1) as u128;
-                let k_sq = k * k;
-                if norm_within(p, k_sq, EXACT_NORM_LIMIT) {
-                    best_exact = (digits, k_sq);
-                } else if best_exact.0 == usize::MAX && digits < best_checked.0 && norm_within(p, k_sq, CHECKED_NORM_LIMIT) {
-                    best_checked = (digits, k_sq);
-                }
+        if within_lines(limbs, digits) {
+            let k_sq = candidate_k_sq(part, twos);
+            if norm_within(p, k_sq, EXACT_NORM_LIMIT) {
+                best_exact = (digits, k_sq);
+            } else if best_exact.0 == usize::MAX && digits < best_checked.0 && norm_within(p, k_sq, CHECKED_NORM_LIMIT) {
+                best_checked = (digits, k_sq);
             }
         }
         part += 1;
     }
     let best = if best_exact.0 != usize::MAX { best_exact } else { best_checked };
     if best.0 != usize::MAX { Some(best) } else { None }
+}
+
+// --- Product plan cost (PERF2-L2) ---
+//
+// The least size is not always the fastest: a transform with radix-5 or several odd outer stages
+// can cost more than the next sizes up (on the M1, `60 = 15 * 2^2` limbs takes 1.6x the time of
+// `64`, `180 = 45 * 2^2` 1.35x that of `192`). Where `PRODUCT_COST` holds a target's measured costs,
+// `Product`'s plan takes the size `fastest_product_plan` finds instead of the least, among the same
+// sizes the least was chosen from (within `PRODUCT_*_LINE` of the pair's limbs, so `table_len` and
+// `scratch_len` stay within the public lines) and of the least's own tier, so every public answer
+// on lengths (`is_guaranteed`, `is_checked`, `Imprecise`, `TooLarge`) is the least's:
+// - a guaranteed pair takes only sizes that guarantee it;
+// - a checked pair takes only sizes whose `K` is at most the least's, so its per-call check proves
+//   every product the least size's would (it can never be guaranteed: no size within the lines is).
+// A larger size is taken only when its cost is below the least's by `COST_MARGIN_PCT` percent, so
+// measurement noise does not move a plan. Limb spectra (`find_product_plan_for`) keep the least.
+// The costs are the kernels' as they stand: a change to a kernel, a pass's choice or the default
+// `Tuning` can make entries stale (a slower move costs speed, never exactness), so re-measure the
+// table after one.
+
+// `PRODUCT_COST[part][twos]`: the measured `Product::mul` time on the size `FFT_ODD_PARTS[part] << twos`
+// limbs, in hundredths of a nanosecond per limb, for a guaranteed pair filling it (`len_a + len_b`
+// the size, `len_a` its half or the largest power-of-two fraction of it the size guarantees, so no
+// entry pays the per-call check), the least of two interleaved sweeps' minima. 0 where not measured:
+// a plan whose least size has no cost keeps it, and a size without one is never taken.
+const COST_TWOS: usize = 21;
+
+// AArch64 with the `fcma` kernels (`aarch64-apple-darwin` by default): an Apple M1 P-core at the
+// default `Tuning`, sizes from 8 to `2^20` limbs. Run to run the entries agree within 0.1% (median)
+// and 2.3% (worst), well inside `COST_MARGIN_PCT`; every move they make was confirmed on the M1 at
+// the moved lengths themselves (balanced `mul` and `sqr`, both faster by 4-42%).
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+const PRODUCT_COST: [[u16; COST_TWOS]; FFT_ODD_PARTS.len()] = [
+    // twos: 0     1     2     3     4     5     6     7     8     9    10    11    12    13    14    15    16    17    18    19    20
+    /*  1 */ [   0,    0,    0, 1331, 1124, 1001, 1015, 1087, 1168, 1283, 1379, 1550, 1688, 1847, 1958, 2156, 2262, 2512, 2802, 2986, 3367],
+    /*  3 */ [   0,    0, 2118, 1290, 1392, 1217, 1276, 1340, 1416, 1599, 1711, 1869, 1993, 2153, 2276, 2494, 2625, 2920, 3296,    0,    0],
+    /*  5 */ [   0, 1867, 1864, 1234, 1405, 1280, 1358, 1421, 1564, 1690, 1810, 1959, 2081, 2256, 2420, 2667, 2804, 3092,    0,    0,    0],
+    /*  7 */ [   0, 1668, 1784, 1243, 1443, 1342, 1418, 1496, 1636, 1778, 1879, 2037, 2166, 2343, 2615, 2865, 3008, 3290,    0,    0,    0],
+    /*  9 */ [2216, 1592, 1766, 1268, 1486, 1382, 1466, 1564, 1695, 1920, 2009, 2158, 2279, 2447, 2613, 2885, 3112,    0,    0,    0,    0],
+    /* 15 */ [2035, 1463, 1765, 1308, 1539, 1463, 1550, 1686, 1852, 2011, 2099, 2238, 2384, 2594, 2796, 3026, 3263,    0,    0,    0,    0],
+    /* 21 */ [2063, 1439, 1777, 1359, 1595, 1526, 1622, 1768, 1927, 2086, 2181, 2323, 2472, 2697, 2998, 3230,    0,    0,    0,    0,    0],
+    /* 25 */ [1876, 1439, 1791, 1372, 1612, 1549, 1658, 1820, 1945, 2091, 2182, 2336, 2498, 2721, 2981, 3243,    0,    0,    0,    0,    0],
+    /* 27 */ [1721, 1429, 1786, 1395, 1640, 1576, 1710, 1916, 2047, 2206, 2296, 2433, 2589, 2789, 3035, 3428,    0,    0,    0,    0,    0],
+    /* 45 */ [1777, 1457, 1832, 1470, 1719, 1668, 1817, 2062, 2148, 2283, 2370, 2539, 2702, 2945, 3231,    0,    0,    0,    0,    0,    0],
+];
+
+// Unmeasured targets: every plan is the least size.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "fcma")))]
+const PRODUCT_COST: [[u16; COST_TWOS]; FFT_ODD_PARTS.len()] = [[0; COST_TWOS]; FFT_ODD_PARTS.len()];
+
+// A larger size must cost this many percent less than the least one to replace it.
+pub(crate) const COST_MARGIN_PCT: u64 = 4;
+
+// The cost of a plan on `FFT_ODD_PARTS[part] << twos` limbs, in hundredths of a nanosecond (0: unknown).
+#[inline(always)]
+pub(crate) const fn product_cost(part: usize, twos: u32) -> u64 {
+    if twos as usize >= COST_TWOS {
+        return 0;
+    }
+    PRODUCT_COST[part][twos as usize] as u64 * ((FFT_ODD_PARTS[part] as u64) << twos)
+}
+
+// Whether `cost` (a larger size's) beats `least_cost` by `COST_MARGIN_PCT`, exact in integers (costs
+// are under `2^42`).
+#[inline(always)]
+const fn beats(cost: u64, least_cost: u64) -> bool {
+    cost != 0 && cost * 100 < least_cost * (100 - COST_MARGIN_PCT)
+}
+
+// `PRODUCT_MAY_MOVE[odd / 2]` bit `twos`: whether some larger size whose scratch is within
+// `PRODUCT_SCRATCH_LINE` of `odd << twos` limbs `beats` it. A plan whose least size that is holds
+// at most as many limbs, so a size past those is never its candidate. Where none beats it (every
+// size, on unmeasured targets) the plan stays there after one lookup.
+const PRODUCT_MAY_MOVE: [u32; 23] = {
+    let mut may = [0u32; 23];
+    let mut part = 0;
+    while part < FFT_ODD_PARTS.len() {
+        let mut twos = 0;
+        while twos < COST_TWOS as u32 {
+            let (size, least_cost) = (FFT_ODD_PARTS[part] << twos, product_cost(part, twos));
+            let scratch_cap = product_caps(size).1;
+            let mut other = 0;
+            while least_cost != 0 && other < FFT_ODD_PARTS.len() {
+                let mut other_twos = 0;
+                while other_twos < COST_TWOS as u32 {
+                    let larger = FFT_ODD_PARTS[other] << other_twos;
+                    let held = match product_scratch_words(4 * larger) {
+                        Some(words) => words as u128 <= scratch_cap,
+                        None => false,
+                    };
+                    if larger > size && held && beats(product_cost(other, other_twos), least_cost) {
+                        may[FFT_ODD_PARTS[part] / 2] |= 1 << twos;
+                    }
+                    other_twos += 1;
+                }
+                other += 1;
+            }
+            twos += 1;
+        }
+        part += 1;
+    }
+    may
+};
+const _: () = assert!(FFT_ODD_PARTS[FFT_ODD_PARTS.len() - 1] / 2 < 23 && COST_TWOS <= 32);
+
+// Among the sizes `find_product_plan_for(limbs, p)` chose `least` from, those of its tier (above),
+// the one of least `PRODUCT_COST` if it `beats` `least`'s; else `least`.
+#[inline(always)]
+const fn fastest_product_plan(limbs: usize, p: u128, least: (usize, u128)) -> (usize, u128) {
+    let size = least.0 / 4;
+    let twos = size.trailing_zeros();
+    if twos >= COST_TWOS as u32 || PRODUCT_MAY_MOVE[(size >> twos) / 2] & (1 << twos) == 0 {
+        return least;
+    }
+    search_faster_plan(limbs, p, least)
+}
+
+// `fastest_product_plan`'s search, for a `least` some size may beat.
+#[inline(never)]
+const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128)) -> (usize, u128) {
+    let Some((part, twos)) = size_parts(least.0 / 4) else { return least };
+    let least_cost = product_cost(part, twos as u32);
+    let guaranteed = norm_within(p, least.1, EXACT_NORM_LIMIT);
+    let (mut best, mut best_cost) = (least, least_cost);
+    let mut part = 0;
+    while part < FFT_ODD_PARTS.len() {
+        if let Some((size, twos)) = next_part_size(limbs, FFT_ODD_PARTS[part]) {
+            let cost = product_cost(part, twos);
+            // A size with a cost is under `2^21` limbs, so `4 * size` cannot overflow.
+            if beats(cost, least_cost) && (best.0 == least.0 || cost < best_cost) && within_lines(limbs, 4 * size) {
+                let k_sq = candidate_k_sq(part, twos);
+                let same_tier = if guaranteed { norm_within(p, k_sq, EXACT_NORM_LIMIT) } else { k_sq <= least.1 };
+                if same_tier {
+                    (best, best_cost) = ((4 * size, k_sq), cost);
+                }
+            }
+        }
+        part += 1;
+    }
+    best
 }
 
 // The plan `Product::new(len_a, len_b)` / `new_in` / `table_len` make: `(digits, k_sq)`, `(0, 0)`
