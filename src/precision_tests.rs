@@ -18,8 +18,8 @@ use crate::dev::{fft_natural_order, fft_transform_order, product_raw, transform}
 use crate::product::{digit_norm_sq, recombine};
 use crate::simd::{backends, cadd, cap_lanes, csub, production_mode, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
 use crate::size::{
-    fft_table_points, find_product_digits, next_part_size, product_scratch_words, product_table_words, size_parts,
-    FFT_ODD_PARTS, PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
+    fft_table_points, find_product_digits, next_part_size, product_digit_words, product_scratch_words, product_table_words,
+    size_parts, FFT_ODD_PARTS, PRODUCT_DIGIT_LINE, PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
 use crate::spectrum::{twist_factors_for_test, RunTwists};
 use crate::tests::{boundary, conv_by, schoolbook, test_sizes};
@@ -1131,7 +1131,7 @@ fn find_product_digits_within(len_a: usize, len_b: usize, checked: bool) -> Opti
     let limbs = len_a.checked_add(len_b)?;
     let p = norm_product(len_a, len_b);
     let table_cap = PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128;
-    let scratch_cap = PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128;
+    let scratch_cap = PRODUCT_DIGIT_LINE.0 as u128 * limbs as u128 + PRODUCT_DIGIT_LINE.1 as u128;
     FFT_ODD_PARTS
         .iter()
         .filter_map(|&odd| next_part_size(limbs, odd)?.0.checked_mul(4))
@@ -1139,7 +1139,7 @@ fn find_product_digits_within(len_a: usize, len_b: usize, checked: bool) -> Opti
             let cap = if checked { max_checked_norm_product(d) } else { max_norm_product(d) };
             p <= cap
                 && product_table_words(d).is_some_and(|w| w as u128 <= table_cap)
-                && product_scratch_words(d).is_some_and(|s| s as u128 <= scratch_cap)
+                && product_digit_words(d).is_some_and(|s| s as u128 <= scratch_cap)
         })
         .min()
 }
@@ -1171,13 +1171,13 @@ fn expected_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     let k_sq = |d: usize| (error_k(d / 2) as u128).pow(2);
     let guaranteed = p <= max_norm_product(least.0);
     let table_cap = PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128;
-    let scratch_cap = PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128;
+    let scratch_cap = PRODUCT_DIGIT_LINE.0 as u128 * limbs as u128 + PRODUCT_DIGIT_LINE.1 as u128;
     let fastest = FFT_ODD_PARTS
         .iter()
         .filter_map(|&odd| next_part_size(limbs, odd)?.0.checked_mul(4))
         .filter(|&d| {
             product_table_words(d).is_some_and(|w| w as u128 <= table_cap)
-                && product_scratch_words(d).is_some_and(|s| s as u128 <= scratch_cap)
+                && product_digit_words(d).is_some_and(|s| s as u128 <= scratch_cap)
         })
         .filter(|&d| if guaranteed { p <= max_norm_product(d) } else { k_sq(d) <= least.1 })
         .filter(|&d| cost(d) > 0 && cost(least.0) > 0 && 100 * cost(d) < (100 - COST_MARGIN_PCT) * cost(least.0))

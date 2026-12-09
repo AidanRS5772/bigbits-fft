@@ -15,6 +15,8 @@ use core::f64::consts::FRAC_1_SQRT_2;
 use core::mem::MaybeUninit;
 
 use super::simd::{align_slice, as_complex_mut, by_arch, root_dd_on, two_sum_v, Complex, Dd, DdC, Lanes, ALIGN};
+#[cfg(feature = "std")]
+use super::simd::PAGE_BYTES;
 use super::size::{fft_table_points, product_table_words, recombine_tw_len, size_parts, FFT_ODD_PARTS, ORACLE_LEVELS};
 #[cfg(feature = "std")]
 use super::size::MAX_TWOS;
@@ -1075,6 +1077,22 @@ impl Tables for SliceFftTwiddles<'_> {
     }
 }
 
+// What a plan's data buffers are skewed against (`simd::skew_slice`): the address of its `core_even`
+// table, which the radix-4 passes read beside every point, from `lent` tables, or else its offset in
+// a page, `TABLE_SKEW`, where every cached table starts (`leak_table`). A data buffer of a plan on
+// the cache so starts `DATA_SKEW` past the cached tables, as one on lent tables does past its own.
+#[inline(always)]
+pub(crate) fn table_anchor(lent: Option<&SliceFftTwiddles<'_>>) -> usize {
+    match lent {
+        Some(tw) => tw.core_even().as_ptr() as usize,
+        #[cfg(feature = "std")]
+        None => TABLE_SKEW,
+        // Every plan holds lent tables without `std`.
+        #[cfg(not(feature = "std"))]
+        None => 0,
+    }
+}
+
 // Lent tables for `Product`: complex tables for `m = digits / 2` plus bit-reversed recombine roots.
 #[derive(Clone, Copy)]
 pub(crate) struct ProductLent<'t> {
@@ -1124,13 +1142,12 @@ thread_local! {
 // two threads never both build it; the superseded table stays valid for handles still reading it.
 // The module docs give the memory this keeps.
 
-#[cfg(feature = "std")]
-const PAGE_BYTES: usize = 4096;
 // Every cached table starts at this address mod `PAGE_BYTES`: never at the same 4 KiB offset as a
 // page-aligned data buffer, whose loads and stores the table's would otherwise falsely alias
-// (Intel 4K aliasing). It is a multiple of `ALIGN`, so tables stay on a 64-byte boundary.
+// (Intel 4K aliasing). It is a multiple of `ALIGN`, so tables stay on a 64-byte boundary. Plans on
+// the cache skew their own data buffers against it (`table_anchor`).
 #[cfg(feature = "std")]
-const TABLE_SKEW: usize = PAGE_BYTES / 2;
+pub(crate) const TABLE_SKEW: usize = PAGE_BYTES / 2;
 #[cfg(feature = "std")]
 const _: () = assert!(TABLE_SKEW.is_multiple_of(ALIGN) && TABLE_SKEW < PAGE_BYTES);
 

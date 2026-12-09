@@ -90,7 +90,7 @@
 
 use super::simd::{abs_f64, is_exact_int, is_exact_pow2, up_add_nonneg, up_mul_nonneg, up_sqrt};
 use super::size::{
-    next_part_size, product_scratch_words, product_table_words, size_parts, FFT_ODD_PARTS, PRODUCT_SCRATCH_LINE,
+    next_part_size, product_digit_words, product_table_words, size_parts, FFT_ODD_PARTS, PRODUCT_DIGIT_LINE,
     PRODUCT_TABLE_LINE,
 };
 
@@ -945,20 +945,22 @@ pub(crate) const fn find_product_plan_with(len_a: usize, len_b: usize, costs: &P
     }
 }
 
-// The most words of tables and scratch a plan holding `limbs` limbs may take: `PRODUCT_*_LINE`.
+// The most table words and digit words (`product_digit_words`: its scratch less the skew's skip) a
+// plan holding `limbs` limbs may take: `PRODUCT_TABLE_LINE` and `PRODUCT_DIGIT_LINE`, so that its
+// scratch is within `PRODUCT_SCRATCH_LINE`.
 #[inline(always)]
 const fn product_caps(limbs: usize) -> (u128, u128) {
     (
         PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128,
-        PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128,
+        PRODUCT_DIGIT_LINE.0 as u128 * limbs as u128 + PRODUCT_DIGIT_LINE.1 as u128,
     )
 }
 
-// Whether a plan on `digits` holding `limbs` limbs keeps its tables and scratch within `PRODUCT_*_LINE`.
+// Whether a plan on `digits` holding `limbs` limbs keeps its tables and digit words within `product_caps`.
 #[inline(always)]
 const fn within_lines(limbs: usize, digits: usize) -> bool {
     let (table_cap, scratch_cap) = product_caps(limbs);
-    match (product_table_words(digits), product_scratch_words(digits)) {
+    match (product_table_words(digits), product_digit_words(digits)) {
         (Some(words), Some(scratch)) => words as u128 <= table_cap && scratch as u128 <= scratch_cap,
         _ => false,
     }
@@ -972,7 +974,7 @@ const fn candidate_k_sq(part: usize, twos: u32) -> u128 {
 }
 
 // Least `(digits, k_sq)` holding `limbs` limbs with `p K^2` in the guaranteed range, else in the
-// checked range, among the sizes whose tables and scratch are within `PRODUCT_*_LINE` of `limbs`.
+// checked range, among the sizes whose tables and digit words are within `product_caps(limbs)`.
 // `Product` passes its pair's `(4 len_a + 3)(4 len_b + 3)`, a limb spectrum its squared weight budget.
 pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usize, u128)> {
     let (mut best_exact, mut best_checked) = ((usize::MAX, 0u128), (usize::MAX, 0u128));
@@ -1011,7 +1013,7 @@ pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usiz
 // `64`, `180 = 45 * 2^2` 1.35x that of `192`). Where the backend `Product` runs on has measured costs
 // (`product_costs`: AArch64 with `fcma` today; x86-64 AVX2+FMA has a slot, still zeros),
 // `Product`'s plan takes the size `fastest_product_plan` finds instead of the least, among the same
-// sizes the least was chosen from (within `PRODUCT_*_LINE` of the pair's limbs, so `table_len` and
+// sizes the least was chosen from (within `product_caps` of the pair's limbs, so `table_len` and
 // `scratch_len` stay within the public lines) and of the least's own tier, so every public answer
 // on lengths (`is_guaranteed`, `is_checked`, `Imprecise`, `TooLarge`) is the least's:
 // - a guaranteed pair takes only sizes that guarantee it;
@@ -1039,7 +1041,7 @@ pub(crate) type CostTable = [[u16; COST_TWOS]; FFT_ODD_PARTS.len()];
 
 // A backend's cost table, its `may_move` mask and its chunk model ("Chunked lopsided products"),
 // all built at compile time. `may_move[odd / 2]` bit `twos` says whether some larger size whose
-// scratch is within `PRODUCT_SCRATCH_LINE` of `odd << twos` limbs `beats` it. A plan whose least
+// digit words are within `PRODUCT_DIGIT_LINE` of `odd << twos` limbs `beats` it. A plan whose least
 // size that is holds at most as many limbs, so a size past those is never its candidate. Where none
 // beats it (every size, on an unmeasured backend) the plan stays there after one lookup.
 pub(crate) struct ProductCosts {
@@ -1090,7 +1092,7 @@ impl ProductCosts {
                     let mut other_twos = 0;
                     while other_twos < COST_TWOS as u32 {
                         let larger = FFT_ODD_PARTS[other] << other_twos;
-                        let held = match product_scratch_words(4 * larger) {
+                        let held = match product_digit_words(4 * larger) {
                             Some(words) => words as u128 <= scratch_cap,
                             None => false,
                         };
@@ -1522,8 +1524,11 @@ const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128), costs: 
 //   (every backend but AArch64 with `fcma`) nothing is chunked, so every call runs the whole
 //   product as before.
 // - **Scratch.** The short spectrum, the chunk's and a save of the `short` overlapped limbs fit the
-//   whole product's `2 digits` words (`chunk_scratch_words`), so `scratch_len` is unchanged; the chunk's
-//   tables come from the process cache, and lent plans (`new_in`) never chunk.
+//   whole product's `2 digits` words (`chunk_scratch_words`), so `scratch_len` is unchanged; they
+//   start where the whole product's digits would (`Product::place_scratch`: a 64-byte boundary, from
+//   1024 plan points `DATA_SKEW` past the cached tables, which the chunk's tables share), so the
+//   skew's room is never counted against a chunk. The chunk's tables come from the process cache,
+//   and lent plans (`new_in`) never chunk.
 // - **Per backend.** The frontier `search_chunk_plan` walks is built with each table
 //   (`ProductCosts::chunk_frontier`), so the search follows the table `Product` plans on.
 

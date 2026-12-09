@@ -40,7 +40,7 @@ use super::product::{
 use super::simd::{align_slice, as_complex_mut, Complex, ALIGN, ALIGN_WORDS};
 use super::spectrum::RunTwists;
 use super::size::{
-    find_product_digits, product_table_words, size_parts, FftError, FFT_ODD_PARTS, PRODUCT_SCRATCH_LINE,
+    find_product_digits, product_table_words, size_parts, FftError, FFT_ODD_PARTS, PRODUCT_DIGIT_LINE,
     PRODUCT_TABLE_LINE,
 };
 use super::twiddles::{exact_roots, ProductLent};
@@ -325,9 +325,9 @@ impl SpectrumPlan<'static> {
     /// With [`SPECTRUM_EXTRA`](Self::SPECTRUM_EXTRA), the linear upper bound on
     /// [`spectrum_len`](SpectrumPlan::spectrum_len): at most `SPECTRUM_SLOPE * len / 2 +
     /// SPECTRUM_EXTRA` words, `len` the plan's [`len`](SpectrumPlan::len). Proved at compile time.
-    pub const SPECTRUM_SLOPE: usize = PRODUCT_SCRATCH_LINE.0;
+    pub const SPECTRUM_SLOPE: usize = PRODUCT_DIGIT_LINE.0;
     /// See [`SPECTRUM_SLOPE`](Self::SPECTRUM_SLOPE).
-    pub const SPECTRUM_EXTRA: usize = ALIGN_WORDS + PRODUCT_SCRATCH_LINE.0 / 2;
+    pub const SPECTRUM_EXTRA: usize = ALIGN_WORDS + PRODUCT_DIGIT_LINE.0 / 2;
 }
 
 // The table words of a plan's size (which `plan_linear` / `plan_cyclic` checked).
@@ -347,11 +347,11 @@ const fn lines(len: usize) -> (u128, u128) {
 // The lines, proved here (not in `size.rs`'s block, as the design had it), beside the plans they
 // bound, from the product lines `size.rs` proves. A linear plan of `len` limbs takes a size
 // `find_product_plan_for(len + 1, _)` admits, whose tables are within `PRODUCT_TABLE_LINE` of
-// `len + 1` limbs, which is the table line exactly, and whose scratch `2 N + ALIGN_WORDS` within
-// `PRODUCT_SCRATCH_LINE`, so its spectrum `N + ALIGN_WORDS` within the spectrum line. A cyclic plan
+// `len + 1` limbs, which is the table line exactly, and whose digit words `2 N + ALIGN_WORDS` within
+// `PRODUCT_DIGIT_LINE`, so its spectrum `N + ALIGN_WORDS` within the spectrum line. A cyclic plan
 // of every `m` is under both with `len = m`.
 const _: () = {
-    let (table, scratch) = (PRODUCT_TABLE_LINE, PRODUCT_SCRATCH_LINE);
+    let (table, scratch) = (PRODUCT_TABLE_LINE, PRODUCT_DIGIT_LINE);
     assert!(SpectrumPlan::TABLE_SLOPE.is_multiple_of(2) && SpectrumPlan::SPECTRUM_SLOPE.is_multiple_of(2));
     // `table.0 (len + 1) + table.1` is the table line, and `scratch.1 == ALIGN_WORDS` with an even
     // `scratch.0` turns `2 N + ALIGN_WORDS <= scratch.0 (len + 1) + scratch.1` into

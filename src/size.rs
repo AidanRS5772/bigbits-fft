@@ -2,7 +2,7 @@
 //! linear bounds for every caller-lent buffer.
 
 use super::bound::{max_checked_norm_product, norm_product};
-use super::simd::{Complex, ALIGN_POINTS, ALIGN_WORDS};
+use super::simd::{align_slice, skew_slice, Complex, ALIGN_POINTS, ALIGN_WORDS, PAGE_BYTES};
 use super::twiddles::{ANCHOR_BLOCK, MAX_STAGES};
 
 // Exclusive ceiling on the power-of-two exponent `twos` of every transform size `o * 2^twos`: the
@@ -29,7 +29,7 @@ const MAX_WORDS: usize = isize::MAX as usize / core::mem::size_of::<u64>();
 // that past it either the oracle or the scratch ends. `Convolution` and `SpectrumPlan` share this
 // one ceiling, and so `cyclic_len` answers for both.
 const MAX_FIT_POINTS: usize = {
-    let scratch_most = (MAX_POINTS - ALIGN_POINTS) / 2;
+    let scratch_most = (MAX_POINTS - SKEW_POINTS) / 2;
     if ORACLE_MAX_SIZE < scratch_most as u64 { ORACLE_MAX_SIZE as usize } else { scratch_most }
 };
 
@@ -266,6 +266,32 @@ pub(crate) const fn recombine_tw_len(m: usize) -> usize {
 // `ALIGN`-byte boundary, past a start of their own that may take `ALIGN_POINTS` points to reach.
 pub(crate) const FFT_TABLE_PAD: usize = ALIGN_POINTS * (MAX_STAGES + 3);
 
+// The data buffers of a transform of at least `SKEW_FROM` points (`Product`'s operands, a spectrum,
+// `Convolution`'s scratch) start `DATA_SKEW` bytes past their plan's tables mod `PAGE_BYTES`
+// (`simd::skew_slice`), which takes a skip of up to `SKEW_POINTS` points or `SKEW_WORDS` words;
+// smaller ones start on their first 64-byte boundary (`ALIGN_POINTS`, `ALIGN_WORDS`). From
+// `SKEW_FROM` points (a 256-limb `Product`) the aliasing was measured (PERF2-H1) and the complex
+// lines' slopes absorb the skip, so only `Product`'s scratch line grows; smaller transforms run a
+// few short passes, and their buffers stay as small as before.
+pub(crate) const SKEW_FROM: usize = 1024;
+pub(crate) const SKEW_POINTS: usize = PAGE_BYTES / size_of::<Complex>() - 1;
+pub(crate) const SKEW_WORDS: usize = PAGE_BYTES / size_of::<u64>() - 1;
+
+// The points a data buffer of an `n`-point transform may skip to start where it should.
+#[inline(always)]
+pub(crate) const fn lead_points(n: usize) -> usize {
+    if n >= SKEW_FROM { SKEW_POINTS } else { ALIGN_POINTS }
+}
+
+// Where a data buffer of an `n`-point transform on tables at `anchor` (`twiddles::table_anchor`)
+// starts in `buf`: `DATA_SKEW` past them mod `PAGE_BYTES` from `SKEW_FROM` points, else on `buf`'s
+// first 64-byte boundary. It skips at most `lead_points(n)` points (or the lead words of
+// `product_scratch_words`), so a buffer of the length the plan asks for always holds the data.
+#[inline(always)]
+pub(crate) fn place_data<T>(buf: &mut [T], n: usize, anchor: usize) -> &mut [T] {
+    if n >= SKEW_FROM { skew_slice(buf, anchor) } else { align_slice(buf) }
+}
+
 // `count` if it computed without overflow and is at most `most` (`MAX_POINTS` or `MAX_WORDS`).
 const fn within(count: Option<usize>, most: usize) -> Option<usize> {
     match count {
@@ -279,18 +305,18 @@ const fn fft_table_points_within(n: usize) -> Option<usize> {
     if n <= 1 { Some(0) } else { within((n - 1).checked_add(FFT_TABLE_PAD), MAX_POINTS) }
 }
 
-// `Complex` points of `Convolution` scratch (two operands) and of one spectrum, aligned.
+// `Complex` points of `Convolution` scratch (two operands) and of one spectrum, placed.
 const fn complex_scratch_points_within(n: usize) -> Option<usize> {
     if n == 0 {
         return Some(0);
     }
     match n.checked_mul(2) {
-        Some(two_n) => within(two_n.checked_add(ALIGN_POINTS), MAX_POINTS),
+        Some(two_n) => within(two_n.checked_add(lead_points(n)), MAX_POINTS),
         None => None,
     }
 }
 const fn spectrum_points_within(n: usize) -> Option<usize> {
-    if n == 0 { Some(0) } else { within(n.checked_add(ALIGN_POINTS), MAX_POINTS) }
+    if n == 0 { Some(0) } else { within(n.checked_add(lead_points(n)), MAX_POINTS) }
 }
 
 // The counts for a size that passed `plan_shape` / `find_fft_size` (`fits`), so always in range:
@@ -318,7 +344,7 @@ pub(crate) const fn spectrum_points(n: usize) -> usize {
 // unless `m` `fits` and both buffers fit in `isize::MAX` bytes. `m` must be a supported transform
 // size (every caller's candidates come from `next_part_size` or a plan; checked in debug builds).
 // Tables: complex tables for `m` points, then the recombine roots on a boundary of their own, all
-// from an aligned start. Scratch: both operands' `digits` real digits, aligned.
+// from an aligned start. Scratch: both operands' `digits` real digits, placed.
 #[inline(always)]
 const fn product_words(digits: usize) -> Option<(usize, usize)> {
     if digits == 0 {
@@ -329,7 +355,7 @@ const fn product_words(digits: usize) -> Option<(usize, usize)> {
         return None;
     }
     debug_assert!(size_parts(m).is_some(), "not a packed transform size");
-    // `fits` holds `2 m + ALIGN_POINTS <= MAX_POINTS`, so the table count cannot overflow: it is
+    // `fits` holds `2 m + SKEW_POINTS <= MAX_POINTS`, so the table count cannot overflow: it is
     // under `3 * MAX_POINTS + ALIGN_WORDS` (`recombine_tw_len(m) <= m / 2`).
     let tables = 2 * (fft_table_points(m) + ALIGN_POINTS + recombine_tw_len(m)) + ALIGN_WORDS;
     match product_scratch_words(digits) {
@@ -347,8 +373,22 @@ pub(crate) const fn product_table_words(digits: usize) -> Option<usize> {
 }
 // The scratch words alone, for a `digits` that passed `product_table_words` (every plan's did): a
 // count with overflow and `isize::MAX`-byte checks, not the plan's limits, so `scratch_len` (and
-// the length assert on every `mul`/`sqr`) stays a multiply and an add.
+// the length assert on every `mul`/`sqr`) stays a multiply, a compare and an add. The operands'
+// `digits` points start as any data buffer of an `m = digits / 2`-point transform does.
 pub(crate) const fn product_scratch_words(digits: usize) -> Option<usize> {
+    if digits == 0 {
+        return Some(0);
+    }
+    let lead = if digits / 2 >= SKEW_FROM { SKEW_WORDS } else { ALIGN_WORDS };
+    match digits.checked_mul(2) {
+        Some(words) => within(words.checked_add(lead), MAX_WORDS),
+        None => None,
+    }
+}
+// The scratch words the plan search holds within `PRODUCT_DIGIT_LINE`: the operands' digits and a
+// 64-byte boundary's skip, without the skew's (`product_scratch_words` less at most
+// `SKEW_WORDS - ALIGN_WORDS`), so that the skew moves no plan.
+pub(crate) const fn product_digit_words(digits: usize) -> Option<usize> {
     if digits == 0 {
         return Some(0);
     }
@@ -364,7 +404,11 @@ pub(crate) const COMPLEX_SCRATCH_LINE: (usize, usize) = (3, ALIGN_POINTS);
 pub(crate) const COMPLEX_SPECTRUM_LINE: (usize, usize) = (2, 1 + ALIGN_POINTS);
 
 pub(crate) const PRODUCT_TABLE_LINE: (usize, usize) = (7, ALIGN_WORDS + 2 * (FFT_TABLE_PAD + ALIGN_POINTS));
-pub(crate) const PRODUCT_SCRATCH_LINE: (usize, usize) = (10, ALIGN_WORDS);
+// Every `Product` plan and limb spectrum plan takes a size whose `product_digit_words` are within
+// `PRODUCT_DIGIT_LINE` of its limbs (`bound.rs`'s plan search), so its scratch is within
+// `PRODUCT_SCRATCH_LINE`: the same slope, and room for the skew's further skip.
+pub(crate) const PRODUCT_DIGIT_LINE: (usize, usize) = (10, ALIGN_WORDS);
+pub(crate) const PRODUCT_SCRATCH_LINE: (usize, usize) = (PRODUCT_DIGIT_LINE.0, PRODUCT_DIGIT_LINE.1 + SKEW_WORDS - ALIGN_WORDS);
 
 // No `Product` of more than `PRODUCT_REACH` limbs in all is ever planned: even the most lopsided
 // pair of them (one limb by the rest) is past the checked bound of every transform that holds them
@@ -412,6 +456,11 @@ const _: () = {
     assert!(spectrum_points_within(MAX_FIT_POINTS).is_some());
     assert!(MAX_FIT_POINTS as u64 == ORACLE_MAX_SIZE || complex_scratch_points_within(MAX_FIT_POINTS + 1).is_none());
     assert!(check_bounds_at(0) && check_bounds_at(1) && check_bounds_at(2));
+    // The skew's skip is at least the alignment's, and the scratch line is the digit line plus the
+    // difference (checked for every size below).
+    assert!(SKEW_POINTS >= ALIGN_POINTS && SKEW_WORDS >= ALIGN_WORDS);
+    assert!(PRODUCT_SCRATCH_LINE.0 == PRODUCT_DIGIT_LINE.0);
+    assert!(PRODUCT_SCRATCH_LINE.1 - PRODUCT_DIGIT_LINE.1 == SKEW_WORDS - ALIGN_WORDS);
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
         let odd = FFT_ODD_PARTS[part];
@@ -424,6 +473,10 @@ const _: () = {
             }
             // A transform holding more than `PRODUCT_REACH` limbs cannot prove the cheapest pair.
             if let Some(digits) = size.checked_mul(4) {
+                // Its scratch is its digit words plus at most the skew's further skip.
+                if let (Some(scratch), Some(words)) = (product_scratch_words(digits), product_digit_words(digits)) {
+                    assert!(scratch - words <= SKEW_WORDS - ALIGN_WORDS, "scratch past the digit words");
+                }
                 if size > PRODUCT_REACH {
                     assert!(norm_product(1, PRODUCT_REACH) > max_checked_norm_product(digits), "product past reach");
                 }

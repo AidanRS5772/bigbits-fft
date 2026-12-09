@@ -43,8 +43,8 @@ impl SpectrumPlan<'static> {
     pub const fn term_weight(len_a: usize, len_b: usize) -> u64;       // ceil(sqrt((4a+3)(4b+3))), saturating
     pub const TABLE_SLOPE: usize = 2 * PRODUCT_TABLE_LINE.0;           // 14
     pub const TABLE_EXTRA: usize = PRODUCT_TABLE_LINE.1 + PRODUCT_TABLE_LINE.0;
-    pub const SPECTRUM_SLOPE: usize = PRODUCT_SCRATCH_LINE.0;          // 10: N + 8 <= 5(len+1) + 8
-    pub const SPECTRUM_EXTRA: usize = ALIGN_WORDS + PRODUCT_SCRATCH_LINE.0 / 2;
+    pub const SPECTRUM_SLOPE: usize = PRODUCT_DIGIT_LINE.0;            // 10: N + 8 <= 5(len+1) + 8
+    pub const SPECTRUM_EXTRA: usize = ALIGN_WORDS + PRODUCT_DIGIT_LINE.0 / 2;
 }
 impl<'t> SpectrumPlan<'t> {
     pub fn new_in(min_len: usize, terms: u64, tables: &'t mut [u64], t: &Tuning) -> Result<Self, FftError>;

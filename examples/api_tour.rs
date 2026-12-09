@@ -239,6 +239,10 @@ impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
 fn on_the_stack<const N: usize>() -> Result<(), FftError> {
     let a: [u64; N] = core::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let b: [u64; N] = core::array::from_fn(|i| !(i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    // `14 N + 49` words of tables; `20 N + 511` of scratch: the digits, and room to start them half
+    // a 4 KiB page from the tables on transforms of 1024 points and up (`N = 512` here).
+    assert_eq!((Product::TABLE_SLOPE, Product::TABLE_EXTRA), (14, 49));
+    assert_eq!((Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA), (20, 511));
     let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
     let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];

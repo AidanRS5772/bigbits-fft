@@ -6,11 +6,11 @@ use core::mem::MaybeUninit;
 
 use super::bound::{is_prescaled, transform_rhos, SpectrumError, NORM_BLOCK, NORM_FACTOR};
 use super::simd::{
-    abs_f64, align_slice, by_arch, cmul, cmul_conj, csqr, is_exact_int, magic_unbias_i64, max_nan, root_dd_on, round_ties_even,
+    abs_f64, by_arch, cmul, cmul_conj, csqr, is_exact_int, magic_unbias_i64, max_nan, root_dd_on, round_ties_even,
     up_add_nonneg, up_mul_nonneg, up_sqrt, Complex, Dd, DdC, Lanes, MAX_LANES, ROUND_MAGIC,
 };
 use super::size::{
-    fft_table_points, find_fft_size, plan_shape, size_parts, spectrum_points, FftError, Shape, COMPLEX_SPECTRUM_LINE,
+    fft_table_points, find_fft_size, place_data, plan_shape, size_parts, spectrum_points, FftError, Shape, COMPLEX_SPECTRUM_LINE,
     COMPLEX_TABLE_LINE, FFT_ODD_PARTS,
 };
 use super::transform::{
@@ -18,7 +18,7 @@ use super::transform::{
 };
 use super::twiddles::{
     dd_at_ptr, dd_products_on, fill_dd_powers_on, round_products_raw_on, with_tables, FftBackward, FftForward,
-    SliceFftTwiddles, Tables, ANCHOR_BLOCK,
+    table_anchor, SliceFftTwiddles, Tables, ANCHOR_BLOCK,
 };
 use super::Tuning;
 
@@ -156,10 +156,28 @@ impl<'t> SpectrumPlan<'t> {
         len <= self.len
     }
 
-    /// The `Complex` entries one spectrum occupies in storage: the internal transform size, and up
-    /// to 3 to start it on a 64-byte boundary wherever the storage starts (0 for an empty plan).
+    /// The `Complex` entries one spectrum occupies in storage: the internal transform size, and
+    /// room to start it on a 64-byte boundary wherever the storage starts (0 for an empty plan):
+    /// up to 3, or from 1024 points up to 255, to start it half a 4 KiB page from the plan's
+    /// tables (see [`Product::scratch_len`](crate::Product::scratch_len)). The start is chosen
+    /// from where the storage and the tables are, and the results never depend on it.
     pub fn spectrum_len(&self) -> usize {
         spectrum_points(self.size)
+    }
+
+    // Where a spectrum of this plan starts in its storage (`size::place_data`).
+    #[inline(always)]
+    pub(crate) fn place<'s>(&self, buf: &'s mut [Complex]) -> &'s mut [Complex] {
+        place_data(buf, self.size, table_anchor(self.lent.as_ref()))
+    }
+
+    // The address of the `core_even` table this plan's transforms read: lent, or fetched from the cache.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn core_even_at(&self) -> usize {
+        match &self.lent {
+            Some(lent) => lent.core_even().as_ptr() as usize,
+            None => super::twiddles::dyn_fft_table(self.size).core_even().as_ptr() as usize,
+        }
     }
 
     #[inline(always)]
@@ -176,7 +194,7 @@ impl<'t> SpectrumPlan<'t> {
         let buf = storage.points();
         let need = self.spectrum_len();
         assert!(buf.len() >= need, "a spectrum takes {need} Complex points and was lent {}", buf.len());
-        let points = if self.size == 0 { &mut [] } else { &mut align_slice(buf)[..self.size] };
+        let points = if self.size == 0 { &mut [] } else { &mut self.place(buf)[..self.size] };
         Spectrum { plan: self, points, reach: 0, err: SpectrumError::ZERO, max_sq: MaxSq::unknown() }
     }
 

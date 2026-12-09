@@ -2,16 +2,16 @@
 //! half-length stages'-order real-FFT packing.
 
 use super::simd::{
-    abs_f64, align_slice, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, magic_unbias_i64, round_ties_even,
+    abs_f64, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, magic_unbias_i64, round_ties_even,
     Complex, Lanes, ALIGN, ROUND_MAGIC,
 };
 use super::size::{
-    find_product_digits, product_scratch_words, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
+    find_product_digits, place_data, product_scratch_words, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
 use super::spectrum::RunTwists;
 use super::transform::{pow2_zp_cutoff, transform_with_tables, StageTables, RESIDUE_BLOCKS};
-use super::twiddles::{exact_roots, FftBackward, FftForward, FftTwiddles, ProductLent};
+use super::twiddles::{exact_roots, table_anchor, FftBackward, FftForward, FftTwiddles, ProductLent};
 use super::bound::{
     error_bound, norm_product, norm_within, operand_bound, product_plan, product_reach, CHECKED_NORM_LIMIT,
     EXACT_NORM_LIMIT, MAX_CHECKED_SQUARE_LIMBS, MAX_SQUARE_LIMBS,
@@ -753,7 +753,7 @@ fn product_core<const ERR: bool>(
     #[cfg(not(feature = "std"))]
     let _ = chunks;
     let m = digits / 2;
-    // `Product::run` aligned `scratch` to 64 bytes, so the points start on a line too.
+    // `Product::run` placed `scratch` on a 64-byte boundary (`place_scratch`), so the points start on a line too.
     debug_assert_eq!(scratch.as_ptr() as usize % ALIGN, 0, "product scratch not on a 64-byte boundary");
     let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
     let guaranteed = norm_within(norm_product(a.len(), b.unwrap_or(a).len()), k_sq, EXACT_NORM_LIMIT);
@@ -866,9 +866,16 @@ pub(crate) fn forget_chunking() {
 // `long` on cached tables of `chunk_digits` (`chunking`); returns the top limb as `product_core`
 // does. Each chunk runs `product_transform`'s ops on the pair `(chunk, short)`, which `chunking`
 // guarantees on that size (the short forward is reused, bit for bit), so every chunk's limbs are
-// exact and the overlap-add exact (`bound.rs`, "Chunked lopsided products"). `scratch` (aligned)
-// holds the short operand's spectrum, the chunk's (from a 64-byte boundary) and the overlap saved
-// from `limbs` (`chunk_scratch_words`).
+// exact and the overlap-add exact (`bound.rs`, "Chunked lopsided products"). `scratch`, placed for
+// the plan's own size (`Product::place_scratch`), holds the short operand's spectrum, the chunk's
+// (from a 64-byte boundary) and the overlap saved from `limbs` (`chunk_scratch_words`, within the
+// `2 digits` words the placement leaves). The chunk's tables are cached, like the plan's, so they
+// start at `TABLE_SKEW` too, and from 1024 plan points the short spectrum starts `DATA_SKEW` past
+// them as a whole product's digits would. The chunk's spectrum follows it by `16 mc` bytes (`mc`
+// a multiple of 4), a whole number of pages wherever `mc`'s power-of-two part has 256 points or
+// more, the transforms whose radix-4 rows trail every quarter by the data's offset (`simd::DATA_SKEW`),
+// so it is skewed alike there; skewing it apart would take up to 511 more words than
+// `chunk_scratch_words`, and so move chunk choices (`chunk_fits`), for no transform that aliases.
 #[cfg(feature = "std")]
 fn product_chunked(
     short: &[u64],
@@ -1169,7 +1176,8 @@ impl Product<'static> {
 
     /// With [`SCRATCH_EXTRA`](Self::SCRATCH_EXTRA), the linear upper bound on [`scratch_len`](Self::scratch_len):
     /// `SCRATCH_SLOPE * N + SCRATCH_EXTRA` `u64` words hold scratch for operands of at most `N`
-    /// limbs each. Proved at compile time.
+    /// limbs each. The extra is mostly room to start the digits half a 4 KiB page from the tables
+    /// (see [`scratch_len`](Self::scratch_len)). Proved at compile time.
     pub const SCRATCH_SLOPE: usize = 2 * PRODUCT_SCRATCH_LINE.0;
     /// See [`SCRATCH_SLOPE`](Self::SCRATCH_SLOPE).
     pub const SCRATCH_EXTRA: usize = PRODUCT_SCRATCH_LINE.1;
@@ -1285,10 +1293,31 @@ impl<'t> Product<'t> {
         self.digits
     }
 
-    /// The `u64` words of scratch a call requires: both operands' digits, and up to 7 words to
-    /// start them on a 64-byte boundary wherever `scratch` starts.
+    /// The `u64` words of scratch a call requires: both operands' digits (`4 * transform_len()`
+    /// words), and room to start them on a 64-byte boundary wherever `scratch` starts: up to 7
+    /// words, or on transforms of 1024 points and more ([`transform_len`](Self::transform_len)),
+    /// up to 511, to start them half a 4 KiB page from the plan's tables. Two buffers at the
+    /// same offset in a page make some x86-64 cores stall each twiddle load on an unrelated store
+    /// (4K aliasing); the start is chosen on every call from where `scratch` and the tables are,
+    /// so any placement runs alike, and the results never depend on it.
     pub fn scratch_len(&self) -> usize {
         product_scratch_words(self.digits).expect("checked at plan time")
+    }
+
+    // Where a call starts the operands' digits in `scratch` (`size::place_data`).
+    #[inline(always)]
+    pub(crate) fn place_scratch<'s>(&self, scratch: &'s mut [u64]) -> &'s mut [u64] {
+        place_data(scratch, self.digits / 2, table_anchor(self.lent.as_ref().map(|lent| &lent.complex)))
+    }
+
+    // The address of the `core_even` table this plan's transforms read: lent, or fetched from the cache.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn core_even_at(&self) -> usize {
+        use super::twiddles::Tables;
+        match &self.lent {
+            Some(lent) => lent.complex.core_even().as_ptr() as usize,
+            None => super::twiddles::dyn_product_tables(self.digits / 2).0.core_even().as_ptr() as usize,
+        }
     }
 
     /// `out = a * b` for operands the plan [`takes`](Self::takes). `out` is at least
@@ -1348,7 +1377,7 @@ impl<'t> Product<'t> {
         };
         assert!(out.len() >= least, "a product of at least {least} limbs was given {} to write", out.len());
         assert!(scratch.len() >= self.scratch_len(), "a product takes {} limbs of scratch and was given {}", self.scratch_len(), scratch.len());
-        let scratch = align_slice(scratch);
+        let scratch = self.place_scratch(scratch);
         let (limbs, past) = out.split_at_mut(least);
         let (top, err) = if self.digits > 0 && least > 0 {
             let done = product_core::<ERR>(a, b, limbs, self.digits, self.k_sq, self.lent, self.chunks, scratch, &self.tuning);

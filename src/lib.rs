@@ -12,7 +12,8 @@
 //! from a process-global cache (`new`, with the default `std` feature) or are built in memory the
 //! caller lends (`new_in`): a lent plan takes nothing from the heap and works in `#![no_std]` with
 //! zero external dependencies. Every buffer is bounded by compile-time proved linear constants
-//! (`*_SLOPE` and `*_EXTRA`) for stack-sized callers.
+//! (`*_SLOPE` and `*_EXTRA`) for stack-sized callers. A buffer may start anywhere: plans start
+//! their data on a 64-byte boundary, on larger transforms half a 4 KiB page from their tables.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![cfg_attr(all(test, not(feature = "std")), allow(dead_code, unused_imports))]

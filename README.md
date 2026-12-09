@@ -262,13 +262,17 @@ With `default-features = false`, the crate is `#![no_std]` with **zero dependenc
 allocations. Every plan has a `new_in` constructor on caller-lent twiddle tables, and every buffer
 is bounded at compile time by linear `SLOPE` / `EXTRA` constants (even slopes counting elements or
 words per element/limb of each of two `N`-length operands: `SLOPE * N + EXTRA`). A buffer may
-start anywhere: each plan starts its data on the buffer's first 64-byte boundary, so vector loads
-never straddle a cache line, and the `EXTRA` words cover the skip.
+start anywhere: each plan starts its data on a 64-byte boundary, so vector loads never straddle a
+cache line, and on transforms of 1024 points and more half a 4 KiB page from its tables, so that
+no twiddle load waits on an unrelated store at the same page offset (4K aliasing on x86-64). The
+start is chosen on each call from where the buffers are, so every placement runs alike and gives
+the same bits, and the room it takes is in the lengths and the bounds (`Product`'s scratch
+`EXTRA` of 511 words is mostly that room).
 
 | Plan | Buffer | Element | Constants | Bound (`N` by `N`) |
 |---|---|---|---|---|
 | `Product` | tables | `u64` | `TABLE_SLOPE`, `TABLE_EXTRA` | `14 N + 49` |
-| `Product` | scratch | `u64` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `20 N + 7` |
+| `Product` | scratch | `u64` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `20 N + 511` |
 | `Convolution` | tables | `Complex` | `TABLE_SLOPE`, `TABLE_EXTRA` | `4 N + 18` |
 | `Convolution` | scratch | `Complex` | `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | `6 N + 3` |
 | `SpectrumPlan` | tables | `Complex` | `TABLE_SLOPE`, `TABLE_EXTRA` | `4 N + 18` |

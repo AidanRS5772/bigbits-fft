@@ -1,12 +1,12 @@
 //! Complex linear and cyclic convolutions over `Complex` sequences.
 
-use super::simd::{align_slice, by_arch, cmul, csqr, Complex, Lanes};
+use super::simd::{by_arch, cmul, csqr, Complex, Lanes};
 use super::size::{
-    complex_scratch_points, fft_table_points, find_fft_size, plan_shape, FftError, Shape, COMPLEX_SCRATCH_LINE,
+    complex_scratch_points, fft_table_points, find_fft_size, place_data, plan_shape, FftError, Shape, COMPLEX_SCRATCH_LINE,
     COMPLEX_TABLE_LINE,
 };
 use super::transform::{core_2, pow2_zp_cutoff, transform, transform_with_tables, StageTables};
-use super::twiddles::{with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
+use super::twiddles::{table_anchor, with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
 use super::Tuning;
 
 // Pointwise `a[i] = (a[i] * b[i]) * scale` (`!SQR`) or `a[i] = a[i]^2 * scale` (`SQR`).
@@ -218,9 +218,28 @@ impl<'t> Convolution<'t> {
     }
 
     /// The `Complex` entries of scratch a call requires: `2 * n` where `n` is the transform size,
-    /// and up to 3 to start them on a 64-byte boundary wherever `scratch` starts.
+    /// and room to start them on a 64-byte boundary wherever `scratch` starts: up to 3, or from
+    /// 1024 points up to 255, to start them half a 4 KiB page from the plan's tables (see
+    /// [`Product::scratch_len`](crate::Product::scratch_len)). The start is chosen from where the
+    /// scratch and the tables are, and the results never depend on it.
     pub fn scratch_len(&self) -> usize {
         complex_scratch_points(self.size)
+    }
+
+    // Where a call starts its work in `scratch` (`size::place_data`).
+    #[inline(always)]
+    pub(crate) fn place_scratch<'s>(&self, scratch: &'s mut [Complex]) -> &'s mut [Complex] {
+        place_data(scratch, self.size, table_anchor(self.lent.as_ref()))
+    }
+
+    // The address of the `core_even` table this plan's transforms read: lent, or fetched from the cache.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn core_even_at(&self) -> usize {
+        use super::twiddles::Tables;
+        match &self.lent {
+            Some(lent) => lent.core_even().as_ptr() as usize,
+            None => super::twiddles::dyn_fft_table(self.size).core_even().as_ptr() as usize,
+        }
     }
 
     /// Whether this plan convolves sequences of `x` and `y` points: for cyclic shapes, `x <= n && y <= n`;
@@ -279,7 +298,7 @@ impl<'t> Convolution<'t> {
             Shape::Linear { .. } | Shape::Span { .. } => x.len() + y.map_or(x.len(), <[Complex]>::len) - 1,
         };
         debug_assert!(used <= self.len && self.len <= n);
-        let scratch = align_slice(scratch);
+        let scratch = self.place_scratch(scratch);
         with_tables!(self.lent, n, |tw| {
             if self.len == n {
                 convolve_raw(x, y, out, tw, &mut scratch[..n], &self.tuning);

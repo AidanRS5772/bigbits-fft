@@ -16,11 +16,12 @@ use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub, SubAssign};
 /// 16 bytes, aligned to 8 (`f64`'s alignment), with `re` first. A `&mut [u64]` arena can therefore
 /// lend [`Convolution`](crate::Convolution) or [`SpectrumPlan`](crate::SpectrumPlan) buffers
 /// viewed as `&mut [Complex]` (`len / 2` points, through `from_raw_parts_mut`): every bit pattern
-/// is a valid `Complex`, and plans do not need the buffers zeroed. Plans start their data on the
-/// buffer's first 64-byte boundary, but they can only skip whole 16-byte points: a view that starts
-/// at an odd word (8 modulo 16 bytes) never reaches one and runs unaligned, measurably slower.
-/// Start such views on an even word, or better on a 64-byte boundary. ([`Product`](crate::Product)
-/// takes `u64` words itself and aligns them to the word.)
+/// is a valid `Complex`, and plans do not need the buffers zeroed. Plans start their data on a
+/// 64-byte boundary (on larger transforms, one half a 4 KiB page from their tables; see
+/// [`Product::scratch_len`](crate::Product::scratch_len)), but they can only skip whole 16-byte
+/// points: a view that starts at an odd word (8 modulo 16 bytes) never reaches one and runs
+/// unaligned, measurably slower. Start such views on an even word, or better on a 64-byte
+/// boundary. ([`Product`](crate::Product) takes `u64` words itself and aligns them to the word.)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex {
@@ -4051,6 +4052,33 @@ pub(crate) const ALIGN_POINTS: usize = ALIGN / 16 - 1;
 #[inline(always)]
 pub(crate) fn align_slice<T>(buf: &mut [T]) -> &mut [T] {
     let skip = ((buf.as_ptr() as usize).wrapping_neg() % ALIGN / size_of::<T>()).min(buf.len());
+    &mut buf[skip..]
+}
+
+// Intel's store forwarding compares only an address's low 12 bits before the full address, so a
+// load whose address matches a store still in flight mod `PAGE_BYTES` waits on it (4K aliasing).
+pub(crate) const PAGE_BYTES: usize = 4096;
+
+// Where a large transform's data starts against its tables, mod `PAGE_BYTES`: `skew_slice` puts it
+// `DATA_SKEW` bytes past the `core_even` table. A radix-4 pass of quarter `q` on points `x` reads
+// twiddle row `k` at point `core_even + q - 4 + k q + j` as it stores `x + (k + 1) q + j`, so the
+// row trails quarter `k + 1` by `64` bytes plus the data's offset from the table, and once `16 q`
+// is a multiple of `PAGE_BYTES` it trails every quarter (of every block) by that mod `PAGE_BYTES`.
+// With the data co-aligned to the table each twiddle load 4K-aliases a store of an iteration or
+// two before (PERF2-H1: 1.09-1.17x on products of 256 limbs and up, x86-64). Half a page puts the
+// rows as far behind every store as a page allows.
+pub(crate) const DATA_SKEW: usize = PAGE_BYTES / 2;
+const _: () = assert!(DATA_SKEW.is_multiple_of(ALIGN) && DATA_SKEW < PAGE_BYTES);
+
+// `buf` from its first 64-byte boundary `DATA_SKEW` bytes past `anchor` (rounded up to a 64-byte
+// boundary) mod `PAGE_BYTES`: a skip of fewer than `PAGE_BYTES` bytes, so at most
+// `PAGE_BYTES / size_of::<T>() - 1` elements (`SKEW_WORDS`, `SKEW_POINTS`). `anchor` is an address,
+// or just its offset in a page. As with `align_slice`, a `Complex` view of words at an odd word
+// cannot start on a boundary and stops 8 bytes short of it; a pure layout choice, never a value.
+#[inline(always)]
+pub(crate) fn skew_slice<T>(buf: &mut [T], anchor: usize) -> &mut [T] {
+    let target = (anchor.wrapping_add(ALIGN - 1) & !(ALIGN - 1)).wrapping_add(DATA_SKEW);
+    let skip = ((target.wrapping_sub(buf.as_ptr() as usize) & (PAGE_BYTES - 1)) / size_of::<T>()).min(buf.len());
     &mut buf[skip..]
 }
 

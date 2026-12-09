@@ -1137,6 +1137,161 @@ fn test_buffers_align_wherever_they_start() {
     }
 }
 
+// Where `place_data` must have started a data buffer of an `n`-point transform (`what`): on tables
+// whose `core_even` is at `table`, lent from byte `buf` with `room` bytes left past `start` for
+// `need` bytes of data in elements of `elem` bytes. From `SKEW_FROM` points it starts `DATA_SKEW`
+// bytes past the table's first 64-byte boundary mod 4 KiB; below, on the buffer's first 64-byte
+// boundary. Both on a 64-byte boundary, but for a `Complex` view at an odd word, which stops 8
+// bytes short of it (as `align_slice` does), and both within the buffer's length.
+#[allow(clippy::too_many_arguments)]
+fn assert_placed(what: &str, n: usize, table: usize, buf: usize, start: usize, room: usize, need: usize, elem: usize) {
+    use crate::simd::{DATA_SKEW, PAGE_BYTES};
+    let short = if elem == 16 && buf % 16 == 8 { 8 } else { 0 };
+    assert!(start >= buf && start - buf < PAGE_BYTES, "{what}: skips {} bytes", start.wrapping_sub(buf));
+    assert!(room >= need, "{what}: {room} bytes past the start, {need} needed");
+    assert_eq!((start + short) % 64, 0, "{what}: starts at {start:#x}");
+    if n >= crate::size::SKEW_FROM {
+        let want = (table.next_multiple_of(64) + DATA_SKEW) % PAGE_BYTES;
+        assert_eq!((start + short) % PAGE_BYTES, want, "{what}: starts at {start:#x}, tables at {table:#x}");
+    } else {
+        assert!(start + short - buf < 64, "{what}: skips {} bytes below the skew's sizes", start - buf);
+    }
+}
+
+// PERF2-H1: every data buffer (`Product`'s digits, a spectrum, `Convolution`'s scratch) of
+// `SKEW_FROM` points or more starts `DATA_SKEW` bytes past the `core_even` table its transforms
+// read mod 4 KiB, lent or cached, wherever the caller's tables and buffer start (every 64-byte
+// boundary of a page, and starts between them, odd words included), on a 64-byte boundary and
+// within the length its plan asks for; smaller ones start on their first 64-byte boundary. And no
+// placement changes a result by a bit (`runs`).
+#[test]
+fn test_data_buffers_skew_from_their_tables() {
+    use crate::simd::{as_complex_mut, PAGE_BYTES};
+    let t = Tuning::default();
+    let offsets: Vec<usize> = (0..PAGE_BYTES).step_by(64).chain([8, 16, 24, 32, 40, 48, 56, PAGE_BYTES - 8]).collect();
+    // `words` words starting `off` bytes past a page boundary in `backing`.
+    fn at(backing: &mut [u64], off: usize, words: usize) -> &mut [u64] {
+        let page = (backing.as_ptr() as usize).wrapping_neg() % PAGE_BYTES / 8;
+        &mut backing[page + off / 8..page + off / 8 + words]
+    }
+    let bits = |v: &[Complex]| v.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>();
+    // The placements a call runs at: co-aligned, and either buffer at a page boundary against the
+    // other at every 256 bytes or between 64-byte boundaries.
+    let probe = |off: usize| off.is_multiple_of(256) || !off.is_multiple_of(64);
+    let runs = |t_off: usize, d_off: usize| (t_off == d_off || t_off == 0 || d_off == 0) && probe(t_off) && probe(d_off);
+    let mut tables = vec![0u64; (1 << 16) + 2 * PAGE_BYTES];
+    let mut data = vec![0u64; (1 << 16) + 2 * PAGE_BYTES];
+
+    // `Product`: the operands' digits in `u64` scratch.
+    for (la, lb) in [(100, 100), (300, 301), (600, 1100)] {
+        let (a, b) = (limbs(la, 1), limbs(lb, 2));
+        let cached = Product::new(la, lb, &t).unwrap();
+        let (mut want_mul, mut want_sqr) = (vec![0u64; la + lb], vec![0u64; 2 * la]);
+        let mut scratch = vec![0u64; cached.scratch_len()];
+        cached.mul(&a, &b, &mut want_mul, &mut scratch).unwrap();
+        cached.sqr(&a, &mut want_sqr, &mut scratch).unwrap();
+        assert_eq!(want_mul, schoolbook(&a, &b));
+        let (m, need) = (cached.transform_len(), (Product::table_len(la, lb, &t).unwrap(), cached.scratch_len()));
+        let what = format!("cached {la} x {lb}");
+        let placed = cached.place_scratch(&mut scratch).as_ptr() as usize;
+        assert_placed(&what, m, cached.core_even_at(), scratch.as_ptr() as usize, placed, need.1 * 8 - (placed - scratch.as_ptr() as usize), 32 * m, 8);
+        for &t_off in &offsets {
+            let p = Product::new_in(la, lb, at(&mut tables, t_off, need.0), &t).unwrap();
+            for &d_off in &offsets {
+                let buf = at(&mut data, d_off, need.1);
+                let start = buf.as_ptr() as usize;
+                let placed = p.place_scratch(buf);
+                let what = format!("lent {la} x {lb}, tables at +{t_off}, scratch at +{d_off}");
+                assert_placed(&what, m, p.core_even_at(), start, placed.as_ptr() as usize, placed.len() * 8, 32 * m, 8);
+                if runs(t_off, d_off) {
+                    let mut out = vec![0u64; la + lb];
+                    p.mul(&a, &b, &mut out, at(&mut data, d_off, need.1)).unwrap();
+                    assert_eq!(out, want_mul, "{what}");
+                    let mut out = vec![0u64; 2 * la];
+                    p.sqr(&a, &mut out, at(&mut data, d_off, need.1)).unwrap();
+                    assert_eq!(out, want_sqr, "{what}");
+                }
+            }
+        }
+    }
+
+    // `SpectrumPlan`: one spectrum per `Complex` storage.
+    let (cx, cy) = (complex_vec(2048, 3), complex_vec(2048, 4));
+    for shape in [Shape::Span { len: 600 }, Shape::Span { len: 1500 }, Shape::Cyclic { n: 4096 }] {
+        let cached = SpectrumPlan::new(shape, &t).unwrap();
+        let n = match shape {
+            Shape::Cyclic { n } => n,
+            _ => find_fft_size(cached.len()).unwrap(),
+        };
+        let w = cached.spectrum_len();
+        let (x, y) = (&cx[..cached.len().min(cx.len()) / 2], &cy[..cached.len().min(cy.len()) / 2]);
+        let run = |plan: &SpectrumPlan<'_>, sx: &mut [Complex], sy: &mut [Complex]| {
+            let mut s = plan.forward(x, sx);
+            s.mul_assign(&plan.forward(y, sy));
+            let mut out = vec![Complex::ZERO; plan.len()];
+            plan.invert(s, &mut out);
+            bits(&out)
+        };
+        let want = run(&cached, &mut vec![Complex::ZERO; w], &mut vec![Complex::ZERO; w]);
+        let mut store = vec![Complex::ZERO; w];
+        let placed = cached.place(&mut store).as_ptr() as usize;
+        let start = store.as_ptr() as usize;
+        assert_placed(&format!("cached {shape:?}"), n, cached.core_even_at(), start, placed, (w - (placed - start) / 16) * 16, 16 * n, 16);
+        let need = SpectrumPlan::table_len(shape).unwrap();
+        for &t_off in &offsets {
+            let p = SpectrumPlan::new_in(shape, as_complex_mut(at(&mut tables, t_off, 2 * need + 1)), &t).unwrap();
+            for &d_off in &offsets {
+                let buf = &mut as_complex_mut(at(&mut data, d_off, 2 * w + 1))[..w];
+                let start = buf.as_ptr() as usize;
+                let placed = p.place(buf);
+                let what = format!("lent {shape:?}, tables at +{t_off}, storage at +{d_off}");
+                assert_placed(&what, n, p.core_even_at(), start, placed.as_ptr() as usize, placed.len() * 16, 16 * n, 16);
+                if runs(t_off, d_off) {
+                    // Both spectra of the call at the offset, one past the other.
+                    let pair = as_complex_mut(at(&mut data, d_off, 4 * w + 1));
+                    let (sx, sy) = pair[..2 * w].split_at_mut(w);
+                    assert_eq!(run(&p, sx, sy), want, "{what}");
+                }
+            }
+        }
+    }
+
+    // `Convolution`: both operands' transforms in `Complex` scratch.
+    for shape in [Shape::Linear { a: 200, b: 200 }, Shape::Linear { a: 700, b: 900 }, Shape::Cyclic { n: 2048 }] {
+        let cached = Convolution::new(shape, &t).unwrap();
+        let w = cached.scratch_len();
+        let n = find_fft_size(cached.len()).unwrap();
+        let (x, y) = match shape {
+            Shape::Linear { a, b } => (&cx[..a], &cy[..b]),
+            _ => (&cx[..], &cy[..]),
+        };
+        let run = |c: &Convolution<'_>, scratch: &mut [Complex]| {
+            let mut out = vec![Complex::ZERO; c.len()];
+            c.mul(x, y, &mut out, scratch);
+            bits(&out)
+        };
+        let mut scratch = vec![Complex::ZERO; w];
+        let want = run(&cached, &mut scratch);
+        let start = scratch.as_ptr() as usize;
+        let placed = cached.place_scratch(&mut scratch).as_ptr() as usize;
+        assert_placed(&format!("cached {shape:?}"), n, cached.core_even_at(), start, placed, (w - (placed - start) / 16) * 16, 32 * n, 16);
+        let need = Convolution::table_len(shape).unwrap();
+        for &t_off in &offsets {
+            let c = Convolution::new_in(shape, as_complex_mut(at(&mut tables, t_off, 2 * need + 1)), &t).unwrap();
+            for &d_off in &offsets {
+                let buf = &mut as_complex_mut(at(&mut data, d_off, 2 * w + 1))[..w];
+                let start = buf.as_ptr() as usize;
+                let placed = c.place_scratch(buf);
+                let what = format!("lent {shape:?}, tables at +{t_off}, scratch at +{d_off}");
+                assert_placed(&what, n, c.core_even_at(), start, placed.as_ptr() as usize, placed.len() * 16, 32 * n, 16);
+                if runs(t_off, d_off) {
+                    assert_eq!(run(&c, &mut as_complex_mut(at(&mut data, d_off, 2 * w + 1))[..w]), want, "{what}");
+                }
+            }
+        }
+    }
+}
+
 // Every cached table starts half a 4 KiB page past a page boundary (so it never shares its address
 // bits mod 4096 with a page-aligned data buffer: Intel 4K aliasing), and handles are plain `Copy`
 // views of `'static` tables.
@@ -1183,6 +1338,12 @@ fn test_plans_are_within_their_linear_bounds() {
     ] {
         assert_eq!(slope % 2, 0);
     }
+    // The published values. `Product`'s scratch extra is the room to start its digits half a page
+    // from its tables (`SKEW_WORDS`); the complex lines' slopes absorb that room (the skew starts at
+    // `SKEW_FROM` points), and their slopes are the least even ones the const proofs accept.
+    assert_eq!((Product::TABLE_SLOPE, Product::TABLE_EXTRA, Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA), (14, 49, 20, 511));
+    assert_eq!((Convolution::TABLE_SLOPE, Convolution::TABLE_EXTRA, Convolution::SCRATCH_SLOPE, Convolution::SCRATCH_EXTRA), (4, 18, 6, 3));
+    assert_eq!((SpectrumPlan::TABLE_SLOPE, SpectrumPlan::TABLE_EXTRA, SpectrumPlan::SPECTRUM_SLOPE, SpectrumPlan::SPECTRUM_EXTRA), (4, 18, 4, 4));
 
     let mut points: Vec<usize> = (0..=16).collect();
     for s in test_sizes(1 << 16, 0) {
@@ -2042,6 +2203,59 @@ fn test_chunked_lopsided_products_are_exact() {
             }
         }
     }
+}
+
+// PERF2-H1 with PERF2-M2: a chunked product works in the scratch its cached plan placed
+// (`place_scratch`): wherever the caller's scratch of exactly `scratch_len` words starts in a page
+// (64-byte boundaries and odd words), the short spectrum starts there, on a 64-byte boundary and,
+// from 1024 plan points, `DATA_SKEW` past the cached tables (which the chunk's share), and the
+// chunk's spectrum starts a whole number of pages past it wherever the chunk's power-of-two part
+// has 256 points or more; the chunk layout fits the placed words (`product_chunked` asserts both
+// spectra's alignment) and every product is exact.
+#[test]
+fn test_chunked_products_skew_with_their_plans() {
+    use crate::bound::{chunk_scratch_words, find_product_plan_for, norm_product};
+    use crate::simd::{DATA_SKEW, PAGE_BYTES};
+    let t = Tuning::default();
+    let offsets: Vec<usize> = (0..PAGE_BYTES).step_by(256).chain([8, 24, 56, 1032, PAGE_BYTES - 8]).collect();
+    let mut backing = vec![0u64; 2 * PAGE_BYTES];
+    let mut seen_skewed_chunk = false;
+    for (i, (la, lb, c)) in [(100, 800, 300), (100, 10_000, 924), (256, 16_384, 3840), (1000, 15_000, 3096)].into_iter().enumerate() {
+        let (a, b) = (limbs(la, 9300 + i as u64), limbs(lb, 9400 + i as u64));
+        let p = Product::new(la, lb, &t).unwrap();
+        let (m, need) = (p.transform_len(), p.scratch_len());
+        let chunk_digits = find_product_plan_for(la + c, norm_product(la, c)).unwrap().0;
+        let want = want_in(&a, &b, la + lb - 1);
+        backing.resize(need + 2 * PAGE_BYTES, 0);
+        for &off in &offsets {
+            let page = (backing.as_ptr() as usize).wrapping_neg() % PAGE_BYTES / 8;
+            let scratch = &mut backing[page + off / 8..page + off / 8 + need];
+            let start = scratch.as_ptr() as usize;
+            let placed = p.place_scratch(scratch);
+            let (zs, room) = (placed.as_ptr() as usize, placed.len());
+            let what = format!("{la} x {lb} in chunks of {c} on {chunk_digits} digits, scratch at +{off}");
+            assert!(chunk_scratch_words(chunk_digits, la) <= room && 2 * 2 * m <= room, "{what}: {room} words placed");
+            if m >= crate::size::SKEW_FROM {
+                assert_eq!(zs % PAGE_BYTES, (crate::twiddles::TABLE_SKEW + DATA_SKEW) % PAGE_BYTES, "{what}");
+                let mc = chunk_digits / 2;
+                if mc.trailing_zeros() >= 8 {
+                    let zc = zs + chunk_digits.next_multiple_of(8) * 8;
+                    assert_eq!(zc % PAGE_BYTES, zs % PAGE_BYTES, "{what}: the chunk's spectrum");
+                    seen_skewed_chunk = true;
+                }
+            } else {
+                assert!(zs - start < 64 && zs % 64 == 0, "{what}");
+            }
+            let mut out = vec![0x5a5a_5a5a_5a5a_5a5a; la + lb - 1];
+            let before = chunked_runs();
+            chunk_mode(ChunkMode::Limbs(c));
+            let top = p.mul(&a, &b, &mut out, &mut backing[page + off / 8..page + off / 8 + need]);
+            chunk_mode(ChunkMode::Model);
+            assert!(chunked_runs() > before, "{what}: ran whole");
+            assert_eq!((out, top.unwrap()), want, "{what}");
+        }
+    }
+    assert!(seen_skewed_chunk);
 }
 
 // The cost model chunks the very lopsided shapes it was measured on, and only where the table
