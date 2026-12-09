@@ -1823,3 +1823,266 @@ fn test_neon_pointwise_matches_generic_bit_for_bit() {
         cap_lanes(usize::MAX);
     }
 }
+
+// --- Chunked lopsided products (PERF2-M2) ---
+
+use crate::product::{chunk_mode, ChunkMode, CHUNKED_RUNS};
+
+fn chunked_runs() -> usize {
+    CHUNKED_RUNS.with(|r| r.get())
+}
+
+// `p.mul(a, b)` into `out_len` limbs (prefilled with a marker) under `mode`: `(out, top, chunked)`.
+fn mul_in_mode(p: &Product<'_>, a: &[u64], b: &[u64], out_len: usize, mode: ChunkMode) -> (Vec<u64>, u64, bool) {
+    let (mut out, mut scratch) = (vec![0x5a5a_5a5a_5a5a_5a5a; out_len], vec![0u64; p.scratch_len()]);
+    let before = chunked_runs();
+    chunk_mode(mode);
+    let top = p.mul(a, b, &mut out, &mut scratch);
+    chunk_mode(ChunkMode::Model);
+    (out, top.unwrap_or_else(|e| panic!("{} x {} under {mode:?}: {e:?}", a.len(), b.len())), chunked_runs() > before)
+}
+
+// The schoolbook product in the `out_len` limbs a call writes and the top limb it returns.
+fn want_in(a: &[u64], b: &[u64], out_len: usize) -> (Vec<u64>, u64) {
+    let mut full = schoolbook(a, b);
+    let least = a.len() + b.len() - 1;
+    full.resize(out_len.max(least + 1), 0);
+    if out_len == least {
+        let top = full[least];
+        full.truncate(least);
+        (full, top)
+    } else {
+        full.truncate(out_len);
+        (full, 0)
+    }
+}
+
+// PERF2-M2: lopsided products a cached plan runs in chunks of the long operand are exact, equal to
+// the schoolbook product and bit for bit to the whole transform, in both operand orders, with the
+// chunk length the cost model picks and forced ones (the hook runs them on every target, whatever
+// `PRODUCT_COST` holds). `2048 x 16,384` is only checked whole; its 4096-limb chunks are guaranteed.
+#[test]
+fn test_chunked_lopsided_products_are_exact() {
+    let t = Tuning::default();
+    let shapes = [
+        (64, 512, vec![192, 100]),
+        (100, 800, vec![412, 300]),
+        (100, 10_000, vec![924, 4000]),
+        (256, 16_384, vec![768, 3840]),
+        (1000, 8000, vec![4120, 2000]),
+        (1000, 15_000, vec![3096, 7000]),
+        (2048, 16_384, vec![4096]),
+    ];
+    assert!(!Product::is_guaranteed(2048, 16_384) && Product::is_checked(2048, 16_384));
+    assert!(Product::is_guaranteed(2048, 4096));
+    for (i, (la, lb, cs)) in shapes.into_iter().enumerate() {
+        let (a, b) = (limbs(la, 9100 + i as u64), limbs(lb, 9200 + i as u64));
+        let p = Product::new(la, lb, &t).unwrap();
+        for out_len in [la + lb - 1, la + lb + 2] {
+            let want = want_in(&a, &b, out_len);
+            let (whole, top, chunked) = mul_in_mode(&p, &a, &b, out_len, ChunkMode::Whole);
+            assert!(!chunked && (&whole, top) == (&want.0, want.1), "{la} x {lb} whole");
+            let mut modes = vec![ChunkMode::Model];
+            modes.extend(cs.iter().map(|&c| ChunkMode::Limbs(c)));
+            for mode in modes {
+                for (x, y) in [(&a, &b), (&b, &a)] {
+                    let (got, top, chunked) = mul_in_mode(&p, x, y, out_len, mode);
+                    assert!(chunked || mode == ChunkMode::Model, "{la} x {lb} {mode:?} ran whole");
+                    assert_eq!((&got, top), (&want.0, want.1), "{la} x {lb} {mode:?} into {out_len}");
+                }
+            }
+        }
+    }
+}
+
+// The cost model chunks the very lopsided shapes it was measured on, and only where `PRODUCT_COST`
+// holds this target's costs; it never chunks a near-balanced pair, a small one or a square. Every
+// choice is guaranteed, fits the plan's scratch and takes at least two chunks.
+#[test]
+fn test_chunk_model_choices() {
+    use crate::bound::{chunk_holds, chunk_plan, CHUNK_MIN_LIMBS, CHUNK_MIN_RATIO};
+    use crate::size::size_parts;
+    let measured = cfg!(all(target_arch = "aarch64", target_feature = "fcma"));
+    let t = Tuning::default();
+    let plan = |la: usize, lb: usize| chunk_plan(la, lb, Product::new(la, lb, &t).unwrap().digits());
+    for (la, lb) in [(100, 10_000), (256, 16_384), (1000, 15_000), (100, 800), (1, 100_000)] {
+        assert_eq!(plan(la, lb).is_some(), measured, "{la} x {lb}");
+    }
+    for (la, lb) in [(1000, 2000), (3000, 5000), (4096, 4096), (10, 100), (1, 120), (500, 1999)] {
+        assert_eq!(plan(la, lb), None, "{la} x {lb}");
+    }
+    for la in [1usize, 2, 7, 30, 64, 100, 333, 1000, 2048] {
+        for ratio in [4usize, 5, 8, 13, 40, 300] {
+            let lb = la * ratio + la / 3;
+            let Ok(p) = Product::new(la, lb, &t) else { continue };
+            let Some((chunk_digits, c)) = chunk_plan(la, lb, p.digits()) else { continue };
+            assert!(measured && la + lb >= CHUNK_MIN_LIMBS && lb >= CHUNK_MIN_RATIO * la, "{la} x {lb}");
+            let (part, twos) = size_parts(chunk_digits / 4).unwrap();
+            assert!(c < lb && chunk_digits / 4 == la + c, "{la} x {lb}: {c} limbs on {chunk_digits} digits");
+            assert!(chunk_holds(la, c, part, twos as u32, p.digits()), "{la} x {lb}: {c} on {chunk_digits}");
+        }
+    }
+}
+
+// Chunk seams: chunk lengths from 1 to past the long operand (one chunk), short operands of 1 to 9
+// limbs (shorter than, equal to and longer than a chunk), a partial last chunk, all-zero and
+// trailing-zero chunks, trailing zeros on either operand, and balanced-digit extremes (`0x8000`,
+// `0x7fff` runs and all ones, whose carries run through every overlap) on both sides of each seam;
+// `out` of the least length (top limb returned) and longer (written, zeros after).
+#[test]
+fn test_chunk_seams_are_exact() {
+    let t = Tuning::default();
+    let patterns: [fn(usize, usize) -> u64; 6] = [
+        |i, _| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        |_, _| u64::MAX,
+        |_, _| 0x8000_8000_8000_8000,
+        |_, _| 0x7fff_7fff_7fff_7fff,
+        |i, c| if (i / c) % 2 == 1 { 0 } else { 0x8000_7fff_8000_7fff ^ i as u64 },
+        |i, c| if i % c == c - 1 || i % c == 0 { 0x8000_0000_0000_0000 } else { 0x7fff_ffff_ffff_ffff },
+    ];
+    let mut runs = 0;
+    for la in [1usize, 2, 3, 5, 9] {
+        let lb = 41;
+        let p = Product::new(la, lb, &t).unwrap();
+        for c in [1usize, 2, 3, 4, 5, 8, 9, 10, 13, 20, 21, 40, 41, 50] {
+            for (k, pattern) in patterns.iter().enumerate() {
+                let a: Vec<u64> = (0..la).map(|i| patterns[(k + 1) % patterns.len()](i + 7, la)).collect();
+                let mut b: Vec<u64> = (0..lb).map(|i| pattern(i, c)).collect();
+                if k == 0 {
+                    // A zero chunk, a chunk of trailing zeros and trailing zeros on the operand.
+                    b[c.min(lb)..(2 * c).min(lb)].fill(0);
+                    b[(3 * c).min(lb)..(4 * c - 1).min(lb)].fill(0);
+                    b[lb - 2..].fill(0);
+                }
+                let mut a_padded = a.clone();
+                a_padded.push(0);
+                for (x, y) in [(&a, &b), (&b, &a), (&a_padded, &b)] {
+                    if !p.takes(x.len(), y.len()) {
+                        continue;
+                    }
+                    let least = x.len() + y.len() - 1;
+                    for out_len in [least, least + 1, least + 3] {
+                        let want = want_in(x, y, out_len);
+                        let (got, top, chunked) = mul_in_mode(&p, x, y, out_len, ChunkMode::Limbs(c));
+                        runs += usize::from(chunked);
+                        assert_eq!((&got, top), (&want.0, want.1), "{la} x {lb}, c = {c}, pattern {k}, into {out_len}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(runs > 1000, "only {runs} chunked runs");
+    // All ones by all ones, chunked: every overlap carries through the chunk's limbs.
+    let p = Product::new(3, 64, &t).unwrap();
+    for c in [1, 2, 3, 7, 60] {
+        let (got, top, chunked) = mul_in_mode(&p, &[u64::MAX; 3], &[u64::MAX; 64], 66, ChunkMode::Limbs(c));
+        let mut want = ones_product(64, 3);
+        assert!(chunked && top == want.pop().unwrap() && got == want, "all ones, c = {c}");
+    }
+}
+
+// A plan chunks the pair it is given, not the one it was made for, and only on its own scratch: a
+// plan for a balanced pair chunks a lopsided one it takes, one for a lopsided pair runs a square
+// whole, and the exact `scratch_len` from any start holds the chunks.
+#[test]
+fn test_chunked_products_on_plans_for_other_pairs() {
+    let t = Tuning::default();
+    let (a, b) = (limbs(100, 9301), limbs(9000, 9302));
+    let want = want_in(&a, &b, a.len() + b.len() - 1);
+    for (pa, pb) in [(5000usize, 5000usize), (1000, 15_000), (100, 9000)] {
+        let p = Product::new(pa, pb, &t).unwrap();
+        for mode in [ChunkMode::Model, ChunkMode::Limbs(700), ChunkMode::Limbs(2900)] {
+            for start in [0usize, 1, 3, 7] {
+                let mut words = vec![0u64; p.scratch_len() + start];
+                let mut out = vec![0u64; a.len() + b.len() - 1];
+                let before = chunked_runs();
+                chunk_mode(mode);
+                let top = p.mul(&a, &b, &mut out, &mut words[start..]).unwrap();
+                chunk_mode(ChunkMode::Model);
+                assert!(mode == ChunkMode::Model || chunked_runs() > before, "{pa} x {pb} {mode:?}");
+                assert_eq!((&out, top), (&want.0, want.1), "{pa} x {pb} {mode:?} from word {start}");
+            }
+        }
+    }
+    // Squares (`sqr`, and `mul` of a balanced pair) never chunk.
+    let p = Product::new(1000, 15_000, &t).unwrap();
+    let x = limbs(3000, 9303);
+    let (mut out, mut scratch) = (vec![0u64; 6000], vec![0u64; p.scratch_len()]);
+    let before = chunked_runs();
+    chunk_mode(ChunkMode::Limbs(100));
+    p.sqr(&x, &mut out, &mut scratch).unwrap();
+    chunk_mode(ChunkMode::Model);
+    assert_eq!(chunked_runs(), before);
+    assert!(!mul_in_mode(&p, &x, &x, 5999, ChunkMode::Model).2);
+}
+
+// A forced chunk length past what the plan's scratch or the guarantee allows runs the whole product.
+#[test]
+fn test_unfit_chunks_run_whole() {
+    let t = Tuning::default();
+    let (a, b) = (limbs(500, 9401), limbs(1000, 9402));
+    let p = Product::new(500, 1000, &t).unwrap();
+    let want = want_in(&a, &b, 1499);
+    // Chunks of 999 limbs take a transform as long as the plan's: their scratch does not fit.
+    let (got, top, chunked) = mul_in_mode(&p, &a, &b, 1499, ChunkMode::Limbs(999));
+    assert!(!chunked && (&got, top) == (&want.0, want.1));
+    // `8000 x 8000` chunks of a checked `8000 x 15,000` plan are not guaranteed.
+    let (x, y) = (limbs(8000, 9403), limbs(15_000, 9404));
+    let p = Product::new(8000, 15_000, &t).unwrap();
+    let (mut out, mut scratch) = (vec![0u64; 22_999], vec![0u64; p.scratch_len()]);
+    let before = chunked_runs();
+    chunk_mode(ChunkMode::Limbs(8000));
+    let r = p.mul(&x, &y, &mut out, &mut scratch);
+    chunk_mode(ChunkMode::Model);
+    assert!(chunked_runs() == before && r.is_ok());
+    assert_eq!(out[..], schoolbook(&x, &y)[..22_999]);
+}
+
+// Lent plans never chunk, fetch nothing and allocate nothing extra; a cached chunked call fetches
+// one set of tables (the chunks'), and a zero operand none, chunked or not.
+#[test]
+fn test_chunked_products_and_tables() {
+    let t = Tuning::default();
+    let (a, b) = (limbs(100, 9501), limbs(10_000, 9502));
+    let want = want_in(&a, &b, 10_099);
+    let fetches = |f: &mut dyn FnMut()| {
+        CACHE_FETCHES.with(|c| c.set(0));
+        f();
+        CACHE_FETCHES.with(|c| c.get())
+    };
+    let mut tables = vec![0u64; Product::table_len(100, 10_000, &t).unwrap()];
+    let lent = Product::new_in(100, 10_000, &mut tables, &t).unwrap();
+    for mode in [ChunkMode::Model, ChunkMode::Limbs(924)] {
+        let mut r = None;
+        assert_eq!(fetches(&mut || r = Some(mul_in_mode(&lent, &a, &b, 10_099, mode))), 0);
+        let (got, top, chunked) = r.unwrap();
+        assert!(!chunked && (&got, top) == (&want.0, want.1), "lent {mode:?}");
+    }
+    let p = Product::new(100, 10_000, &t).unwrap();
+    let mut r = None;
+    assert_eq!(fetches(&mut || r = Some(mul_in_mode(&p, &a, &b, 10_099, ChunkMode::Limbs(924)))), 1);
+    let (got, top, chunked) = r.unwrap();
+    assert!(chunked && (&got, top) == (&want.0, want.1));
+    let zeros = vec![0u64; 10_000];
+    let mut r = None;
+    assert_eq!(fetches(&mut || r = Some(mul_in_mode(&p, &a, &zeros, 10_099, ChunkMode::Limbs(924)))), 0);
+    let (got, top, chunked) = r.unwrap();
+    assert!(!chunked && top == 0 && got.iter().all(|&w| w == 0));
+}
+
+// The chunked path on every backend this CPU runs, bit for bit the whole product.
+#[test]
+fn test_chunked_products_on_every_backend() {
+    let t = Tuning::default();
+    let (a, b) = (limbs(37, 9601), limbs(3001, 9602));
+    let p = Product::new(37, 3001, &t).unwrap();
+    let want = want_in(&a, &b, 3037);
+    for &(cap, name) in &crate::simd::backends() {
+        cap_lanes(cap);
+        for c in [91, 219, 475, 1000] {
+            let (got, top, chunked) = mul_in_mode(&p, &a, &b, 3037, ChunkMode::Limbs(c));
+            assert!(chunked && (&got, top) == (&want.0, want.1), "{name}: c = {c}");
+        }
+    }
+    cap_lanes(usize::MAX);
+}

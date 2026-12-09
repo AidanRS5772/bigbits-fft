@@ -16,6 +16,10 @@ use super::bound::{
     error_bound, norm_product, norm_within, operand_bound, product_plan, product_reach, CHECKED_NORM_LIMIT,
     EXACT_NORM_LIMIT, MAX_CHECKED_SQUARE_LIMBS, MAX_SQUARE_LIMBS,
 };
+#[cfg(feature = "std")]
+use super::bound::{may_chunk, search_chunk_plan};
+#[cfg(all(test, feature = "std"))]
+use super::bound::{chunk_scratch_words, find_product_plan_for};
 use super::Tuning;
 
 // Balanced 16-bit digit decomposition: each u64 limb -> four signed digits in [-2^15, 2^15) + carry.
@@ -729,6 +733,15 @@ fn product_core<const ERR: bool>(
         limbs.fill(0);
         return Some((0, 0.0));
     }
+    // A cached plan may multiply a lopsided pair in guaranteed chunks (`bound.rs`, "Chunked lopsided
+    // products"): exact a priori, so it runs before, and instead of, any per-call check.
+    #[cfg(feature = "std")]
+    if let (false, None, Some(b)) = (ERR, &lent, b) {
+        let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+        if let Some(chunks) = chunking(short.len(), long.len(), digits) {
+            return Some((product_chunked(short, long, limbs, chunks, scratch, tuning), 0.0));
+        }
+    }
     let m = digits / 2;
     // `Product::run` aligned `scratch` to 64 bytes, so the points start on a line too.
     debug_assert_eq!(scratch.as_ptr() as usize % ALIGN, 0, "product scratch not on a 64-byte boundary");
@@ -760,6 +773,154 @@ fn product_core<const ERR: bool>(
         #[cfg(not(feature = "std"))]
         None => unreachable!("a plan without lent tables in a build without `std`"),
     }
+}
+
+// The chunks `product_core` multiplies `short <= long` trimmed limbs in on a cached plan of `digits`:
+// `(chunk_digits, c)`, or `None` for the whole product (`bound::may_chunk` and `search_chunk_plan`; in
+// tests, `chunk_mode`).
+#[cfg(feature = "std")]
+#[inline(always)]
+fn chunking(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> {
+    #[cfg(test)]
+    match CHUNK_MODE.with(|m| m.get()) {
+        ChunkMode::Model => {}
+        ChunkMode::Whole => return None,
+        ChunkMode::Limbs(c) => {
+            let c = c.clamp(1, long);
+            let (chunk_digits, k_sq) = find_product_plan_for(short + c, norm_product(short, c))?;
+            let fits = chunk_scratch_words(chunk_digits, short) <= 2 * digits;
+            let chunked = fits && norm_within(norm_product(short, c), k_sq, EXACT_NORM_LIMIT);
+            return chunked.then_some((chunk_digits, c));
+        }
+    }
+    if !may_chunk(short, long) {
+        return None;
+    }
+    // The search takes 150-450 ns on the M1, a few percent of a small product, so each thread keeps
+    // its last answer: a caller repeating a shape searches once.
+    let key = (short, long, digits);
+    LAST_CHUNKING.with(|last| match last.get() {
+        (seen, found) if seen == key => found,
+        _ => {
+            let found = search_chunk_plan(short, long, digits);
+            last.set((key, found));
+            found
+        }
+    })
+}
+
+// The last `(short, long, digits)` `chunking` searched on this thread, and its answer.
+#[cfg(feature = "std")]
+type ChunkMemo = ((usize, usize, usize), Option<(usize, usize)>);
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static LAST_CHUNKING: core::cell::Cell<ChunkMemo> = const { core::cell::Cell::new(((0, 0, 0), None)) };
+}
+
+// Test-only choice of `chunking` on this thread, like `pairs_mode`.
+#[cfg(all(test, feature = "std"))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ChunkMode {
+    // As in production: the cost model.
+    Model,
+    // Never chunked.
+    Whole,
+    // Chunks of this many limbs (at least 1, at most the long operand) on the least size holding
+    // them, wherever that guarantees them and fits the scratch; else the whole product.
+    Limbs(usize),
+}
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static CHUNK_MODE: core::cell::Cell<ChunkMode> = const { core::cell::Cell::new(ChunkMode::Model) };
+    // The chunked products run on this thread.
+    pub(crate) static CHUNKED_RUNS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn chunk_mode(mode: ChunkMode) {
+    CHUNK_MODE.with(|m| m.set(mode));
+}
+
+// `limbs = short * long` (`short <= long`, both trimmed and nonempty) in chunks of `c` limbs of
+// `long` on cached tables of `chunk_digits` (`chunking`); returns the top limb as `product_core`
+// does. Each chunk runs `product_transform`'s ops on the pair `(chunk, short)`, which `chunking`
+// guarantees on that size (the short forward is reused, bit for bit), so every chunk's limbs are
+// exact and the overlap-add exact (`bound.rs`, "Chunked lopsided products"). `scratch` (aligned) holds the short operand's spectrum, the
+// chunk's (from a 64-byte boundary) and the overlap saved from `limbs` (`chunk_scratch_words`).
+#[cfg(feature = "std")]
+fn product_chunked(
+    short: &[u64],
+    long: &[u64],
+    limbs: &mut [u64],
+    (chunk_digits, c): (usize, usize),
+    scratch: &mut [u64],
+    tuning: &Tuning,
+) -> u64 {
+    #[cfg(test)]
+    CHUNKED_RUNS.with(|r| r.set(r.get() + 1));
+    let (s, mc) = (short.len(), chunk_digits / 2);
+    let total = s + long.len();
+    debug_assert!(c >= 1 && 4 * (s + c) <= chunk_digits && limbs.len() + 1 >= total);
+    let (zs, rest) = scratch.split_at_mut(chunk_digits.next_multiple_of(8));
+    let (zc, rest) = rest.split_at_mut(chunk_digits);
+    let save = &mut rest[..s];
+    let (zs, zc) = (as_complex_mut(&mut zs[..chunk_digits]), as_complex_mut(zc));
+    debug_assert_eq!(zs.as_ptr() as usize % ALIGN, 0, "the short spectrum not on a 64-byte boundary");
+    debug_assert_eq!(zc.as_ptr() as usize % ALIGN, 0, "a chunk's spectrum not on a 64-byte boundary");
+    let (tw, rec) = super::twiddles::dyn_product_tables(mc);
+    let packed = Packed::new(mc, &tw);
+    let roots = exact_roots(&tw, mc);
+    forward_packed(&packed, short, zs, false, tuning);
+    let n_out = limbs.len();
+    let mut top = 0;
+    let mut at = 0;
+    while at < long.len() {
+        let len = c.min(long.len() - at);
+        // This chunk's product lands on `[at, end)`, its first `s` limbs over the previous ones'
+        // top (`at > 0`); `end` passes `n_out` by at most the top limb, which is returned.
+        let (end, overlap) = (at + s + len, if at == 0 { 0 } else { s });
+        save[..overlap].copy_from_slice(&limbs[at..at + overlap]);
+        let dst = &mut limbs[at..end.min(n_out)];
+        let chunk = trim(&long[at..at + len]);
+        let next = if chunk.is_empty() {
+            dst.fill(0);
+            0
+        } else {
+            forward_packed(&packed, chunk, zc, false, tuning);
+            recombine::<false>(zc, zs, rec, &roots);
+            packed.backward(zc, tuning);
+            scale_and_accumulate::<false>(zc, 4 * mc, dst, &mut 0.0)
+        };
+        let carry = add_overlap(dst, &save[..overlap]);
+        if end > n_out {
+            top = next + carry;
+        } else {
+            debug_assert!(next == 0 && carry == 0, "a chunk's product past its limbs");
+        }
+        at += len;
+    }
+    limbs[total.min(n_out)..].fill(0);
+    top
+}
+
+// `dst += saved` (`saved` at most `dst`'s length), returning the carry out of `dst`'s top.
+#[cfg(feature = "std")]
+#[inline(always)]
+fn add_overlap(dst: &mut [u64], saved: &[u64]) -> u64 {
+    let (low, high) = dst.split_at_mut(saved.len());
+    let mut carry = false;
+    for (d, &v) in low.iter_mut().zip(saved) {
+        (*d, carry) = d.carrying_add(v, carry);
+    }
+    for d in high {
+        if !carry {
+            break;
+        }
+        (*d, carry) = d.overflowing_add(1);
+    }
+    u64::from(carry)
 }
 
 // Trimmed non-empty operands and what `product_core` learned of them before any transform.
@@ -1063,8 +1224,11 @@ impl<'t> Product<'t> {
     /// A limb is four balanced 16-bit digits, and each point packs two of them into a half-length
     /// real FFT: the transform holds `2 * transform_len()` digits, the `4 (len_a + len_b)` digits of
     /// every pair the plan [`takes`](Self::takes). It is `o * 2^k` with `o` among 1, 3, 5, 7, 9, 15,
-    /// 21, 25, 27, 45 and `k >= 1`; a [`mul`](Self::mul) runs at most two forward transforms of it and
-    /// one backward, a [`sqr`](Self::sqr) one of each. It need not be the least size that holds the
+    /// 21, 25, 27, 45 and `k >= 1`; a [`mul`](Self::mul) runs at most two forward transforms of this
+    /// length and one backward, a [`sqr`](Self::sqr) one of each. A cached plan (`Product::new`) may
+    /// instead run a lopsided `mul` in chunks of the longer operand on smaller transforms, where
+    /// that is faster on the target (the shorter operand's forward once, then a forward and a
+    /// backward per chunk). It need not be the least size that holds the
     /// plan's lengths: the plan may take a larger one of the same tier, within
     /// [`TABLE_SLOPE`](Product::TABLE_SLOPE) and [`SCRATCH_SLOPE`](Product::SCRATCH_SLOPE), where
     /// one is faster on the target, so it may [`take`](Self::takes) longer pairs too.
@@ -1088,6 +1252,11 @@ impl<'t> Product<'t> {
     /// `a.len() + b.len() - 1` limbs and `scratch` at least [`scratch_len`](Self::scratch_len).
     /// Returns the top limb when `out.len() == a.len() + b.len() - 1`; writes it (with trailing
     /// zeros) and returns `0` when `out` is longer.
+    ///
+    /// On a cached plan (`Product::new`), a lopsided pair may run in chunks of the longer operand on
+    /// smaller transforms where the target's measured costs show that to be faster: each chunk is
+    /// guaranteed exact a priori, so such a call returns `Ok` even past the plan's guaranteed range,
+    /// and the product is the same.
     ///
     /// # Errors
     ///

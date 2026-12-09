@@ -110,6 +110,13 @@ fn main() -> Result<(), bigbits_fft::FftError> {
 `transform_len` counts complex points: a limb is four balanced 16-bit digits, each point packs two
 into the half-length real FFT, so a plan takes pairs with `4 (len_a + len_b) <= 2 transform_len`.
 A `mul` runs at most two forward transforms of that length and one backward; a `sqr` one of each.
+A cached plan (`Product::new`) may instead multiply a lopsided pair in chunks of the longer
+operand, on smaller transforms: the shorter operand is transformed once, and each chunk is one
+forward, one backward and an exact overlap-add of its limbs. Every chunk is guaranteed exact by
+the same bound, so a chunked call never returns `Unproven`, and the product is the same. It is
+chosen per call from the target's measured costs where it is faster by a margin (on AArch64 with
+`fcma`: 1.1-1.2x at `len_b = 8 len_a`, up to 1.6x at `100 x 10,000`); targets without measured
+costs, and lent plans (`new_in`), always run the whole product.
 
 The precision suite (`src/precision_tests.rs`) checks every step against independent
 high-precision references:
