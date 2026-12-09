@@ -3432,9 +3432,8 @@ impl_avx2_lanes!(Avx2, {
     // ends at the same kind of cache boundary (its L2). From `q = 16` (128 points): at 32 the
     // halves' top radix-4 layer is inside `leaf_16_fast`'s one sweep, so fusing saves no sweep and
     // would trade `leaf_16_fast` for `narrow_tail`. AVX2 without FMA keeps the default: the generic
-    // SoA `top_pass_8` spills on 16 ymm and is unmeasured. Off until measured on AVX2 hardware
-    // (PERF2-M1: x86 perf lands only on x86 numbers); `top_pass_8_fast` stays built and audited.
-    const TOP_RADIX8: bool = false;
+    // SoA `top_pass_8` spills on 16 ymm and is unmeasured.
+    const TOP_RADIX8: bool = true;
     const TOP_RADIX8_REACH: u32 = 2;
     const TOP_RADIX8_MIN_Q: usize = 16;
     // Fused radix-9 (`pass_9_fast`): a candidate for the x86 measurement of PERF2-M1, in production
@@ -3820,8 +3819,8 @@ impl_avx2_lanes!(Avx2, {
 
 // Whether AVX2+FMA fuses radix-9 pairs in production (`Avx2::PASS9_MIN_H`). Off, no inner leg is
 // within its limits, but `pass_9_fast` stays built and audited, and `PairsMode::Always` (which
-// ignores the limits) still runs it in the bit-identity tests. On only with x86 numbers (PERF2-M1),
-// like `TOP_RADIX8`: off until `scripts/x86-gate.sh` measures it (on in b8094ee, the candidate).
+// ignores the limits) still runs it in the bit-identity tests. On only with x86 numbers (PERF2-M1):
+// off until `scripts/x86-gate.sh` measures it (on in b8094ee, the candidate).
 #[cfg(target_arch = "x86_64")]
 pub(crate) const AVX2_PASS9: bool = false;
 
