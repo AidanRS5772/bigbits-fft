@@ -908,3 +908,17 @@ No new bug at Critical, High or Medium. Every fuzzer came back clean outside the
    - No crate declares an MSRV. This crate needs ≥ 1.91 (`carrying_add`), `bigbits-ntt` ≥ 1.88.
    - Neither BigBits nor `bigbits-ntt` supports `no_std` + `alloc`.
    - Crossover: on one thread this crate wins everywhere in its range (§6.4); on BigBits's 12-thread pool the NTT very likely wins from about 2–4k limbs. BigBits's `dyn_large_priced` has no NTT price, so it does not read this crossover today.
+
+## Status after the analysis-fixes branch
+
+Performance items still open or newly closed at `analysis-fixes` 448443d. "Pending x86" means a candidate branch exists and merges only after the user's `scripts/x86-gate.sh` numbers on an AVX2+FMA machine.
+
+- **PERF-H2**: power-of-two squaring chains closed, won't fix. They would change twiddle rounding, and tables must stay bit-identical on every backend (9202d04). SIMD `write_quad` has a candidate on `wave4/write-quad`.
+- **PERF2-M1**: radix-25 closed, measured slower on the M1 (fused, 1.5-2.3x slower from 12,800 points; 059e676). The AVX2 fused radix-9 (removed in 594e5ed) is pending x86 on `wave4/x86-pass9`. The AVX2+FMA `TOP_RADIX8` is pending x86 on `wave3/r1b-enable`.
+- **PERF2-H3**: radix-16 sweeps are built and off on every backend (slower on the M1; 52915e7). AVX2 sweeps are pending x86 on `wave4/x86-sweep16`.
+- **PERF2-L2**: done on AArch64 with `fcma` (per-size cost table; 1307127). x86 still takes the least size, pending the cost harness and an x86 table (`wave4/x86-cost`).
+- **PERF-M3 / PERF-H3**: the NEON AoS hooks are done (1a3725e). The AVX2 AoS recombine and pointwise paths are pending x86 on `wave4/x86-aos`.
+- **PERF-M8**: the NEON items are done. The WASM items (complex load/store shuffles, `leaf_16_fast`, `scale_and_accumulate_4`) are on `wave4/wasm-kernels`. Dekker `two_prod` on wasm is closed, won't fix: `simd128` has no deterministic FMA, and bit-identical tables need an error-free product.
+- **COMPLEX slopes and the lent 4K skew (PERF2-H1, lent side)**: see P4 on `wave3/p4-buffer-constants`.
+- **PERF2-L1**: the per-lane extract change is merged (debb278) and pending x86 timing. The decompose and scale+carry fusion is pending, after PERF2-M2.
+- **PERF2-M2**: chunked lopsided products are on `wave3/m2-chunked-lopsided`.

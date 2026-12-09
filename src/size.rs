@@ -57,27 +57,50 @@ pub enum FftError {
     /// buffer its plan asks for (tables, scratch, a spectrum) within `isize::MAX` bytes. Every
     /// plan constructor, `table_len` and `cyclic_len` returns this rather than a size it cannot
     /// build tables for. A `Product` is `TooLarge` when no such transform holds its limbs, and
-    /// [`Imprecise`](Self::Imprecise) when one does but the error bound refuses it.
+    /// [`Imprecise`](Self::Imprecise) when one does but the error bound refuses it. A linear
+    /// [`limb::SpectrumPlan`](crate::limb::SpectrumPlan) is also `TooLarge`, whatever its weight
+    /// budget, when every such transform that holds its limbs needs tables or a spectrum past the
+    /// plan's linear bounds ([`TABLE_SLOPE`](crate::limb::SpectrumPlan::TABLE_SLOPE),
+    /// [`SPECTRUM_SLOPE`](crate::limb::SpectrumPlan::SPECTRUM_SLOPE); only far out, first at
+    /// `15 * 2^30` limbs on 64-bit targets).
     ///
     /// `coefficients` counts what the request asks for, always in coefficients, saturating at
     /// `usize::MAX` where the count itself overflows: `a + b - 1` for [`Shape::Linear`], `len` for
-    /// [`Shape::Span`], `n` for [`Shape::Cyclic`], `min` for `cyclic_len(min)`, and for a
-    /// `Product` of `len_a` and `len_b` limbs its `len_a + len_b - 1` product limbs.
+    /// [`Shape::Span`], `n` for [`Shape::Cyclic`], `min` for `cyclic_len(min)`, for a
+    /// `Product` of `len_a` and `len_b` limbs its `len_a + len_b - 1` product limbs, and for a
+    /// `limb::SpectrumPlan` its limbs: `min_len` (`new`, `new_in`, `table_len`), `m` (`cyclic`,
+    /// `cyclic_in`, `cyclic_table_len`) or `min` (`cyclic_len`).
     TooLarge { coefficients: usize },
     /// A cyclic convolution or spectrum of `n` points: not a supported transform size (`o * 2^k`
     /// with `o` in `{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}`;
     /// [`Convolution::cyclic_len`](crate::Convolution::cyclic_len) and
     /// [`SpectrumPlan::cyclic_len`](crate::SpectrumPlan::cyclic_len) give the least that is).
+    /// From [`limb::SpectrumPlan::cyclic_in`](crate::limb::SpectrumPlan::cyclic_in) (and `cyclic`,
+    /// `cyclic_table_len`), `n` is the plan's `m` limbs, whose `2 m` points are not a size
+    /// ([`limb::SpectrumPlan::cyclic_len`](crate::limb::SpectrumPlan::cyclic_len) gives the least
+    /// `m` that is).
     NotASize { n: usize },
     /// A product of `len_a` and `len_b` limbs: past what `f64` transforms can keep exact even
     /// with a per-call check (`Product`'s worst-case error bound reaches 2). Multiply these with an
     /// NTT instead.
+    ///
+    /// From a [`limb::SpectrumPlan`](crate::limb::SpectrumPlan), `len_b` is not a length: the plan
+    /// of `len_a` limbs (`min_len`, or `m` for a cyclic plan) has a weight budget `len_b` (its
+    /// `terms`, saturated to `usize::MAX`) past what even a per-call check can reach on any
+    /// transform it could take (`K^2 terms^2` reaches `2^80`).
     Imprecise { len_a: usize, len_b: usize },
     /// A product of `len_a` and `len_b` limbs past `Product`'s a-priori guarantee whose operands
     /// the per-call check could not prove exact: their digits are too large. The output holds no
     /// product: its first `len_a + len_b - 1` limbs are untouched when the check fails before the
     /// transforms (from the digit norms) and unspecified when it fails after them (from the
     /// rounding distance). Multiply these operands with an NTT instead.
+    ///
+    /// From a [`limb::SpectrumPlan`](crate::limb::SpectrumPlan) inversion (`invert`,
+    /// `invert_band`, `invert_carried`), `len_a` and `len_b` are the operand lengths of the
+    /// spectrum's heaviest term, and the cause is the spectrum's whole error bound: a sum of
+    /// terms, a shifted term or large digits. The band asked for (`out`, or `lo`, `mid` and `hi`)
+    /// is untouched when the bound alone refuses it, before any transform, and unspecified when
+    /// the check fails after the backward transform.
     Unproven { len_a: usize, len_b: usize },
     /// An exact spectrum inversion of `len` coefficients could not be proven exact: its error
     /// bound (with any measured rounding distance) reached 1, an integer value exceeded exact
@@ -93,19 +116,19 @@ impl core::fmt::Display for FftError {
         match self {
             FftError::TooLarge { coefficients } => write!(
                 f,
-                "{coefficients} coefficients need a transform past the largest planned (at most 2^36 points, a power-of-two part below 2^32, every buffer within `isize::MAX` bytes)"
+                "{coefficients} coefficients need a transform past the largest planned (at most 2^36 points, a power-of-two part below 2^32, every buffer within `isize::MAX` bytes, and a limb plan's within its linear bounds)"
             ),
             FftError::NotASize { n } => write!(
                 f,
-                "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len` or `SpectrumPlan::cyclic_len` gives the least that is)"
+                "{n} points (for a limb plan, {n} limbs of 2 points each) is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len`, `SpectrumPlan::cyclic_len` or `limb::SpectrumPlan::cyclic_len` gives the least that is)"
             ),
             FftError::Imprecise { len_a, len_b } => write!(
                 f,
-                "a product of {len_a} and {len_b} limbs is past what f64 transforms provably keep exact; use an NTT"
+                "a product of {len_a} and {len_b} limbs (for a limb plan: {len_a} limbs at term weight {len_b}) is past what f64 transforms provably keep exact; use an NTT"
             ),
             FftError::Unproven { len_a, len_b } => write!(
                 f,
-                "a product of {len_a} and {len_b} limbs could not be proven exact for these operands; use an NTT"
+                "a product of {len_a} and {len_b} limbs (for a limb spectrum, its heaviest term's operands) could not be proven exact for these operands; use an NTT"
             ),
             FftError::UnprovenSpectrum { len } => write!(
                 f,
@@ -343,10 +366,12 @@ pub(crate) const COMPLEX_SPECTRUM_LINE: (usize, usize) = (2, 1 + ALIGN_POINTS);
 pub(crate) const PRODUCT_TABLE_LINE: (usize, usize) = (7, ALIGN_WORDS + 2 * (FFT_TABLE_PAD + ALIGN_POINTS));
 pub(crate) const PRODUCT_SCRATCH_LINE: (usize, usize) = (10, ALIGN_WORDS);
 
-// No product of more than `PRODUCT_REACH` limbs in all is ever planned: even the most lopsided
+// No `Product` of more than `PRODUCT_REACH` limbs in all is ever planned: even the most lopsided
 // pair of them (one limb by the rest) is past the checked bound of every transform that holds them
-// (proved below). Past it the coarser sizes left under `MAX_TWOS` would break `PRODUCT_*_LINE`,
-// but no plan is made there.
+// (proved below). Past it the coarser sizes left under `MAX_TWOS` can break `PRODUCT_*_LINE`, so
+// the lines are proved only up to it. Limb plans with a light weight budget are made past it:
+// `find_product_plan_for` keeps them within `PRODUCT_*_LINE` by taking only sizes within the lines
+// (`within_lines`), and a linear limb plan none of whose sizes is within them is `TooLarge`.
 const PRODUCT_REACH: usize = 1 << 27;
 
 const fn check_bounds_at(l: usize) -> bool {

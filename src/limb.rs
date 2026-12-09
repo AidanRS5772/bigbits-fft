@@ -139,7 +139,10 @@ const fn imprecise(len: usize, terms: u64) -> FftError {
 }
 
 // The digits of a linear plan: the least size `find_product_plan_for` takes for `min_len + 1` limbs
-// with `terms^2` guaranteed, else checked. `TooLarge` when no size within the lines holds the limbs.
+// with `terms^2` guaranteed, else checked. `TooLarge` when no size within the lines holds the limbs
+// (only far out: first at `15 * 2^30` limbs on 64-bit targets): the lines refuse it, not precision,
+// since the transforms past them still guarantee a light budget
+// (`test_linear_plans_past_their_lines_are_too_large`).
 const fn linear_digits(min_len: usize, terms: u64) -> Result<usize, FftError> {
     let too_large = FftError::TooLarge { coefficients: min_len };
     let Some(limbs) = min_len.checked_add(1) else { return Err(too_large) };
@@ -246,9 +249,13 @@ impl SpectrumPlan<'static> {
     ///
     /// # Errors
     ///
-    /// [`FftError::Imprecise`] (`len_a: min_len, len_b: terms`) when no transform holding
-    /// `min_len + 1` limbs can check a term of weight `terms`; [`FftError::TooLarge`]
-    /// (`coefficients: min_len`) when no transform holds them at all.
+    /// [`FftError::TooLarge`] (`coefficients: min_len`) when no transform holding `min_len + 1`
+    /// limbs keeps its tables and spectrum within the plan's lines
+    /// ([`TABLE_SLOPE`](Self::TABLE_SLOPE), [`SPECTRUM_SLOPE`](Self::SPECTRUM_SLOPE)), whatever
+    /// `terms` (only far out: the first such length is `15 * 2^30` limbs, on 64-bit targets, where
+    /// transforms holding them still exist but are too coarse); otherwise
+    /// [`FftError::Imprecise`] (`len_a: min_len, len_b: terms`) when none of those transforms can
+    /// check a term of weight `terms`.
     #[cfg(feature = "std")]
     pub fn new(min_len: usize, terms: u64, tuning: &Tuning) -> Result<Self, FftError> {
         let (digits, k) = plan_linear(min_len, terms)?;
@@ -1461,6 +1468,35 @@ mod tests {
                 Err(e) => assert!(m > 14_336 && e == imprecise(m, w), "{m}: {e:?}"),
             }
         }
+    }
+
+    // Where a linear plan first stops: at `15 * 2^30` limbs every transform that holds `min_len + 1`
+    // limbs (one does, within the size ceilings) needs a spectrum past the plan's public line
+    // (`SPECTRUM_SLOPE`), and that, not precision, is why it is refused: the transform guarantees a
+    // light budget there. So it is `TooLarge`, whatever `terms`, and one limb less plans (`Ok` light,
+    // `Imprecise` heavy). `Product` calls the same lengths `Imprecise`, rightly: no pair holding more
+    // than `2^27` limbs is within any transform's checked bound (`size.rs`, `PRODUCT_REACH`).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_linear_plans_past_their_lines_are_too_large() {
+        let t = Tuning::default();
+        let edge = 15usize << 30;
+        let too_large = FftError::TooLarge { coefficients: edge };
+        // The transform exists and would guarantee a term of weight 7; only its buffers break the lines.
+        let digits = find_product_digits(4 * (edge + 1)).expect("a transform holds the limbs");
+        let k = error_k(digits / 2) as u128;
+        assert!(norm_within(weight_sq(7), k * k, EXACT_NORM_LIMIT));
+        assert!((digits + ALIGN_WORDS) as u128 > lines(edge).1);
+        for terms in [1, 7, SpectrumPlan::term_weight(1, edge), u64::MAX] {
+            assert_eq!(SpectrumPlan::table_len(edge, terms).err(), Some(too_large.clone()), "{terms}");
+            assert_eq!(SpectrumPlan::new(edge, terms, &t).err(), Some(too_large.clone()), "{terms}");
+            assert_eq!(SpectrumPlan::new_in(edge, terms, &mut [], &t).err(), Some(too_large.clone()), "{terms}");
+        }
+        let (tables, line) = (SpectrumPlan::table_len(edge - 1, 7).unwrap(), lines(edge - 1).0);
+        assert!(tables as u128 <= line);
+        assert_eq!(SpectrumPlan::table_len(edge - 1, u64::MAX), Err(imprecise(edge - 1, u64::MAX)));
+        assert_eq!(Product::table_len(1, edge, &t), Err(FftError::Imprecise { len_a: 1, len_b: edge }));
+        assert!(!Product::is_checked(1, edge) && !Product::is_guaranteed(1, edge));
     }
 
     // Storage of any offset is used from its first 64-byte boundary; a lent plan never touches the

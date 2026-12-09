@@ -79,8 +79,8 @@ It scales with `sqrt(len_a len_b)`:
   exact. This costs a few percent. In testing, random operands have always passed, with at least
   a third of the margin to spare, because their digit norms sit about 3x below the worst case. Operands with long runs of near-`±2^15` balanced digits (`0x7FFF..`,
   `0x8000..`) can fail; send those to `bigbits-ntt`.
-- **Refused**: `Product::new` and its siblings return `FftError::Imprecise`; multiply with
-  `bigbits-ntt`.
+- **Refused**: `Product::new` and its siblings return `FftError::Imprecise` (or `FftError::TooLarge`
+  once no transform the crate plans holds the limbs at all); multiply with `bigbits-ntt`.
 
 `takes` applies the same test to every other pair of lengths.
 
@@ -233,7 +233,10 @@ proves its limbs or returns `FftError::Unproven`, from the bound alone before an
 limbs untouched) or after it from the measured rounding (the limbs then unspecified):
 - **guaranteed** (`guaranteed()`): every single product within the budget, always `Ok`;
 - **checked** per call: sums and shifted terms, and plans past the guarantee, from the operands'
-  exact digit norms;
+  norms: on a guaranteed plan each operand's bound from its length alone (`2^30 (4 limbs + 3)`, the
+  most its digits reach), on any other its exact digit norm, summed as it is decomposed (so a plan
+  with a larger `terms`, past the guarantee, can prove a sum or shifted term that a guaranteed plan
+  refuses);
 - **refused** at plan time past what a check can reach: `FftError::Imprecise`.
 
 | Use | Guaranteed | Checked |

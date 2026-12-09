@@ -898,7 +898,8 @@ fn product_transform<const ERR: bool>(
 ///   rounding. Random operands always pass. Operands with unusually large balanced digits (long
 ///   runs of `0x7FFF..` or `0x8000..` 16-bit digits) can fail, mostly before any transform
 ///   runs: the call returns [`FftError::Unproven`], and the operands should go to an NTT.
-/// - **Refused.** Past that, the plan itself is refused with [`FftError::Imprecise`].
+/// - **Refused.** Past that, the plan itself is refused with [`FftError::Imprecise`] (or
+///   [`FftError::TooLarge`], far out, once no transform the crate plans holds the limbs at all).
 ///
 /// The tiers are known from lengths alone, before planning and in `const` context:
 /// [`is_guaranteed`](Product::is_guaranteed), [`is_checked`](Product::is_checked),
@@ -982,7 +983,8 @@ impl Product<'static> {
     /// (`1000 x 15,000`, `64 x 160,000`).
     pub const MAX_SQUARE_LIMBS: usize = MAX_SQUARE_LIMBS;
     /// The longest square a plan is made for: every square up to 15,809 limbs is guaranteed or
-    /// [checked](Self::is_checked), and a longer one is refused with [`FftError::Imprecise`].
+    /// [checked](Self::is_checked), and a longer one is refused with [`FftError::Imprecise`] (or
+    /// [`FftError::TooLarge`], far out, once no transform the crate plans holds it at all).
     pub const MAX_CHECKED_SQUARE_LIMBS: usize = MAX_CHECKED_SQUARE_LIMBS;
 
     /// Whether the plan for operands of `len_a` and `len_b` limbs (`Product::new`,
@@ -1005,7 +1007,9 @@ impl Product<'static> {
     /// Whether the plan for operands of `len_a` and `len_b` limbs exists but only checks each call:
     /// past the guarantee, a call proves its own product exact or returns [`FftError::Unproven`].
     /// When neither this nor [`is_guaranteed`](Self::is_guaranteed) holds, planning these lengths
-    /// returns an error ([`FftError::Imprecise`]); multiply them with an NTT.
+    /// returns an error: [`FftError::Imprecise`] when a transform holds their `len_a + len_b` limbs
+    /// but its error bound refuses them, or [`FftError::TooLarge`] when no transform the crate
+    /// plans holds them at all (see its size ceilings); multiply them with an NTT.
     pub const fn is_checked(len_a: usize, len_b: usize) -> bool {
         matches!(product_reach(len_a, len_b), Some(false))
     }

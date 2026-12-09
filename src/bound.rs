@@ -1007,8 +1007,12 @@ pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usiz
 // `scratch_len` stay within the public lines) and of the least's own tier, so every public answer
 // on lengths (`is_guaranteed`, `is_checked`, `Imprecise`, `TooLarge`) is the least's:
 // - a guaranteed pair takes only sizes that guarantee it;
-// - a checked pair takes only sizes whose `K` is at most the least's, so its per-call check proves
-//   every product the least size's would (it can never be guaranteed: no size within the lines is).
+// - a checked pair takes only sizes whose `K` is at most the least's, so its tier is unchanged (it
+//   can never be guaranteed: no size within the lines is) and its a-priori bound
+//   `B = K u ||a|| ||b||` does not grow: the norm check before any transform refuses only operands
+//   the least size would refuse too. The final test `B + d < 1` runs on the transform taken, with
+//   that transform's own measured rounding distance `d`, so a call near the limit may be proven on
+//   one size and `Unproven` on the other (either way never `Ok` with a wrong product).
 // A larger size is taken only when its cost is below the least's by `COST_MARGIN_PCT` percent, so
 // measurement noise does not move a plan. Limb spectra (`find_product_plan_for`) keep the least.
 // The costs are the kernels' as they stand: a change to a kernel, a pass's choice or the default

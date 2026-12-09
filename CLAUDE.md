@@ -15,7 +15,7 @@ exact by an error bound (`bound.rs`) that scales with `sqrt(len_a len_b)`:
 - **checked per call** past that (squares to `Product::MAX_CHECKED_SQUARE_LIMBS`, 15,809), from the
   operands' exact digit norms and the measured rounding distance; a call that cannot prove its
   product returns `FftError::Unproven`, usually before any transform runs;
-- **refused** further out: plans return `FftError::Imprecise`.
+- **refused** further out: plans return `FftError::Imprecise` (`TooLarge` once no transform holds the limbs at all).
 
 The tiers are public `const fn`s of the lengths (`Product::is_guaranteed`/`is_checked`), and a plan
 answers `guarantees(la, lb)` and `transform_len()`. Both errors send the caller to an NTT.
