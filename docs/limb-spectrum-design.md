@@ -1,4 +1,6 @@
 > **Status (2026-12-07): approved by the user** with every recommendation: `pub mod limb` with a separate sealed storage trait; `terms` is an L2 weight budget; carried window plus signed top; `invert_carried`; degree cap 2; N ≥ 4(len+1) digits; guarantee scope A; refusal line 2^80; the reach is accepted; cyclic scope as specified; error fields as specified. Implementation is scheduled after the Wave 1 merges (it depends on U4, U5 and U6).
+>
+> **Note (2026-12-08, R2 / PERF2-L2).** `Product`'s plan may now take a larger, faster transform of the same tier where a target has measured costs (AArch64 with `fcma`; `bound.rs` "Product plan cost"). Limb plans keep the least size: a linear plan's `N` is the least size Product's search `find_product_plan_for(len + 1, terms^2)` takes at the plan's own weight budget. That is not always a size `Product` takes for some pair: for one term of weight `term_weight(a, b)` with `a + b = len + 1`, `terms^2 = ceil(sqrt(p))^2` can exceed `Product`'s `p = (4a + 3)(4b + 3)` and cross a tier threshold, so `N` can differ from `Product`'s least or own size for `(a, b)`, in either direction. Below, "the least size Product's search takes" means that search at the plan's budget.
 
 # Final design: `bigbits_fft::limb`, a limb-level real-packed spectrum that mirrors `bigbits-ntt`
 
@@ -16,7 +18,7 @@ Every fatal flaw the judges raised is fixed or answered in §9. I checked the co
 4. **`invert`/`invert_band` layout.** A: a carried window plus one signed 192-bit top coefficient. This gives the NTT's identity exactly, the NTT's bits on full inverts, and `ntt_batch_accumulate` works unchanged. B: signed per-limb `V_i` triples. **Recommend A.**
 5. **Add `invert_carried(s, from, out) -> Result<i64>`**, a single-buffer carried band with a signed carry, for the middle product and bnm1. **Recommend yes.**
 6. **Degree cap of 2.** Products of products, and inverting a bare `forward`, panic. **Recommend yes.** BigBits never chains, and this removes the unproven chain paths.
-7. **Linear transform size.** A: N ≥ 4(len+1) digits. That is exactly Product's size for a+b = len+1, and the band rule is checked in digits; it equals the NTT's rule unless a term's shift has `shift % 64 ≥ 32` and the band is tight. B: pad to 4(len+1)+3 so the NTT rule holds for every shift, at +12.5% on power-of-two full products. **Recommend A.**
+7. **Linear transform size.** A: N ≥ 4(len+1) digits. That is the least size Product's search takes for len+1 limbs at the plan's weight budget (Product itself may take a larger one of the same tier where faster; a limb plan does not), and the band rule is checked in digits; it equals the NTT's rule unless a term's shift has `shift % 64 ≥ 32` and the band is tight. B: pad to 4(len+1)+3 so the NTT rule holds for every shift, at +12.5% on power-of-two full products. **Recommend A.**
 8. **Guarantee scope.** A: `guaranteed()` covers one unshifted term of weight ≤ `terms`, and sums or shifted terms are decided per call by the exact S. B: add a term-count parameter for a-priori guarantees on sums. **Recommend A.**
 9. **Refusal line.** A: Product's 2^80. B: a spectrum-only 2^82; it is sound because every Ok still needs per-call B < 1, and it gives about 1.4× random-digit reach. **Recommend A now**, with B as a separate later change.
 10. **Accept reach below rustfft.** Middle product: 2,990 guaranteed / 10,642 checked, against rustfft's 65,533. bnm1: 4,096 / 14,336, against 57,344. BigBits routes the rest to the NTT. **Recommend yes.**
@@ -71,7 +73,7 @@ impl Spectrum<'_> {
 ```
 
 **Lines.** Every slope and extra is proved in `size.rs`'s `const _` block, in the NTT's convention (words ≤ SLOPE·len/2 + EXTRA).
-- A linear plan works at Product's size for len+1 limbs, which may grow to a guaranteed size within those lines. Its tables are `product_table_words(N)` ≤ 7(len+1) + E, and its spectrum is N+8 ≤ 5(len+1)+8.
+- A linear plan works at the least size Product's search takes for len+1 limbs at its weight budget, which may grow to a guaranteed size within those lines. Its tables are `product_table_words(N)` ≤ 7(len+1) + E, and its spectrum is N+8 ≤ 5(len+1)+8.
 - Cyclic plans sit under the same lines with len = m.
 
 ## 2. Semantics
@@ -290,6 +292,6 @@ Overall:
 - **Storage trait leak.** A separate trait.
 - **Middle-product glue unspecified, and proof-first's `ntt_mid_accumulate` sign bug.** The recipe is explicit: `invert_carried` plus the `next_col` subtraction.
 - **span+1 for batches.** Not needed with the carried layout, except for tight terms with sub-limb shift ≥ 32 bits.
-- **12.5% padding cost.** Gone: N matches Product's size.
+- **12.5% padding cost.** Gone: N is the least size Product's search takes at the plan's budget, with no +3 padding.
 - **Per-call cache lookups.** Each spectrum holds its table handle.
 - **Effort estimates.** Revised to 2.5–3 weeks.

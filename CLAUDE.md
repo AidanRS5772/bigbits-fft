@@ -15,7 +15,7 @@ exact by an error bound (`bound.rs`) that scales with `sqrt(len_a len_b)`:
 - **checked per call** past that (squares to `Product::MAX_CHECKED_SQUARE_LIMBS`, 15,809), from the
   operands' exact digit norms and the measured rounding distance; a call that cannot prove its
   product returns `FftError::Unproven`, usually before any transform runs;
-- **refused** further out: plans return `FftError::Imprecise`.
+- **refused** further out: plans return `FftError::Imprecise` (`TooLarge` once no transform holds the limbs at all).
 
 The tiers are public `const fn`s of the lengths (`Product::is_guaranteed`/`is_checked`), and a plan
 answers `guarantees(la, lb)` and `transform_len()`. Both errors send the caller to an NTT.
@@ -91,7 +91,7 @@ Scripts (`scripts/`, bash 3.2, sharing `lib.sh`; a bench holds `/tmp/bigbits-fft
 
 ## Key Invariants
 
-- **10 public names and one module only** (`lib.rs`): `Complex`, `Product`, `Convolution`, `Shape`, `SpectrumPlan`, `Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, `Tuning`, and `pub mod limb` with `bigbits-ntt`'s names (`limb::SpectrumPlan`, `limb::Spectrum`, `limb::SpectrumStorage` over `u64` words, and `limb::Sign`, the root's `Sign`; design in `docs/limb-spectrum-design.md`). `FftError` is `#[non_exhaustive]`, derives `Debug, Clone, PartialEq` only, and its `TooLarge { coefficients }` always counts coefficients (product limbs for `Product`). Any public change (item, signature, derive, const value) needs the user's approval.
+- **10 public names and one module only** (`lib.rs`): `Complex`, `Product`, `Convolution`, `Shape`, `SpectrumPlan`, `Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, `Tuning`, and `pub mod limb` with `bigbits-ntt`'s names (`limb::SpectrumPlan`, `limb::Spectrum`, `limb::SpectrumStorage` over `u64` words, and `limb::Sign`, the root's `Sign`; design in `docs/limb-spectrum-design.md`). `FftError` is `#[non_exhaustive]`, derives `Debug, Clone, PartialEq` only, and its `TooLarge { coefficients }` always counts coefficients (product limbs for `Product`; limbs, `min_len`/`m`/`min`, for `limb` plans). Any public change (item, signature, derive, const value) needs the user's approval.
 - **Zero normal dependencies**: pure-`core` double-double `sin_cos_dd_on`, bit-level `round_ties_even` and `up_sqrt` (hardware root plus one exact check, or a Newton search) avoid `libm` in `no_std` and give the same bits on every build.
 - **Zero reordering in plans**: Forward DIF leaves stages' order; Backward DIT uses conjugate roots (`cmul_conj`) so backward after forward is `n * x` in natural order with no bit-reversal and no inverse table. `Product` uses half-length real-FFT packing with contiguous mirror-block recombination directly in stages' order.
 - **No-heap lent plans**: `new_in` plans never touch `DYN_FFT_CACHE` (`CACHE_FETCHES == 0`) and never allocate (`tests/no_heap.rs`, `tests/limb_no_heap.rs`).

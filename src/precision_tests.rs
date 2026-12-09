@@ -1605,6 +1605,140 @@ fn test_checked_products_of_large_digits() {
     assert!(proven > 0 && false_negatives > 0, "both outcomes of the check are exercised");
 }
 
+// PERF2-L2's one checked-tier move on `COST_TARGET`: pairs whose least size is 13,824 limbs
+// (`27 * 2^9`, checked only) take 14,336 (`7 * 2^11`, whose `K` is no larger), so their per-call
+// check runs on a transform no other test multiplies on: near-squares from 6400 x 6401 to 6912^2
+// and lopsided pairs out to 4096 x 9726 (6400^2 fits `25 * 2^9` and does not move), and the widest
+// square the moved 6912^2 plan takes (7168^2). On it, as on the least size off `COST_TARGET`, random
+// operands are proven by the cached plan and a lent one, and operands of maximal digits (random
+// signs, all `2^15 - 1`, alternating) are `Ok` exactly when `B < 1/2` or `B + d < 1`, with `B` the
+// a-priori bound and `d` the rounding distance of the transform taken; every `Ok` is the exact
+// product. On the moved size even maximal digits keep `B` under 0.93 and `d` near 2% of `B`, so
+// every call there is `Ok` (asserted): its refusals cannot be reached by real operands. The
+// `B >= 1` branch (`Unproven` before any transform, `out` untouched) is a guard none of these shapes
+// reaches; `test_checked_products_of_large_digits` covers it, and both sides of `B + d < 1`, on
+// 65,536 digits. The sizes pinned here follow `PRODUCT_COST`: if a re-measured table no longer moves
+// these pairs, move the test to the size it does. Release builds check against schoolbook; debug
+// builds run one shape and one family and check mod `2^61 - 1` (a schoolbook is ~5e7 limb products).
+#[test]
+fn test_checked_products_on_the_moved_size() {
+    let t = Tuning::default();
+    let mut rng = StdRng::seed_from_u64(53);
+    let shapes: &[(usize, usize)] =
+        if RELEASE { &[(6401, 6401), (6400, 6401), (6656, 6656), (6912, 6912), (4096, 9726)] } else { &[(6401, 6401)] };
+    let (least, moved) = (4 * 13_824, 4 * 14_336);
+    let sign = |b: bool| if b { MAX } else { -MAX - 1 };
+    let sq = |d: &[i32]| d.iter().map(|&x| (x as i64 * x as i64) as u128).sum::<u128>();
+    let (mut proven, mut early, mut late, mut worst) = (0usize, 0usize, 0usize, 0.0f64);
+    // The exact product in release builds (schoolbook), its residue mod `2^61 - 1` in debug ones.
+    let reference = |a: &[u64], b: &[u64]| {
+        let want = if RELEASE { Some(schoolbook(a, b)) } else { None };
+        let (a, b) = (a.to_vec(), b.to_vec());
+        move |out: &[u64], what: &str| match &want {
+            Some(want) => assert!(out == want.as_slice(), "{what}: wrong product"),
+            None => check_mod_m61(&a, &b, out, what),
+        }
+    };
+    for &(la, lb) in shapes {
+        let what = format!("{la} x {lb}");
+        assert!(Product::is_checked(la, lb), "{what}");
+        assert_eq!(least_plan(la, lb).map(|p| p.0), Some(least), "{what}");
+        let plan = Product::new(la, lb, &t).unwrap();
+        let pinned = if COST_TARGET { moved } else { least };
+        assert_eq!(plan.digits(), pinned, "{what}: re-measured `PRODUCT_COST`? update this test's sizes");
+        assert_eq!(Some(plan.digits()), expected_plan(la, lb).map(|p| p.0), "{what}");
+        let m = plan.digits() / 2;
+        let mut scratch = vec![0u64; plan.scratch_len()];
+
+        // Random operands: proven on every backend, by the cached plan and a lent one.
+        let mut tables = vec![0u64; Product::table_len(la, lb, &t).unwrap()];
+        let lent = Product::new_in(la, lb, &mut tables, &t).unwrap();
+        assert_eq!(lent.digits(), plan.digits(), "{what}");
+        let (a, b) = (random_limbs(la, &mut rng), random_limbs(lb, &mut rng));
+        let check = reference(&a, &b);
+        let mut out = vec![0u64; la + lb];
+        for (p, kind) in [(&plan, "cached"), (&lent, "lent")] {
+            each_backend(|_, on| {
+                out.fill(0);
+                let what = format!("{what} random, {kind} ({on})");
+                assert_eq!(p.mul(&a, &b, &mut out, &mut scratch), Ok(0), "{what}");
+                check(&out, &what);
+                proven += 1;
+            });
+        }
+
+        // Maximal digits, on the pair's own lengths and (for 6912^2) on the plan's widest square.
+        let mut pairs = vec![(la, lb)];
+        let half = plan.digits() / 8;
+        if la == 6912 && half != la {
+            assert!(plan.takes(half, half) && !plan.takes(half, half + 1), "{what}");
+            pairs.push((half, half));
+        }
+        for (pa, pb) in pairs {
+            let families = |n: usize, rng: &mut StdRng| -> Vec<(&'static str, Vec<i32>)> {
+                let mut fams = vec![
+                    ("random signs", (0..4 * n).map(|_| sign(rng.gen())).collect::<Vec<i32>>()),
+                    ("max", vec![MAX; 4 * n]),
+                    ("alternating", (0..4 * n).map(|i| sign(i % 2 == 0)).collect()),
+                ];
+                fams.truncate(if RELEASE { 3 } else { 1 });
+                for (_, d) in &mut fams {
+                    d[4 * n - 1] = MAX;
+                }
+                fams
+            };
+            let (fa, fb) = (families(pa, &mut rng), families(pb, &mut rng));
+            for ((name, da), (_, db)) in fa.iter().zip(&fb) {
+                let square = pa == pb;
+                let db = if square { da } else { db };
+                let (a, b) = (limbs_from_digits(da), limbs_from_digits(db));
+                let bound = operand_bound(m, sq(da), sq(db));
+                let check = reference(&a, &b);
+                let unproven = Err(FftError::Unproven { len_a: pa, len_b: pb });
+                each_backend(|_, on| {
+                    let what = format!("{pa} x {pb} {name}, bound {bound:.6} ({on})");
+                    let mut out = vec![0u64; pa + pb];
+                    let (_, dist) = product_raw(&plan, &a, Some(&b), &mut out, &mut scratch);
+                    worst = worst.max(dist / bound);
+                    let mut calls = Vec::new();
+                    out.fill(7);
+                    calls.push(plan.mul(&a, &b, &mut out, &mut scratch));
+                    if calls[0].is_ok() {
+                        check(&out, &format!("{what} mul"));
+                    }
+                    let mut untouched = out.iter().all(|&x| x == 7);
+                    if square {
+                        out.fill(7);
+                        calls.push(plan.sqr(&a, &mut out, &mut scratch));
+                        if calls[1].is_ok() {
+                            check(&out, &format!("{what} sqr"));
+                        }
+                        untouched &= out.iter().all(|&x| x == 7);
+                    }
+                    for got in calls {
+                        if bound >= 1.0 {
+                            assert_eq!(got, unproven, "{what}");
+                            assert!(untouched, "{what}: an early `Unproven` wrote to `out`");
+                            early += 1;
+                        } else if bound < 0.5 || bound + dist < 1.0 {
+                            assert_eq!(got, Ok(0), "{what}, distance {dist:.6}");
+                            proven += 1;
+                        } else {
+                            assert_eq!(got, unproven, "{what}, distance {dist:.6}");
+                            late += 1;
+                        }
+                    }
+                    assert!(!COST_TARGET || bound < 0.93, "{what}");
+                });
+            }
+        }
+    }
+    println!(
+        "moved checked size: {proven} proven, {early} Unproven before the transforms, {late} after them; worst distance {worst:.4} of the bound"
+    );
+    assert!(proven > 0 && (!COST_TARGET || early + late == 0));
+}
+
 #[test]
 fn test_digit_norms_are_exact() {
     let limbs: usize = if RELEASE { (3 << 19) + 3 } else { (1 << 18) + 3 };
