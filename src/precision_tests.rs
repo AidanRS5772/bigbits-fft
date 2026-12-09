@@ -21,7 +21,7 @@ use crate::size::{
 use crate::spectrum::{twist_factors_for_test, RunTwists};
 use crate::tests::{boundary, conv_by, schoolbook, test_sizes};
 use crate::transform::{
-    bfly3_core, bfly4_core, bfly5_core, bfly7_core, core_2, frequency, pow2_zp_cutoff, transform_with_tables,
+    bfly3_core, bfly4_core, bfly5_core, bfly7_core, core_2, core_2_unfused, frequency, pow2_zp_cutoff, transform_with_tables,
     turned_bits, fused_pairs, pairs_mode, pass9_apart, PairsMode, StageTables, COS_PI_8, R3_S1, R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3, ROOT16,
     ROOT4, ROOT8, SIN_PI_8, SQRT1_2,
 };
@@ -882,10 +882,50 @@ fn test_fused_outer_pairs_are_bit_identical() {
     }
 }
 
-// Which outer stages fuse (`fused_pairs`): only on backends with `PASS9_MAX_H > 0`; up to
-// `PASS9_FREE_H` wherever the tables lie; past it only with both twiddle tables at least
-// `PASS9_GAP` (2 KiB) from the data modulo 16 KiB, as on the M1 a table sharing the data's L1 sets
-// made the fused sweep 6-58% slower than two passes (lent tables and data both page-aligned).
+// PERF2-M1: the fused radix-8 top pass (`top_pass_8`, AVX2+FMA's interleaved `top_pass_8_fast`)
+// is bit-identical to the radix-2 top layer and halves' top radix-4 passes it replaces, on every
+// backend, forward (zero-padded too) and backward. `leaf_log` 30 puts every odd-log2 core's halves
+// within `TOP_RADIX8_REACH` (halves as leaves); 6 and the preset fuse over depth-first halves near
+// the leaves and leave the rest unfused. At 32 points only NEON fuses (it takes the halves' `q = 4`
+// radix-4 layer from `leaf_16_fast`, another audited op graph with compile-time roots); AVX2 keeps
+// the unfused path there (`TOP_RADIX8_MIN_Q`), so every other backend is held bit for bit at 32 too.
+#[test]
+fn test_top_pass_8_matches_unfused_passes() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let tunings = [Tuning::default().with_leaf_log(30), Tuning::default().with_leaf_log(6), Tuning::default()];
+    let bits = |y: &[Complex]| y.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>();
+    for log in (5..=if RELEASE { 15 } else { 11 }).step_by(2) {
+        let n = 1usize << log;
+        let mut buf = vec![Complex::ZERO; fft_table_points(n)];
+        let tw = SliceFftTwiddles::build(n, &mut buf);
+        let x: Vec<Complex> = (0..n).map(|_| Complex::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0))).collect();
+        let mut x_zp = x.clone();
+        x_zp[n / 2..].fill(Complex::ZERO);
+        each_backend(|_, name| {
+            if n == 32 && name == "NEON" {
+                return;
+            }
+            for t in &tunings {
+                for (input, zp) in [(&x, false), (&x_zp, true)] {
+                    let (mut fused, mut unfused) = (input.clone(), input.clone());
+                    core_2::<FftForward>(&mut fused, tw.top_rad2(), tw.core_even(), t, zp);
+                    core_2_unfused::<FftForward>(&mut unfused, tw.top_rad2(), tw.core_even(), t, zp);
+                    assert!(bits(&fused) == bits(&unfused), "forward (zp {zp}) n={n} on {name}, {t:?}");
+                }
+                let (mut fused, mut unfused) = (x.clone(), x.clone());
+                core_2::<FftBackward>(&mut fused, tw.top_rad2(), tw.core_even(), t, false);
+                core_2_unfused::<FftBackward>(&mut unfused, tw.top_rad2(), tw.core_even(), t, false);
+                assert!(bits(&fused) == bits(&unfused), "backward n={n} on {name}, {t:?}");
+            }
+        });
+    }
+}
+
+// Which outer stages fuse (`fused_pairs`): only on backends with `PASS9_MAX_H > 0`, for inner legs
+// from `PASS9_MIN_H` to `PASS9_MAX_H`; up to `PASS9_FREE_H` wherever the tables lie; past it only
+// with both twiddle tables at least `PASS9_GAP` (2 KiB) from the data modulo 16 KiB, as on the M1
+// a table sharing the data's L1 sets made the fused sweep 6-58% slower than two passes (lent
+// tables and data both page-aligned).
 #[test]
 fn test_fused_pairs_keep_tables_apart() {
     let at = |d: usize| pass9_apart(core::ptr::null(), core::ptr::null::<u8>().wrapping_add(d).cast());
@@ -895,12 +935,14 @@ fn test_fused_pairs_keep_tables_apart() {
     for d in [2048, 4096, 8192, 12_288, 14_336, 16_384 + 2048] {
         assert!(at(d), "a table {d} bytes past the data is apart from it");
     }
-    // (`black_box`: both limits are 0 off AArch64.)
-    let (max_h, free_h) = std::hint::black_box((<f64 as Lanes>::PASS9_MAX_H, <f64 as Lanes>::PASS9_FREE_H));
+    // (`black_box`: the limits are 0 off AArch64.)
+    let (min_h, max_h, free_h) =
+        std::hint::black_box((<f64 as Lanes>::PASS9_MIN_H, <f64 as Lanes>::PASS9_MAX_H, <f64 as Lanes>::PASS9_FREE_H));
     let fusing = max_h != 0;
     assert_eq!(fusing, cfg!(target_arch = "aarch64"), "only AArch64's scalar fallback fuses");
-    // (n, inner leg h): 4608 = 9 * 512 (h at PASS9_FREE_H), 18,432 = 9 * 2048, 9 * 2^15 past PASS9_MAX_H.
-    for (n, h) in [(4608usize, 512usize), (18_432, 2048), (9 << 15, 1 << 15)] {
+    // (n, inner leg h): 4608 = 9 * 512 (below PASS9_MIN_H with `fcma`), 9216 = 9 * 1024 (at it),
+    // 18,432 = 9 * 2048, 9 * 2^15 past PASS9_MAX_H.
+    for (n, h) in [(4608usize, 512usize), (9216, 1024), (18_432, 2048), (9 << 15, 1 << 15)] {
         let mut buf = vec![Complex::ZERO; fft_table_points(n)];
         let tw = SliceFftTwiddles::build(n, &mut buf);
         let tables = StageTables::of(n, &tw);
@@ -911,7 +953,7 @@ fn test_fused_pairs_keep_tables_apart() {
             let x = out.cast::<u8>().wrapping_sub(k * 64).cast::<Complex>();
             let apart = pass9_apart(x, out) && pass9_apart(x, inner);
             (seen_apart, seen_close) = (seen_apart || apart, seen_close || !apart);
-            let want = fusing && h <= max_h && (h <= free_h || apart);
+            let want = fusing && (min_h..=max_h).contains(&h) && (h <= free_h || apart);
             let fuse = fused_pairs::<f64>(&tables, x);
             assert_eq!(fuse[0], want, "n={n}, data {} bytes below the outer table", k * 64);
             assert!(!fuse[1..].contains(&true));

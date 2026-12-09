@@ -35,24 +35,32 @@
 //! `gamma = (1 + sqrt(2)(1 + u)) u`) is bounded by `(1 + c)(1 + beta)(1 + gamma) - 1`. Core `(eta, kappa)`
 //! constants are symbolically derived on the real `bfly*_core` code in `precision_tests.rs`.
 //!
-//! Audited kernels (same op graph up to product fusion; ZP variants are bit-identical on zero inputs):
-//! - `pass_3/5/7` & AVX2 `pass_odd_fast`: `bfly3/5/7_core` + twiddles (`avx2_cmul_aos` fused `cmul`);
-//! - `pass_9` (odd parts 9, 27, 45; backends without `pass_odd_fast`): two radix-3 stages in one
-//!   sweep, each value through the ops of `pass_3` (bit-identical, so `OUTER_SUMS` charges two `R3`
-//!   stages; `test_fused_outer_pairs_are_bit_identical`);
-//! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8`: `bfly4_core` + twiddles (NEON
-//!   `quad_fast`: `cmul`/`cmul_conj` as `FMUL` by element then `FCMLA`, the same two roundings,
-//!   bit-identical to `quad_generic` by test; AVX2 `quad_fast`: `avx2_cmul_aos` fused `cmul`);
+//! Audited kernels (same op graph up to product fusion; ZP variants are bit-identical on zero inputs).
+//! NEON's one-complex-per-register (`fcma`) kernels run the generic op graphs bit for bit: `cmul` /
+//! `cmul_conj` as `FMUL` by element then `FCMLA` (`neon_cmul`, the same two roundings), `cmadd` as
+//! `FCMLA` #90 then #0, and `x ± i y` / `±s y` swaps as exact `±1` / `±s` lane products
+//! (`test_quad_fast_kernels_match_generic_bit_for_bit`, `test_neon_aos_kernels_match_generic_bit_for_bit`,
+//! `test_neon_recombine_matches_generic_bit_for_bit`), so the constants below cover them unchanged:
+//! - `pass_3/5/7` & `pass_odd_fast`: `bfly3/5/7_core` + twiddles (AVX2: `avx2_cmul_aos` fused `cmul`;
+//!   NEON: the generic graph);
+//! - `pass_9` (odd parts 9, 27, 45; generic, or NEON `pass_9_fast`, on backends whose `pass_3` runs
+//!   the generic graph): two radix-3 stages in one sweep, each value through the ops of `pass_3`
+//!   (bit-identical, so `OUTER_SUMS` charges two `R3` stages; `test_fused_outer_pairs_are_bit_identical`);
+//! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8[_fast]`: `bfly4_core` + twiddles (NEON
+//!   `quad_fast` and `top_pass_8_fast`: the generic graph; AVX2 `quad_fast`: `avx2_cmul_aos` fused `cmul`);
 //! - `pass_16`: two radix-4 levels as the same `quad_run` butterflies on the same values, only
 //!   independent butterflies reordered: bit-identical to the unfused `pass_4` sequence on every
 //!   backend, by test;
-//! - `single_layer[_fast]`, `top_pass_8` radix-2 half, `narrow_run`: radix-2 + twiddle;
+//! - `single_layer[_fast]`, `top_pass_8[_fast]` radix-2 half, `narrow_run`: radix-2 + twiddle (AVX2
+//!   `top_pass_8_fast` is `single_layer_fast` + `quad_fast` op for op, bit-identical to them; NEON's
+//!   both run the generic graph);
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core`.
 //!
-//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`): `MU`. Its
-//! out-of-place `ACC` variant (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an
-//! accumulator, one rounding a component (`LIMB_K_ACC`, "Limb spectra" below). Its shifted variant
+//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`; NEON's
+//! `recombine_fast` for products runs that graph): `MU`. Its out-of-place `ACC` variant
+//! (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an accumulator, one rounding
+//! a component (`LIMB_K_ACC`, "Limb spectra" below). Its shifted variant
 //! (`recombine_shift`: `shift_halves` between the two, `shift_endpoints` at slots 0 and 1, twists
 //! from `spectrum::RunTwists`):
 //! `LIMB_MU_EVEN` (a twist) and `LIMB_MU_ODD` (an odd digit, twisted or not) in place of `MU`.

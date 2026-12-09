@@ -720,17 +720,23 @@ pub(crate) trait Lanes: Copy {
         }
         (ps[0], es[0])
     }
-    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 on 32-register backends, while the halves
-    // are at most `TOP_RADIX8_REACH` log2 levels past `leaf_log` (`core_block`).
+    // Fuse odd-log2 top radix-2 + radix-4 into radix-8 (`top_pass_8`; AVX2+FMA's interleaved
+    // `top_pass_8_fast` keeps eight data registers live, so 16-register AVX2+FMA runs it too; the
+    // generic SoA form spills there, so AVX2 without FMA does not), while the halves are at most
+    // `TOP_RADIX8_REACH` log2 levels past `leaf_log` and `q = n / 8` is at least
+    // `TOP_RADIX8_MIN_Q` (as well as `min_q`) (`core_block`).
     const TOP_RADIX8: bool = false;
     const TOP_RADIX8_REACH: u32 = 0;
+    const TOP_RADIX8_MIN_Q: usize = 0;
     // Fused radix-9 outer pass (`transform::pass_9`, `transform::fused_pairs`): two radix-3 stages
-    // run as one sweep while the inner leg `h` is at most `PASS9_MAX_H` points (0: never) and, past
-    // `PASS9_FREE_H`, only when both twiddle tables lie well apart from the data in the L1 sets
-    // (`transform::pass9_apart`). Only for backends whose `pass_3` is the generic one (no
-    // `pass_odd_fast::<3>`; the fused pass runs its op graph, so its results are bit-identical) and
-    // that hold the 9 points in registers: 32-register AArch64. AVX2, AVX-512, Wasm and scalar x86
-    // keep two passes (16 registers, 8-way 32 KiB L1s, unmeasured: PERF2-M1).
+    // run as one sweep while the inner leg `h` is from `PASS9_MIN_H` to `PASS9_MAX_H` points (0:
+    // never) and, past `PASS9_FREE_H`, only when both twiddle tables lie well apart from the data in
+    // the L1 sets (`transform::pass9_apart`). Only for backends whose `pass_3` runs the generic op
+    // graph (the generic loop, or NEON's `pass_odd_fast::<3>`, bit-identical to it; the fused pass,
+    // or NEON's `pass_9_fast`, runs it too, so its results are bit-identical) and that hold the 9
+    // points in registers: 32-register AArch64. AVX2, AVX-512, Wasm and scalar x86 keep two passes
+    // (16 registers, 8-way 32 KiB L1s, unmeasured: PERF2-M1).
+    const PASS9_MIN_H: usize = 0;
     const PASS9_MAX_H: usize = 0;
     const PASS9_FREE_H: usize = 0;
     // Store the `N` lanes of `re` (memory order, as `load` reads them) as `N` consecutive
@@ -786,6 +792,18 @@ pub(crate) trait Lanes: Copy {
     ) -> bool {
         false
     }
+    // `top_pass_8` over `8 q` points (`q >= 4`, a multiple of 4); `false`: no kernel, the caller runs
+    // the generic one.
+    #[inline(always)]
+    unsafe fn top_pass_8_fast<const ZP: bool>(
+        _x: *mut Complex,
+        _q: usize,
+        _top_rad2: *const Complex,
+        _core_even: *const Complex,
+        _inv: bool,
+    ) -> bool {
+        false
+    }
     // Fuse radix-4 level pairs above the leaves into radix-16 sweeps (`transform::pass_16`). The
     // butterflies are `quad_run`'s either way, so the output is the same bits; only speed differs.
     // Off on every backend: on the M1 (NEON) the sweeps measured 1-10% slower than the separate
@@ -804,6 +822,43 @@ pub(crate) trait Lanes: Copy {
         _whole: usize,
         _inv: bool,
         _prefetch: Option<usize>,
+    ) -> bool {
+        false
+    }
+    // `product::recombine_range`'s plain (stored, unshifted) mirror pairs, `len` of them, with the op
+    // graph of the generic loop (`TW`: each root times `block_tw`); `false`: no kernel, the caller
+    // runs the generic one.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn recombine_fast<const SQR: bool, const TW: bool>(
+        _dst: *mut Complex,
+        _za: *const Complex,
+        _zb: *const Complex,
+        _tw: *const Complex,
+        _offs: (usize, usize, usize),
+        _len: usize,
+        _block_tw: Complex,
+    ) -> bool {
+        false
+    }
+    // `convolution::pointwise_run`'s product loop: `a[i] = cmul(a[i], b[i]) * scale` for `i < len`
+    // (a multiple of `N`); `false`: no kernel, the caller runs the generic one.
+    #[inline(always)]
+    unsafe fn cmul_scale_fast(_a: *mut Complex, _b: *const Complex, _len: usize, _scale: f64) -> bool {
+        false
+    }
+    // `transform::pass_9` over its whole inner leg `h = leg / 3` (a multiple of `N`), with the op
+    // graph of the generic loop; `false`: no kernel, the caller runs the generic one.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_9_fast<const ZP: bool>(
+        _buf: *mut Complex,
+        _total: usize,
+        _len: usize,
+        _leg: usize,
+        _tw: *const Complex,
+        _tw_in: *const Complex,
+        _inv: bool,
     ) -> bool {
         false
     }
@@ -1110,6 +1165,8 @@ impl Lanes for f64 {
     const N: usize = 1;
     // The scalar fallback fuses as NEON does on AArch64 (32 registers), never elsewhere.
     #[cfg(target_arch = "aarch64")]
+    const PASS9_MIN_H: usize = Neon::PASS9_MIN_H;
+    #[cfg(target_arch = "aarch64")]
     const PASS9_MAX_H: usize = Neon::PASS9_MAX_H;
     #[cfg(target_arch = "aarch64")]
     const PASS9_FREE_H: usize = Neon::PASS9_FREE_H;
@@ -1188,15 +1245,22 @@ impl Lanes for Neon {
     // Measured on the M1 with `leaf_log` 12: the fused pass saves 8-12% of a transform through
     // `2^17` points (halves of `2^16`, 1 MiB) and costs 10-15% at `2^19` and `2^21`.
     const TOP_RADIX8_REACH: u32 = 4;
-    // Measured on the M1 (fused against two `pass_3` sweeps, min of 24 alternating runs):
-    // - up to `h = 512` (9 legs of 8 KiB, all in the 128 KiB L1d) fusing saves 5-9% of a transform
+    // Measured on the M1 (fused against two `pass_3` sweeps, min of 24 alternating runs), with the
+    // generic SoA kernels:
+    // - up to `h = 512` (9 legs of 8 KiB, all in the 128 KiB L1d) fusing saved 5-9% of a transform
     //   wherever the twiddle tables lie;
     // - from `h = 1024` it saves 4-5% when both tables start at least `PASS9_GAP` from the data
     //   modulo `PASS9_SET_SPAN`, but costs 6-8% when they share the data's sets (lent tables and
     //   data both page-aligned) and up to 58% when they trail it by 64-128 bytes;
     // - past `h = 2^14` it is even at `2^15` and 6-11% slower at `2^16`-`2^17`.
+    // With the one-complex-per-register kernels (`pass_9_fast` against two `pass_odd_fast::<3>`,
+    // lent tables at eight placements 2 KiB apart, medians of 15 alternating runs) the fused pass
+    // costs 1-2% of a transform up to `h = 256` and up to 7% at `h = 512` (placement-dependent),
+    // and saves 0.5-2% from `h = 1024` to `2^14` with the tables apart: it runs only there (`fcma`
+    // builds; others keep the generic kernels and their limits).
+    const PASS9_MIN_H: usize = if cfg!(target_feature = "fcma") { 1024 } else { 0 };
     const PASS9_MAX_H: usize = 1 << 14;
-    const PASS9_FREE_H: usize = 512;
+    const PASS9_FREE_H: usize = if cfg!(target_feature = "fcma") { 0 } else { 512 };
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Neon(core::arch::aarch64::vdupq_n_f64(x)) }
@@ -1465,6 +1529,191 @@ impl Lanes for Neon {
         }
         true
     }
+    // The odd-log2 top radix-2 layer, one complex per register (`neon_dif2`/`neon_dit2`):
+    // bit-identical to the generic loop, as `quad_fast` is.
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    unsafe fn single_layer_fast<const ZP: bool>(x: *mut Complex, h: usize, tw: *const Complex, inv: bool) -> bool {
+        if !neon_aos_on() {
+            return false;
+        }
+        debug_assert!(h.is_multiple_of(2) && (!ZP || !inv));
+        let (a, b, w) = (x as *mut f64, x.add(h) as *mut f64, tw as *const f64);
+        let mut o = 0;
+        while o < 2 * h {
+            neon_radix2::<ZP>(a.add(o), b.add(o), w.add(o), inv);
+            neon_radix2::<ZP>(a.add(o + 2), b.add(o + 2), w.add(o + 2), inv);
+            o += 4;
+        }
+        true
+    }
+    // `transform::top_pass_8`, one complex per register: per column, the generic loop's radix-2
+    // steps and `quad_fast`'s radix-4 steps (backward: the reverse), op for op, so bit-identical.
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    unsafe fn top_pass_8_fast<const ZP: bool>(
+        x: *mut Complex,
+        q: usize,
+        top_rad2: *const Complex,
+        core_even: *const Complex,
+        inv: bool,
+    ) -> bool {
+        if !neon_aos_on() {
+            return false;
+        }
+        debug_assert!(q >= 4 && q.is_multiple_of(4) && (!ZP || !inv));
+        let (x, r, w, s) = (x as *mut f64, top_rad2 as *const f64, core_even.add(q - 4) as *const f64, 2 * q);
+        let mut o = 0;
+        while o < s {
+            if !inv {
+                neon_top8_fwd::<ZP>(x.add(o), r.add(o), w.add(o), s);
+            } else {
+                neon_top8_inv(x.add(o), r.add(o), w.add(o), s);
+            }
+            o += 2;
+        }
+        true
+    }
+    // `transform::pass_3/5/7`, one complex per register (`neon_bfly3/5/7`: `odd_bfly` and
+    // `bfly7_core` op for op, so bit-identical), two columns per iteration as the generic loop
+    // takes per vector, prefetching as it does.
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_odd_fast<const R: usize, const ZP: bool>(
+        buf: *mut Complex,
+        total: usize,
+        len: usize,
+        leg: usize,
+        tw: *const Complex,
+        whole: usize,
+        inv: bool,
+        prefetch: Option<usize>,
+    ) -> bool {
+        if !neon_aos_on() {
+            return false;
+        }
+        debug_assert!(whole.is_multiple_of(2) && whole <= leg && (!ZP || (!inv && total == len)));
+        let mut block = 0;
+        while block < total {
+            let base = buf.add(block);
+            let mut j = 0;
+            while j < whole {
+                if let Some(pa) = prefetch {
+                    neon_ask_legs::<R>(base, tw, leg, j + pa);
+                }
+                let (p, w) = (base.add(j) as *mut f64, tw.add(j) as *const f64);
+                if !inv {
+                    neon_odd_step::<R, false, ZP>(p, w, 2 * leg);
+                    neon_odd_step::<R, false, ZP>(p.add(2), w.add(2), 2 * leg);
+                } else {
+                    neon_odd_step::<R, true, false>(p, w, 2 * leg);
+                    neon_odd_step::<R, true, false>(p.add(2), w.add(2), 2 * leg);
+                }
+                j += 2;
+            }
+            if ZP {
+                break;
+            }
+            block += len;
+        }
+        true
+    }
+    // `product::recombine_range`'s plain pairs of a product, one complex per register
+    // (`neon_recombine`): the mirror slot `m - k` is one `LD1`/`ST1` instead of a reversing pair of
+    // loads and transposes. Measured on the M1: products 1% faster; squares, whose `csqr` takes five
+    // ops a complex this way against two in the generic loop, 1.5-2.5% slower, so they keep it.
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn recombine_fast<const SQR: bool, const TW: bool>(
+        dst: *mut Complex,
+        za: *const Complex,
+        zb: *const Complex,
+        tw: *const Complex,
+        (fwd_off, rev_off, tw_off): (usize, usize, usize),
+        len: usize,
+        block_tw: Complex,
+    ) -> bool {
+        use core::arch::aarch64::*;
+        if SQR || !neon_aos_on() {
+            return false;
+        }
+        let (za_f, za_r) = (za.add(fwd_off) as *const f64, za.add(rev_off) as *const f64);
+        let (zb_f, zb_r) = (zb.add(fwd_off) as *const f64, zb.add(rev_off) as *const f64);
+        let (dst_f, dst_r) = (dst.add(fwd_off) as *mut f64, dst.add(rev_off) as *mut f64);
+        let (tw_p, bt) = (tw.add(tw_off) as *const f64, neon_pair(block_tw.re, block_tw.im));
+        let mut o = 0;
+        while o < 2 * len {
+            let mut w = vld1q_f64(tw_p.add(o));
+            if TW {
+                w = neon_cmul::<false>(w, bt);
+            }
+            let za_pair = (vld1q_f64(za_f.add(o)), vld1q_f64(za_r.sub(o)));
+            let zb_pair = (vld1q_f64(zb_f.add(o)), vld1q_f64(zb_r.sub(o)));
+            let (at_k, at_mk) = neon_recombine(za_pair, zb_pair, w);
+            vst1q_f64(dst_f.add(o), at_k);
+            vst1q_f64(dst_r.sub(o), at_mk);
+            o += 2;
+        }
+        true
+    }
+    // `convolution::pointwise_run`'s products, one complex per register (`neon_cmul`, then the
+    // scale): bit-identical to the generic loop.
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    unsafe fn cmul_scale_fast(a: *mut Complex, b: *const Complex, len: usize, scale: f64) -> bool {
+        use core::arch::aarch64::*;
+        if !neon_aos_on() {
+            return false;
+        }
+        let (a, b, s) = (a as *mut f64, b as *const f64, vdupq_n_f64(scale));
+        let mut o = 0;
+        while o < 2 * len {
+            vst1q_f64(a.add(o), vmulq_f64(neon_cmul::<false>(vld1q_f64(a.add(o)), vld1q_f64(b.add(o))), s));
+            o += 2;
+        }
+        true
+    }
+    // `transform::pass_9`, one complex per register: the nine points of a column in registers, each
+    // through `neon_bfly3` as the generic loop runs `odd_bfly` (bit-identical).
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_9_fast<const ZP: bool>(
+        buf: *mut Complex,
+        total: usize,
+        len: usize,
+        leg: usize,
+        tw: *const Complex,
+        tw_in: *const Complex,
+        inv: bool,
+    ) -> bool {
+        if !neon_aos_on() {
+            return false;
+        }
+        let h = leg / 3;
+        debug_assert!(h * 3 == leg && h.is_multiple_of(2) && (!ZP || (!inv && total == len)));
+        let mut block = 0;
+        while block < total {
+            let base = buf.add(block);
+            let mut j = 0;
+            while j < h {
+                let (p, w, w_in) = (base.add(j) as *mut f64, tw.add(j) as *const f64, tw_in.add(j) as *const f64);
+                if !inv {
+                    neon_pass9_step::<false, ZP>(p, w, w_in, 2 * h);
+                } else {
+                    neon_pass9_step::<true, false>(p, w, w_in, 2 * h);
+                }
+                j += 1;
+            }
+            if ZP {
+                break;
+            }
+            block += len;
+        }
+        true
+    }
     // Fused radix-16 leaf: `pass_4(q=4)` + 4-point butterflies over each 16-point block, one complex
     // `(re, im)` per register. Same op graph as `double_layer(q=4)` + `narrow_radix4` up to product
     // fusion (`bound.rs` models a FMA as a rounded product then a rounded sum): `bfly4_core` adds,
@@ -1628,6 +1877,425 @@ const NEON_LEAF16_ROOTS: [Complex; 9] = {
     }
     out
 };
+
+// --- NEON kernels with one complex `(re, im)` per register (`fcma`) ---
+//
+// Each is the generic SoA loop's op graph moved to `LD1`/`ST1` registers holding one complex: a
+// lane-wise op on the `re` and `im` vectors is the same op on both lanes of one register; `cmul` /
+// `cmul_conj` are `neon_cmul` (the same two roundings); `x ± i y` is `fma(x, swap(y), (∓1, ±1))`
+// and `±(s y)` with the `i` swap is `swap(y) * (∓s, ±s)`, exact like the negation and add they
+// replace (`fl(-a) = -fl(a)` in round to nearest). So every output bit matches the generic loop
+// (`test_neon_aos_kernels_match_generic_bit_for_bit`), and `bound.rs` charges them as it.
+
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+type F64x2 = core::arch::aarch64::float64x2_t;
+
+// Test-only: run the generic loops instead of the NEON kernels below on this thread.
+#[cfg(all(test, feature = "std", target_arch = "aarch64"))]
+std::thread_local! {
+    static NEON_AOS_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "std", target_arch = "aarch64"))]
+pub(crate) fn force_neon_generic(off: bool) {
+    NEON_AOS_OFF.with(|c| c.set(off));
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+fn neon_aos_on() -> bool {
+    #[cfg(all(test, feature = "std"))]
+    if NEON_AOS_OFF.with(|c| c.get()) {
+        return false;
+    }
+    true
+}
+
+// `(z.im, z.re)`.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_swap(z: F64x2) -> F64x2 {
+    core::arch::aarch64::vextq_f64::<1>(z, z)
+}
+
+// `(a, b)` as two lanes.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_pair(a: f64, b: f64) -> F64x2 {
+    core::arch::aarch64::vld1q_f64([a, b].as_ptr())
+}
+
+// `transform::single_layer`'s step on the points at `a`, `b` with twiddle `w`: forward `dif2`
+// (`ZP`: `b = a w`, `a` kept), backward `dit2`.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_radix2<const ZP: bool>(a: *mut f64, b: *mut f64, w: *const f64, inv: bool) {
+    use core::arch::aarch64::*;
+    let (x, w) = (vld1q_f64(a), vld1q_f64(w));
+    if ZP {
+        vst1q_f64(b, neon_cmul::<false>(x, w));
+        return;
+    }
+    let y = vld1q_f64(b);
+    if !inv {
+        vst1q_f64(a, vaddq_f64(x, y));
+        vst1q_f64(b, neon_cmul::<false>(vsubq_f64(x, y), w));
+    } else {
+        let yw = neon_cmul::<true>(y, w);
+        vst1q_f64(a, vaddq_f64(x, yw));
+        vst1q_f64(b, vsubq_f64(x, yw));
+    }
+}
+
+// Forward `bfly4` (`bfly4_core`, then `w2`, `w1`, `w3`) of `x`, stored at `p`, `p + s`, ...
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_fwd4_store(x: [F64x2; 4], p: *mut f64, s: usize, (w1, w2, w3): (F64x2, F64x2, F64x2)) {
+    use core::arch::aarch64::*;
+    let rot = vld1q_f64(NEON_ROT_FWD.as_ptr());
+    let (t0, t2) = (vaddq_f64(x[0], x[2]), vsubq_f64(x[0], x[2]));
+    let (t1, e) = (vaddq_f64(x[1], x[3]), vsubq_f64(x[1], x[3]));
+    let es = neon_swap(e);
+    vst1q_f64(p, vaddq_f64(t0, t1));
+    vst1q_f64(p.add(s), neon_cmul::<false>(vsubq_f64(t0, t1), w2));
+    vst1q_f64(p.add(2 * s), neon_cmul::<false>(vfmaq_f64(t2, es, rot), w1));
+    vst1q_f64(p.add(3 * s), neon_cmul::<false>(vfmsq_f64(t2, es, rot), w3));
+}
+
+// Backward `bfly4` (`w2`, `w1`, `w3` conjugate twiddles, then `bfly4_core`) of the points at `p`,
+// `p + s`, ...
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_inv4_load(p: *const f64, s: usize, (w1, w2, w3): (F64x2, F64x2, F64x2)) -> [F64x2; 4] {
+    use core::arch::aarch64::*;
+    let rot = vld1q_f64(NEON_ROT_INV.as_ptr());
+    let x0 = vld1q_f64(p);
+    let a1 = neon_cmul::<true>(vld1q_f64(p.add(s)), w2);
+    let a2 = neon_cmul::<true>(vld1q_f64(p.add(2 * s)), w1);
+    let a3 = neon_cmul::<true>(vld1q_f64(p.add(3 * s)), w3);
+    let (t0, t1) = (vaddq_f64(x0, a1), vsubq_f64(x0, a1));
+    let (t2, e) = (vaddq_f64(a2, a3), vsubq_f64(a2, a3));
+    let es = neon_swap(e);
+    [vaddq_f64(t0, t2), vfmaq_f64(t1, es, rot), vsubq_f64(t0, t2), vfmsq_f64(t1, es, rot)]
+}
+
+// One column of the forward `top_pass_8` at `p` (eight points `s` apart, radix-2 twiddles at `r`,
+// `s` apart, radix-4 twiddles at `w`, `s` apart): `dif2` on `(p_k, p_(k + 4))`, then `bfly4` on
+// each half (`ZP`: `p_(k + 4) == 0` is unread and `(p_k, p_k r_k)` go to the `bfly4`s).
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_top8_fwd<const ZP: bool>(p: *mut f64, r: *const f64, w: *const f64, s: usize) {
+    use core::arch::aarch64::*;
+    let ws = (vld1q_f64(w), vld1q_f64(w.add(s)), vld1q_f64(w.add(2 * s)));
+    let (mut lo, mut hi) = ([vdupq_n_f64(0.0); 4], [vdupq_n_f64(0.0); 4]);
+    let mut k = 0;
+    while k < 4 {
+        let (a, rk) = (vld1q_f64(p.add(k * s)), vld1q_f64(r.add(k * s)));
+        if ZP {
+            (lo[k], hi[k]) = (a, neon_cmul::<false>(a, rk));
+        } else {
+            let b = vld1q_f64(p.add((k + 4) * s));
+            (lo[k], hi[k]) = (vaddq_f64(a, b), neon_cmul::<false>(vsubq_f64(a, b), rk));
+        }
+        k += 1;
+    }
+    neon_fwd4_store(lo, p, s, ws);
+    neon_fwd4_store(hi, p.add(4 * s), s, ws);
+}
+
+// One column of the backward `top_pass_8`: `bfly4` on each half, then `dit2` on `(p_k, p_(k + 4))`.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_top8_inv(p: *mut f64, r: *const f64, w: *const f64, s: usize) {
+    use core::arch::aarch64::*;
+    let ws = (vld1q_f64(w), vld1q_f64(w.add(s)), vld1q_f64(w.add(2 * s)));
+    let lo = neon_inv4_load(p, s, ws);
+    let hi = neon_inv4_load(p.add(4 * s), s, ws);
+    let mut k = 0;
+    while k < 4 {
+        let b = neon_cmul::<true>(hi[k], vld1q_f64(r.add(k * s)));
+        vst1q_f64(p.add(k * s), vaddq_f64(lo[k], b));
+        vst1q_f64(p.add((k + 4) * s), vsubq_f64(lo[k], b));
+        k += 1;
+    }
+}
+
+// `cmadd(c, a, b)`: `fma(ar, br, fl(cr - ai bi))`, `fma(ar, bi, fl(ci + ai br))`, as `FCMLA` #90
+// then #0.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_cmadd(c: F64x2, a: F64x2, b: F64x2) -> F64x2 {
+    let mut d = c;
+    core::arch::asm!(
+        "fcmla {d:v}.2d, {a:v}.2d, {b:v}.2d, #90",
+        "fcmla {d:v}.2d, {a:v}.2d, {b:v}.2d, #0",
+        d = inout(vreg) d, a = in(vreg) a, b = in(vreg) b,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    d
+}
+
+// `product::recombine_halves` (a product, not a square) then `mirror_pair` on one complex per
+// register: `za[k], za[m - k]` and `zb`'s with root `w` -> `4 Zc` at `k` and at `m - k`.
+// `conj(z) + y` is `fma(z, (1, -1), y)` and `i z` is `swap(z) * (-1, 1)`, exact like the negation
+// and add they replace.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_recombine((zak, zam): (F64x2, F64x2), (zbk, zbm): (F64x2, F64x2), w: F64x2) -> (F64x2, F64x2) {
+    use core::arch::aarch64::*;
+    let conj = vld1q_f64(NEON_ROT_FWD.as_ptr());
+    // `e = (k.re + m.re, k.im - m.im)`, `o = (k.im + m.im, m.re - k.re)`.
+    let ea = vfmaq_f64(zak, zam, conj);
+    let oa = vfmaq_f64(neon_swap(zam), neon_swap(zak), conj);
+    let eb = vfmaq_f64(zbk, zbm, conj);
+    let ob = vfmaq_f64(neon_swap(zbm), neon_swap(zbk), conj);
+    let ec = neon_cmadd(neon_cmul::<false>(ea, eb), neon_cmul::<false>(oa, ob), w);
+    let oc = neon_cmadd(neon_cmul::<false>(ea, ob), oa, eb);
+    // `mirror_pair`: `(ec.re - oc.im, ec.im + oc.re)`, `(oc.im + ec.re, oc.re - ec.im)`.
+    let os = neon_swap(oc);
+    (vfmaq_f64(ec, os, vld1q_f64(NEON_ROT_INV.as_ptr())), vfmaq_f64(os, ec, conj))
+}
+
+// `transform::odd_bfly::<3>`: backward, conjugate twiddles then `bfly3_core`; forward, the core
+// then twiddles. `ZP` (forward): `x[2] == 0`, unread.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_bfly3<const INV: bool, const ZP: bool>(x: [F64x2; 3], w1: F64x2, w2: F64x2) -> [F64x2; 3] {
+    use super::transform::R3_S1;
+    use core::arch::aarch64::*;
+    let s1 = if INV { R3_S1 } else { -R3_S1 };
+    let (t1, t2) = if ZP {
+        (x[1], x[1])
+    } else {
+        let (x1, x2) = if INV { (neon_cmul::<true>(x[1], w1), neon_cmul::<true>(x[2], w2)) } else { (x[1], x[2]) };
+        (vaddq_f64(x1, x2), vsubq_f64(x1, x2))
+    };
+    let y0 = vaddq_f64(x[0], t1);
+    let m1 = vfmsq_f64(x[0], t1, vdupq_n_f64(0.5));
+    // `(-(s1 t2.im), s1 t2.re)`.
+    let m2 = vmulq_f64(neon_swap(t2), neon_pair(-s1, s1));
+    let (y1, y2) = (vaddq_f64(m1, m2), vsubq_f64(m1, m2));
+    if INV {
+        [y0, y1, y2]
+    } else {
+        [y0, neon_cmul::<false>(y1, w1), neon_cmul::<false>(y2, w2)]
+    }
+}
+
+// `transform::odd_bfly::<5>` (`bfly5_core`). `ZP` (forward): `x[3] == x[4] == 0`, unread.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_bfly5<const INV: bool, const ZP: bool>(x: [F64x2; 5], w: [F64x2; 4]) -> [F64x2; 5] {
+    use super::transform::{R5_C2, R5_S1, R5_S2};
+    use core::arch::aarch64::*;
+    let (s1, s2) = if INV { (R5_S1, R5_S2) } else { (-R5_S1, -R5_S2) };
+    let (s1, s2) = (vdupq_n_f64(s1), vdupq_n_f64(s2));
+    let (t1, t2, t3, t4) = if ZP {
+        (x[1], x[2], x[1], x[2])
+    } else {
+        let mut y = [x[1], x[2], x[3], x[4]];
+        if INV {
+            let mut k = 0;
+            while k < 4 {
+                y[k] = neon_cmul::<true>(y[k], w[k]);
+                k += 1;
+            }
+        }
+        (vaddq_f64(y[0], y[3]), vaddq_f64(y[1], y[2]), vsubq_f64(y[0], y[3]), vsubq_f64(y[1], y[2]))
+    };
+    let t5 = vaddq_f64(t1, t2);
+    let y0 = vaddq_f64(x[0], t5);
+    let m1 = vfmsq_f64(x[0], t5, vdupq_n_f64(0.25));
+    let m2 = vmulq_f64(vsubq_f64(t1, t2), vdupq_n_f64(R5_C2));
+    let (a1, a2) = (vaddq_f64(m1, m2), vsubq_f64(m1, m2));
+    let b1 = neon_swap(vfmaq_f64(vmulq_f64(s1, t3), s2, t4));
+    let b2 = neon_swap(vfmsq_f64(vmulq_f64(s2, t3), s1, t4));
+    let ri = vld1q_f64(NEON_ROT_INV.as_ptr());
+    let y = [y0, vfmaq_f64(a1, b1, ri), vfmaq_f64(a2, b2, ri), vfmsq_f64(a2, b2, ri), vfmsq_f64(a1, b1, ri)];
+    if INV {
+        return y;
+    }
+    [y[0], neon_cmul::<false>(y[1], w[0]), neon_cmul::<false>(y[2], w[1]), neon_cmul::<false>(y[3], w[2]), neon_cmul::<false>(y[4], w[3])]
+}
+
+// `transform::pass_7`'s butterfly (`bfly7_core`). `ZP` (forward): `x[4..7] == 0`, unread.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_bfly7<const INV: bool, const ZP: bool>(x: [F64x2; 7], w: [F64x2; 6]) -> [F64x2; 7] {
+    use super::transform::{R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3};
+    use core::arch::aarch64::*;
+    let (c1, c2, c3) = (vdupq_n_f64(R7_C1), vdupq_n_f64(R7_C2), vdupq_n_f64(R7_C3));
+    let (s1, s2, s3) = if INV { (R7_S1, R7_S2, R7_S3) } else { (-R7_S1, -R7_S2, -R7_S3) };
+    let (s1, s2, s3) = (vdupq_n_f64(s1), vdupq_n_f64(s2), vdupq_n_f64(s3));
+    let ((u1, u2, u3), (v1, v2, v3)) = if ZP {
+        ((x[1], x[2], x[3]), (x[1], x[2], x[3]))
+    } else {
+        let mut y = [x[1], x[2], x[3], x[4], x[5], x[6]];
+        if INV {
+            let mut k = 0;
+            while k < 6 {
+                y[k] = neon_cmul::<true>(y[k], w[k]);
+                k += 1;
+            }
+        }
+        (
+            (vaddq_f64(y[0], y[5]), vaddq_f64(y[1], y[4]), vaddq_f64(y[2], y[3])),
+            (vsubq_f64(y[0], y[5]), vsubq_f64(y[1], y[4]), vsubq_f64(y[2], y[3])),
+        )
+    };
+    let x0 = x[0];
+    let y0 = vaddq_f64(vaddq_f64(x0, u1), vaddq_f64(u2, u3));
+    let r1 = vfmaq_f64(vfmaq_f64(vfmaq_f64(x0, c1, u1), c2, u2), c3, u3);
+    let r2 = vfmaq_f64(vfmaq_f64(vfmaq_f64(x0, c2, u1), c3, u2), c1, u3);
+    let r3 = vfmaq_f64(vfmaq_f64(vfmaq_f64(x0, c3, u1), c1, u2), c2, u3);
+    let q1 = neon_swap(vfmaq_f64(vfmaq_f64(vmulq_f64(s1, v1), s2, v2), s3, v3));
+    let q2 = neon_swap(vfmsq_f64(vfmsq_f64(vmulq_f64(s2, v1), s3, v2), s1, v3));
+    let q3 = neon_swap(vfmaq_f64(vfmsq_f64(vmulq_f64(s3, v1), s1, v2), s2, v3));
+    let ri = vld1q_f64(NEON_ROT_INV.as_ptr());
+    let y = [
+        y0,
+        vfmaq_f64(r1, q1, ri),
+        vfmaq_f64(r2, q2, ri),
+        vfmaq_f64(r3, q3, ri),
+        vfmsq_f64(r3, q3, ri),
+        vfmsq_f64(r2, q2, ri),
+        vfmsq_f64(r1, q1, ri),
+    ];
+    if INV {
+        return y;
+    }
+    let mut out = y;
+    let mut k = 1;
+    while k < 7 {
+        out[k] = neon_cmul::<false>(y[k], w[k - 1]);
+        k += 1;
+    }
+    out
+}
+
+// One radix-`R` outer butterfly on the `R` legs (`s` f64 apart) at `p`, its twiddle `k` at
+// `w + (k - 1) s`. `ZP` (forward): legs past `R / 2` are zero and unread.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_odd_step<const R: usize, const INV: bool, const ZP: bool>(p: *mut f64, w: *const f64, s: usize) {
+    match R {
+        3 => {
+            let t = neon_twiddles::<2>(w, s);
+            neon_store_legs(p, s, neon_bfly3::<INV, ZP>(neon_legs::<3, ZP>(p, s), t[0], t[1]));
+        }
+        5 => neon_store_legs(p, s, neon_bfly5::<INV, ZP>(neon_legs::<5, ZP>(p, s), neon_twiddles::<4>(w, s))),
+        7 => neon_store_legs(p, s, neon_bfly7::<INV, ZP>(neon_legs::<7, ZP>(p, s), neon_twiddles::<6>(w, s))),
+        _ => unreachable!(),
+    }
+}
+
+// The `R` legs `s` f64 apart at `p` (`ZP`: legs past `R / 2` are zero, unread).
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_legs<const R: usize, const ZP: bool>(p: *const f64, s: usize) -> [F64x2; R] {
+    use core::arch::aarch64::*;
+    let mut x = [vdupq_n_f64(0.0); R];
+    let mut k = 0;
+    while k < R {
+        if !ZP || k <= R / 2 {
+            x[k] = vld1q_f64(p.add(k * s));
+        }
+        k += 1;
+    }
+    x
+}
+
+// The first `M` twiddles, `s` f64 apart at `w`.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_twiddles<const M: usize>(w: *const f64, s: usize) -> [F64x2; M] {
+    use core::arch::aarch64::*;
+    let mut t = [vdupq_n_f64(0.0); M];
+    let mut k = 0;
+    while k < M {
+        t[k] = vld1q_f64(w.add(k * s));
+        k += 1;
+    }
+    t
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_store_legs<const R: usize>(p: *mut f64, s: usize, y: [F64x2; R]) {
+    let mut k = 0;
+    while k < R {
+        core::arch::aarch64::vst1q_f64(p.add(k * s), y[k]);
+        k += 1;
+    }
+}
+
+// `transform::ask_legs` for a radix-`R` pass.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+fn neon_ask_legs<const R: usize>(buf: *mut Complex, tw: *const Complex, leg: usize, at: usize) {
+    let mut i = 0;
+    while i < R {
+        ahead(buf.wrapping_add(i * leg + at));
+        if i + 1 < R {
+            ahead(tw.wrapping_add(i * leg + at));
+        }
+        i += 1;
+    }
+}
+
+// One column of `transform::pass_9` at `p`: `x[b][a]` at `p + b * 3 s + a * s` (`s = 2 h`), the
+// outer stage's twiddles for column `a` at `w + a s` (legs `3 s` apart), the inner stage's at
+// `w_in` (legs `s` apart). Backward: the rows, then the columns; forward: the reverse. `ZP`
+// (forward): row 2 is zero and unread.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_pass9_step<const INV: bool, const ZP: bool>(p: *mut f64, w: *const f64, w_in: *const f64, s: usize) {
+    use core::arch::aarch64::*;
+    let leg = 3 * s;
+    let mut x = [[vdupq_n_f64(0.0); 3]; 3];
+    let mut b = 0;
+    while b < 3 {
+        if !ZP || b < 2 {
+            let mut a = 0;
+            while a < 3 {
+                x[b][a] = vld1q_f64(p.add(b * leg + a * s));
+                a += 1;
+            }
+        }
+        b += 1;
+    }
+    let (wi1, wi2) = (vld1q_f64(w_in), vld1q_f64(w_in.add(s)));
+    if INV {
+        let mut b = 0;
+        while b < 3 {
+            x[b] = neon_bfly3::<true, false>(x[b], wi1, wi2);
+            b += 1;
+        }
+    }
+    let mut a = 0;
+    while a < 3 {
+        let wa = w.add(a * s);
+        let y = neon_bfly3::<INV, ZP>([x[0][a], x[1][a], x[2][a]], vld1q_f64(wa), vld1q_f64(wa.add(leg)));
+        (x[0][a], x[1][a], x[2][a]) = (y[0], y[1], y[2]);
+        a += 1;
+    }
+    if !INV {
+        let mut b = 0;
+        while b < 3 {
+            x[b] = neon_bfly3::<false, false>(x[b], wi1, wi2);
+            b += 1;
+        }
+    }
+    let mut b = 0;
+    while b < 3 {
+        let mut a = 0;
+        while a < 3 {
+            vst1q_f64(p.add(b * leg + a * s), x[b][a]);
+            a += 1;
+        }
+        b += 1;
+    }
+}
 
 // --- WebAssembly simd128 backend (2 f64 lanes) ---
 
@@ -2269,6 +2937,16 @@ impl_avx2_lanes!(Avx2NoFma);
 #[cfg(target_arch = "x86_64")]
 impl_avx2_lanes!(Avx2, {
     const HAS_FMA: bool = true;
+    // The interleaved `top_pass_8_fast` (8 of 16 ymm hold data, no spills). Reach 2 (with the x86
+    // `leaf_log` 10: cores to `2^13` points, 128 KiB) keeps the fused sweep's 15 power-of-two-strided
+    // streams L2-resident on every AVX2 part, where the sweep it saves is L2 traffic; NEON's reach 4
+    // ends at the same kind of cache boundary (its L2). From `q = 16` (128 points): at 32 the
+    // halves' top radix-4 layer is inside `leaf_16_fast`'s one sweep, so fusing saves no sweep and
+    // would trade `leaf_16_fast` for `narrow_tail`. AVX2 without FMA keeps the default: the generic
+    // SoA `top_pass_8` spills on 16 ymm and is unmeasured.
+    const TOP_RADIX8: bool = true;
+    const TOP_RADIX8_REACH: u32 = 2;
+    const TOP_RADIX8_MIN_Q: usize = 16;
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
         unsafe { Avx2(core::arch::x86_64::_mm256_fmadd_pd(self.0, b.0, c.0)) }
@@ -2375,6 +3053,114 @@ impl_avx2_lanes!(Avx2, {
             step::<false, ZP>(s, p, w, sign, inv);
             let (s, p, w) = at(off + 4);
             step::<true, ZP>(s, p, w, sign, inv);
+            off += 8;
+        }
+        true
+    }
+    // Fused radix-8 top pass: per 32 B column, `single_layer_fast`'s radix-2 step then
+    // `quad_fast`'s radix-4 step on each half (backward: the reverse), op for op, so it is
+    // bit-identical to those two passes with one load and one store of each point. Each step keeps
+    // eight data ymm live (two complex points from each of the eight streams) plus the `i` sign.
+    #[inline(always)]
+    unsafe fn top_pass_8_fast<const ZP: bool>(
+        x: *mut Complex,
+        q: usize,
+        top_rad2: *const Complex,
+        core_even: *const Complex,
+        inv: bool,
+    ) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(q >= 4 && q.is_multiple_of(4) && (!ZP || !inv));
+        type Four = (__m256d, __m256d, __m256d, __m256d);
+
+        // `quad_fast`'s forward step on `(x0, x1, x2, x3)`, stored at `p`.
+        #[inline(always)]
+        unsafe fn fwd4<const SAFE: bool>(
+            (x0, x1, x2, x3): Four,
+            p: [*mut f64; 4],
+            (w1, w2, w3): (*const f64, *const f64, *const f64),
+            sign: __m256d,
+        ) {
+            let (t0, t2) = (_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2));
+            let (t1, d) = (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3));
+            let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+            _mm256_storeu_pd(p[0], _mm256_add_pd(t0, t1));
+            _mm256_storeu_pd(p[1], avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t0, t1), w2, false));
+            _mm256_storeu_pd(p[2], avx2_cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
+            _mm256_storeu_pd(p[3], avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
+        }
+        // `quad_fast`'s backward step on the points at `p`.
+        #[inline(always)]
+        unsafe fn inv4<const SAFE: bool>(
+            p: [*mut f64; 4],
+            (w1, w2, w3): (*const f64, *const f64, *const f64),
+            sign: __m256d,
+        ) -> Four {
+            let x0 = _mm256_loadu_pd(p[0]);
+            let a1 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p[1]), w2, true);
+            let a2 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p[2]), w1, true);
+            let a3 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p[3]), w3, true);
+            let (t0, t1) = (_mm256_add_pd(x0, a1), _mm256_sub_pd(x0, a1));
+            let (t2, d) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
+            let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
+            (_mm256_add_pd(t0, t2), _mm256_add_pd(t1, t3), _mm256_sub_pd(t0, t2), _mm256_sub_pd(t1, t3))
+        }
+        // `single_layer_fast`'s forward step: `(a + b, (a - b) w)`; `ZP` (`b == 0`): `(a, a w)`.
+        #[inline(always)]
+        unsafe fn dif2<const SAFE: bool, const ZP: bool>(pa: *const f64, pb: *const f64, wp: *const f64) -> (__m256d, __m256d) {
+            let a = _mm256_loadu_pd(pa);
+            if ZP {
+                return (a, avx2_cmul_aos::<SAFE>(a, wp, false));
+            }
+            let b = _mm256_loadu_pd(pb);
+            (_mm256_add_pd(a, b), avx2_cmul_aos::<SAFE>(_mm256_sub_pd(a, b), wp, false))
+        }
+        // `single_layer_fast`'s backward step: `a +- b w*`, stored at `(pa, pb)`.
+        #[inline(always)]
+        unsafe fn dit2<const SAFE: bool>(a: __m256d, b: __m256d, (pa, pb): (*mut f64, *mut f64), wp: *const f64) {
+            let bw = avx2_cmul_aos::<SAFE>(b, wp, true);
+            _mm256_storeu_pd(pa, _mm256_add_pd(a, bw));
+            _mm256_storeu_pd(pb, _mm256_sub_pd(a, bw));
+        }
+        // One 32 B column at `off` of the eight `stride`-apart streams. `SAFE` as in
+        // `avx2_cmul_aos`: the first column of each 64 B pair reads its twiddles with
+        // `vmovddup` loads (`wp + 1` stays inside the second column), the second with one load.
+        #[inline(always)]
+        unsafe fn step<const SAFE: bool, const ZP: bool>(
+            (x, r, w): (*mut f64, *const f64, *const f64),
+            stride: usize,
+            off: usize,
+            sign: __m256d,
+            inv: bool,
+        ) {
+            let p = |k: usize| x.add(k * stride + off);
+            let rk = |k: usize| r.add(k * stride + off);
+            let ws = (w.add(off), w.add(stride + off), w.add(2 * stride + off));
+            let (lo_p, hi_p) = ([p(0), p(1), p(2), p(3)], [p(4), p(5), p(6), p(7)]);
+            if !inv {
+                let (l0, h0) = dif2::<SAFE, ZP>(p(0), p(4), rk(0));
+                let (l1, h1) = dif2::<SAFE, ZP>(p(1), p(5), rk(1));
+                let (l2, h2) = dif2::<SAFE, ZP>(p(2), p(6), rk(2));
+                let (l3, h3) = dif2::<SAFE, ZP>(p(3), p(7), rk(3));
+                fwd4::<SAFE>((l0, l1, l2, l3), lo_p, ws, sign);
+                fwd4::<SAFE>((h0, h1, h2, h3), hi_p, ws, sign);
+            } else {
+                let lo = inv4::<SAFE>(lo_p, ws, sign);
+                let hi = inv4::<SAFE>(hi_p, ws, sign);
+                dit2::<SAFE>(lo.0, hi.0, (p(0), p(4)), rk(0));
+                dit2::<SAFE>(lo.1, hi.1, (p(1), p(5)), rk(1));
+                dit2::<SAFE>(lo.2, hi.2, (p(2), p(6)), rk(2));
+                dit2::<SAFE>(lo.3, hi.3, (p(3), p(7)), rk(3));
+            }
+        }
+
+        let sign = avx2_i_sign(inv);
+        let stride = 2 * q;
+        let ptrs = (x as *mut f64, top_rad2 as *const f64, core_even.add(q - 4) as *const f64);
+        let mut off = 0;
+        while off < stride {
+            step::<false, ZP>(ptrs, stride, off, sign, inv);
+            step::<true, ZP>(ptrs, stride, off + 4, sign, inv);
             off += 8;
         }
         true

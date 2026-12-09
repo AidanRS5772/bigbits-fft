@@ -1677,3 +1677,149 @@ fn test_pass_16_matches_pass_4_bit_for_bit() {
     force_sweep_16(None);
     cap_lanes(usize::MAX);
 }
+
+#[test]
+fn test_neon_aos_kernels_match_generic_bit_for_bit() {
+    use crate::transform::{core_2, pairs_mode, pow2_zp_cutoff, transform_with_tables, PairsMode, StageTables};
+    // NEON's one-complex-per-register kernels (`single_layer_fast`, `top_pass_8_fast`,
+    // `pass_odd_fast` for radix 3, 5 and 7, `pass_9_fast`) against the generic SoA loops they
+    // replace, through whole transforms: every output bit, forward (plain and zero-padded, with NaN
+    // past the cutoff so a read of the padding shows) and backward. Small leaves and every fusable
+    // radix-9 pair put each kernel at small sizes; odd inner legs leave a scalar tail. On other
+    // backends both runs take the same path.
+    #[cfg(target_arch = "aarch64")]
+    let force = crate::simd::force_neon_generic;
+    #[cfg(not(target_arch = "aarch64"))]
+    let force = |_: bool| {};
+    let mut sizes: Vec<usize> = (2..=13).map(|log| 1usize << log).collect();
+    for odd in [3usize, 5, 7, 9, 15, 21, 25, 27, 45] {
+        for core in [1usize, 2, 4, 8, 16, 32, 64, 128, 512] {
+            sizes.push(odd * core);
+        }
+    }
+    sizes.extend([9 << 10, 27 << 10, 7 << 11, 5 << 12]);
+    if !cfg!(debug_assertions) {
+        sizes.extend([1 << 15, 1 << 17, 1 << 19, 3 << 14, 9 << 13, 45 << 12, 25 << 10]);
+    }
+    let tunings = [Tuning::default().with_leaf_log(4), Tuning::default()];
+    for &(cap, name) in &crate::simd::backends() {
+        cap_lanes(cap);
+        for &n in &sizes {
+            let tw = dyn_fft_table(n);
+            let tables = (!n.is_power_of_two()).then(|| StageTables::of(n, &tw));
+            let zp_len = match &tables {
+                None => pow2_zp_cutoff(n),
+                Some(t) => t.zp_cutoff(),
+            };
+            let x = awkward_vec(n, 9500 + n as u64);
+            let mut x_zp = awkward_vec(n, 9600 + n as u64);
+            x_zp[zp_len..].fill(Complex::new(f64::NAN, f64::NAN));
+            for t in &tunings {
+                for mode in [PairsMode::Tuned, PairsMode::Always] {
+                    let run = |generic: bool, input: &[Complex], zp: bool| {
+                        force(generic);
+                        pairs_mode(mode);
+                        let mut fwd = input.to_vec();
+                        let mut bwd = input.to_vec();
+                        match &tables {
+                            None => {
+                                core_2::<FftForward>(&mut fwd, tw.top_rad2(), tw.core_even(), t, zp);
+                                core_2::<FftBackward>(&mut bwd, tw.top_rad2(), tw.core_even(), t, false);
+                            }
+                            Some(tables) => {
+                                transform_with_tables::<FftForward>(&mut fwd, tables, t, zp);
+                                transform_with_tables::<FftBackward>(&mut bwd, tables, t, false);
+                            }
+                        }
+                        force(false);
+                        pairs_mode(PairsMode::Tuned);
+                        (fwd, bwd)
+                    };
+                    // (A zero cutoff: no zero-padded forward at this size.)
+                    let cases: &[(&[Complex], bool)] = if zp_len > 0 { &[(&x, false), (&x_zp, true)] } else { &[(&x, false)] };
+                    for &(input, zp) in cases {
+                        let (fast_f, fast_b) = run(false, input, zp);
+                        let (gen_f, gen_b) = run(true, input, zp);
+                        let at = format!("{name}, n {n}, leaf_log {}, {mode:?}, zp {zp}", t.leaf_log);
+                        let finite = |v: &[Complex]| v.iter().all(|z| z.re.is_finite() && z.im.is_finite());
+                        assert!(finite(&fast_f) && finite(&gen_f), "a zero-padded pass read the padding: {at}");
+                        assert!(same_bits(&fast_f, &gen_f), "forward differs: {at}");
+                        if !zp {
+                            assert!(same_bits(&fast_b, &gen_b), "backward differs: {at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cap_lanes(usize::MAX);
+}
+
+#[test]
+fn test_neon_recombine_matches_generic_bit_for_bit() {
+    use crate::product::{recombine, recombine_acc};
+    use crate::size::product_table_words;
+    use crate::twiddles::{exact_roots, ProductLent};
+    // NEON's one-complex-per-register `recombine_fast` against the generic loop, in place and out of
+    // place (a fresh `recombine_acc`), product and square: every output bit, on awkward values
+    // (signed zeros, subnormals, wide exponents) at every packed size up to `2^12` (`2^9` in debug).
+    #[cfg(target_arch = "aarch64")]
+    let force = crate::simd::force_neon_generic;
+    #[cfg(not(target_arch = "aarch64"))]
+    let force = |_: bool| {};
+    for m in test_sizes(if cfg!(debug_assertions) { 1 << 9 } else { 1 << 12 }, 1) {
+        let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
+        let lent = ProductLent::build(2 * m, &mut words);
+        let roots = exact_roots(&lent.complex, m);
+        let (za, zb) = (awkward_vec(m, 9700 + m as u64), awkward_vec(m, 9800 + m as u64));
+        for &(cap, name) in &crate::simd::backends() {
+            cap_lanes(cap);
+            for sqr in [false, true] {
+                let run = |generic: bool| {
+                    force(generic);
+                    let (mut in_place, mut fresh) = (za.clone(), vec![Complex::ZERO; m]);
+                    if sqr {
+                        recombine::<true>(&mut in_place, &[], lent.recombine, &roots);
+                        recombine_acc::<true, true>(&mut fresh, &za, &[], lent.recombine, &roots);
+                    } else {
+                        recombine::<false>(&mut in_place, &zb, lent.recombine, &roots);
+                        recombine_acc::<false, true>(&mut fresh, &za, &zb, lent.recombine, &roots);
+                    }
+                    force(false);
+                    (in_place, fresh)
+                };
+                let ((fast, fast_out), (generic, generic_out)) = (run(false), run(true));
+                assert!(same_bits(&fast, &generic), "{name}: m {m}, sqr {sqr}: in place differs");
+                assert!(same_bits(&fast_out, &generic_out), "{name}: m {m}, sqr {sqr}: out of place differs");
+            }
+        }
+        cap_lanes(usize::MAX);
+    }
+}
+
+#[test]
+fn test_neon_pointwise_matches_generic_bit_for_bit() {
+    // NEON's one-complex-per-register pointwise product (`cmul_scale_fast`) against the generic
+    // loop, through whole cyclic convolutions (odd lengths leave a scalar tail): every output bit.
+    #[cfg(target_arch = "aarch64")]
+    let force = crate::simd::force_neon_generic;
+    #[cfg(not(target_arch = "aarch64"))]
+    let force = |_: bool| {};
+    let t = Tuning::default();
+    for n in [2usize, 3, 4, 5, 6, 9, 12, 15, 16, 20, 45, 64, 96, 1024, 1536] {
+        let (a, b) = (awkward_vec(n, 9900 + n as u64), awkward_vec(n, 9950 + n as u64));
+        let tw = dyn_fft_table(n);
+        for &(cap, name) in &crate::simd::backends() {
+            cap_lanes(cap);
+            let run = |generic: bool| {
+                force(generic);
+                let (mut res, mut scr) = (vec![Complex::ZERO; n], vec![Complex::ZERO; n]);
+                fft_convolution(&a, &b, &mut res, &tw, &mut scr, &t);
+                force(false);
+                res
+            };
+            assert!(same_bits(&run(false), &run(true)), "{name}: n {n}");
+        }
+        cap_lanes(usize::MAX);
+    }
+}
