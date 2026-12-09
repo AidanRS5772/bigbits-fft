@@ -46,8 +46,10 @@
 //! - `pass_3/5/7` & `pass_odd_fast`: `bfly3/5/7_core` + twiddles (AVX2: `avx2_cmul_aos` fused `cmul`;
 //!   NEON: the generic graph);
 //! - `pass_9` (odd parts 9, 27, 45; generic, or NEON `pass_9_fast`, on backends whose `pass_3` runs
-//!   the generic graph): two radix-3 stages in one sweep, each value through the ops of `pass_3`
-//!   (bit-identical, so `OUTER_SUMS` charges two `R3` stages; `test_fused_outer_pairs_are_bit_identical`);
+//!   the generic graph; AVX2+FMA `pass_9_fast`, whose butterflies are its `pass_odd_fast::<3>`'s
+//!   `avx2_bfly3_aos`): two radix-3 stages in one sweep, each value through the ops of that
+//!   backend's `pass_3` (bit-identical, so `OUTER_SUMS` charges two `R3` stages;
+//!   `test_fused_outer_pairs_are_bit_identical`);
 //! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8[_fast]`: `bfly4_core` + twiddles (NEON
 //!   `quad_fast` and `top_pass_8_fast`: the generic graph; AVX2 `quad_fast`: `avx2_cmul_aos` fused `cmul`);
 //! - `pass_16`: two radix-4 levels as the same `quad_run` butterflies on the same values, only

@@ -1354,9 +1354,11 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
 // registers per `j`. Every value takes the ops and twiddles (read from the same stage tables) that
 // `pass_3` gives it one stage after the other (`odd_bfly` on each column `a`, then each row `b`;
 // backward the rows first), so the result is bit-identical to the two passes, with one sweep of the
-// data instead of two (`h` must be a whole number of vectors: `fused_pairs`). Only backends whose
-// `pass_3` runs this generic op graph fuse (`Lanes::PASS9_MAX_H`); NEON runs both as
-// one-complex-per-register kernels (`Lanes::pass_9_fast`, `pass_odd_fast::<3>`) of the same graph.
+// data instead of two (`h` must be a whole number of vectors: `fused_pairs`). A backend fuses
+// (`Lanes::PASS9_MAX_H`) only if its fused pass runs its `pass_3`'s op graph: this generic one where
+// `pass_3` is generic; NEON runs both as one-complex-per-register kernels (`Lanes::pass_9_fast`,
+// `pass_odd_fast::<3>`) of the same graph; AVX2+FMA's `pass_9_fast` runs its
+// `pass_odd_fast::<3>`'s butterfly (`avx2_bfly3_aos`), which rounds unlike this one.
 //
 // Radix 25 (5 * 5) stays two passes: its 25 legs, `h` points apart, outnumber an L1 set's ways once
 // `h` is a large power of two. On the M1 a fused radix-25 sweep in registers measured 1.5-2.3x slower
@@ -1566,19 +1568,19 @@ unsafe fn stage_on<V: Lanes, D: FftDir, const ZP: bool>(
 
 // The fused sweep's 17 streams (9 data legs, 6 outer and 2 inner twiddle legs, each table's legs `h`
 // points apart like the data's) advance in step, so each table's distance from the data modulo the
-// L1d set span never changes. Once the legs leave L1 (`h > Lanes::PASS9_FREE_H`) and `16 h` is a
-// multiple of the span, a table within `PASS9_GAP` bytes of the data shares its sets and the lines
-// thrash. On the M1 (span 16 KiB: tables 4, 8 and 12 KiB off ran as fast as 2 KiB off) that cost
-// 6-8% against two passes and up to 58% for a table 64-128 bytes behind the data; from 2 KiB
-// either way the sweep saved 4-5% (`Lanes::PASS9_MAX_H` on `Neon`).
-const PASS9_SET_SPAN: usize = 1 << 14;
-const PASS9_GAP: usize = 2048;
-
-// Whether twiddle table `tw` lies at least `PASS9_GAP` bytes from the data at `x`, modulo the set span.
+// L1d set span (`V::PASS9_SET_SPAN`) never changes. Once the legs leave L1
+// (`h > Lanes::PASS9_FREE_H`) and `16 h` is a multiple of the span, a table within `V::PASS9_GAP`
+// bytes of the data shares its sets and the lines thrash. On the M1 (span 16 KiB: tables 4, 8 and
+// 12 KiB off ran as fast as 2 KiB off) that cost 6-8% against two passes and up to 58% for a table
+// 64-128 bytes behind the data; from 2 KiB either way the sweep saved 4-5% (`Lanes::PASS9_MAX_H`
+// on `Neon`). AVX2+FMA's 4 KiB span and 512-byte gap are derived, not measured (on `Avx2`).
+//
+// Whether twiddle table `tw` lies at least `V::PASS9_GAP` bytes from the data at `x`, modulo
+// `V::PASS9_SET_SPAN`.
 #[inline(always)]
-pub(crate) fn pass9_apart(x: *const Complex, tw: *const Complex) -> bool {
-    let d = (tw as usize).wrapping_sub(x as usize) % PASS9_SET_SPAN;
-    (PASS9_GAP..=PASS9_SET_SPAN - PASS9_GAP).contains(&d)
+pub(crate) fn pass9_apart<V: Lanes>(x: *const Complex, tw: *const Complex) -> bool {
+    let d = (tw as usize).wrapping_sub(x as usize) % V::PASS9_SET_SPAN;
+    (V::PASS9_GAP..=V::PASS9_SET_SPAN - V::PASS9_GAP).contains(&d)
 }
 
 // Outer stage `s` runs fused with stage `s + 1` (`pass_9`) over the data at `x`: both radix 3,
@@ -1603,7 +1605,7 @@ pub(crate) fn fused_pairs<V: Lanes>(tables: &StageTables<'_>, x: *const Complex)
     while s + 1 < MAX_STAGES {
         let ((radix, _, leg, tw), (inner, _, _, tw_in)) = (tables.outer[s], tables.outer[s + 1]);
         let h = leg / 3;
-        let fits = || h <= V::PASS9_FREE_H || (pass9_apart(x, tw.as_ptr()) && pass9_apart(x, tw_in.as_ptr()));
+        let fits = || h <= V::PASS9_FREE_H || (pass9_apart::<V>(x, tw.as_ptr()) && pass9_apart::<V>(x, tw_in.as_ptr()));
         let within = (V::PASS9_MIN_H..=V::PASS9_MAX_H).contains(&h);
         if radix == 3 && inner == 3 && h.is_multiple_of(V::N) && (always || (within && fits())) {
             fuse[s] = true;

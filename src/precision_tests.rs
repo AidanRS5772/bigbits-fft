@@ -835,9 +835,10 @@ fn test_zero_padded_forward_is_bit_identical() {
 }
 
 // The fused radix-9 pass (`pass_9`, odd parts 9, 27 and 45) is the two radix-3 passes it replaces,
-// bit for bit: forward (plain and zero-padded) and backward, on every backend, with the pairs as
-// tuned and with every pair the backend can fuse (`PairsMode::Always`: any inner leg, any table
-// placement), over cores narrower than a vector (which run unfused) to inner legs past
+// bit for bit: forward (plain and zero-padded, with NaN past the cutoff so a read of the padding
+// shows) and backward, on every backend (NEON's and AVX2+FMA's `pass_9_fast` included), with the
+// pairs as tuned and with every pair the backend can fuse (`PairsMode::Always`: any inner leg, any
+// table placement), over cores narrower than a vector (which run unfused) to inner legs past
 // `PASS9_MAX_H`. Odd part 25 (unfused) checks the stage sequencing around the pairs.
 #[test]
 fn test_fused_outer_pairs_are_bit_identical() {
@@ -856,7 +857,7 @@ fn test_fused_outer_pairs_are_bit_identical() {
             .map(|_| Complex::new(rng.gen_range(-32768i32..32768) as f64, rng.gen_range(-32768i32..32768) as f64))
             .collect();
         let mut padded = x.clone();
-        padded[cutoff..].fill(Complex::ZERO);
+        padded[cutoff..].fill(Complex::new(f64::NAN, f64::NAN));
         let bits = |y: &[Complex]| y.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect::<Vec<_>>();
         each_backend(|cap, _| {
             for leaf in [4, 30] {
@@ -868,6 +869,7 @@ fn test_fused_outer_pairs_are_bit_identical() {
                     transform_with_tables::<FftForward>(&mut z, &tables, &t, true);
                     transform_with_tables::<FftBackward>(&mut b, &tables, &t, false);
                     pairs_mode(PairsMode::Tuned);
+                    assert!(z.iter().all(|v| v.re.is_finite() && v.im.is_finite()), "{mode:?} read the padding at n={n}");
                     (bits(&f), bits(&z), bits(&b))
                 };
                 let apart = run(PairsMode::Apart);
@@ -924,44 +926,79 @@ fn test_top_pass_8_matches_unfused_passes() {
 
 // Which outer stages fuse (`fused_pairs`): only on backends with `PASS9_MAX_H > 0`, for inner legs
 // from `PASS9_MIN_H` to `PASS9_MAX_H`; up to `PASS9_FREE_H` wherever the tables lie; past it only
-// with both twiddle tables at least `PASS9_GAP` (2 KiB) from the data modulo 16 KiB, as on the M1
-// a table sharing the data's L1 sets made the fused sweep 6-58% slower than two passes (lent
-// tables and data both page-aligned).
+// with both twiddle tables at least `PASS9_GAP` from the data modulo `PASS9_SET_SPAN` (2 KiB of
+// 16 KiB on AArch64, as on the M1 a table sharing the data's L1 sets made the fused sweep 6-58%
+// slower than two passes, lent tables and data both page-aligned; 512 B of 4 KiB on AVX2+FMA).
 #[test]
 fn test_fused_pairs_keep_tables_apart() {
-    let at = |d: usize| pass9_apart(core::ptr::null(), core::ptr::null::<u8>().wrapping_add(d).cast());
+    fn at<V: Lanes>(d: usize) -> bool {
+        pass9_apart::<V>(core::ptr::null(), core::ptr::null::<u8>().wrapping_add(d).cast())
+    }
     for d in [0, 64, 128, 1024, 2047, 14_337, 16_320, 16_384, 32_768 + 1000] {
-        assert!(!at(d), "a table {d} bytes past the data shares its sets");
+        assert!(!at::<f64>(d), "a table {d} bytes past the data shares its sets");
     }
     for d in [2048, 4096, 8192, 12_288, 14_336, 16_384 + 2048] {
-        assert!(at(d), "a table {d} bytes past the data is apart from it");
+        assert!(at::<f64>(d), "a table {d} bytes past the data is apart from it");
     }
     // (`black_box`: the limits are 0 off AArch64.)
-    let (min_h, max_h, free_h) =
-        std::hint::black_box((<f64 as Lanes>::PASS9_MIN_H, <f64 as Lanes>::PASS9_MAX_H, <f64 as Lanes>::PASS9_FREE_H));
-    let fusing = max_h != 0;
+    let fusing = std::hint::black_box(<f64 as Lanes>::PASS9_MAX_H) != 0;
     assert_eq!(fusing, cfg!(target_arch = "aarch64"), "only AArch64's scalar fallback fuses");
     // (n, inner leg h): 4608 = 9 * 512 (below PASS9_MIN_H with `fcma`), 9216 = 9 * 1024 (at it),
     // 18,432 = 9 * 2048, 9 * 2^15 past PASS9_MAX_H.
-    for (n, h) in [(4608usize, 512usize), (9216, 1024), (18_432, 2048), (9 << 15, 1 << 15)] {
+    check_pairs::<f64>(&[(4608, 512), (9216, 1024), (18_432, 2048), (9 << 15, 1 << 15)]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::simd::Avx2;
+        for d in [0, 64, 511, 3585, 4032, 4096, 8192 + 100, 12_288] {
+            assert!(!at::<Avx2>(d), "AVX2: a table {d} bytes past the data shares its sets");
+        }
+        for d in [512, 1984, 2048, 3584, 4096 + 1024, 16_384 + 3000] {
+            assert!(at::<Avx2>(d), "AVX2: a table {d} bytes past the data is apart from it");
+        }
+        let (min_h, max_h) = (<Avx2 as Lanes>::PASS9_MIN_H, <Avx2 as Lanes>::PASS9_MAX_H);
+        assert!(min_h > 0 && max_h >= min_h);
+        // 2304 = 9 * 256 and 3456 = 27 * 128 (h = 384) below PASS9_MIN_H; 4608 = 9 * 512 at it;
+        // 18,432 (4097 limbs) and 27,648 = 27 * 2^10 (h = 3072, 6401 limbs); 36,864 = 9 * 2^12 at
+        // PASS9_MAX_H; 9 * 2^13 past it; 45 * 2^10 (the pair is stages 1 and 2, five blocks).
+        check_pairs::<Avx2>(&[
+            (2304, 256),
+            (3456, 384),
+            (4608, 512),
+            (18_432, 2048),
+            (27_648, 3072),
+            (36_864, 4096),
+            (9 << 13, 1 << 13),
+            (45 << 10, 1 << 10),
+        ]);
+    }
+}
+
+// `fused_pairs::<V>` for each `(n, h)` (`h` the inner leg of the one fusable pair), over data at
+// 256 placements 64 bytes apart below the outer table of that pair.
+fn check_pairs<V: Lanes>(cases: &[(usize, usize)]) {
+    let (min_h, max_h, free_h) = (V::PASS9_MIN_H, V::PASS9_MAX_H, V::PASS9_FREE_H);
+    let fusing = std::hint::black_box(max_h) != 0;
+    for &(n, h) in cases {
         let mut buf = vec![Complex::ZERO; fft_table_points(n)];
         let tw = SliceFftTwiddles::build(n, &mut buf);
         let tables = StageTables::of(n, &tw);
-        let (out, inner) = (tables.outer_table(0), tables.outer_table(1));
+        let s = usize::from(n >> n.trailing_zeros() == 45);
+        let (out, inner) = (tables.outer_table(s), tables.outer_table(s + 1));
         let (mut seen_apart, mut seen_close) = (false, false);
         for k in 0..256 {
             // Data `k * 64` bytes below the outer table.
             let x = out.cast::<u8>().wrapping_sub(k * 64).cast::<Complex>();
-            let apart = pass9_apart(x, out) && pass9_apart(x, inner);
+            let apart = pass9_apart::<V>(x, out) && pass9_apart::<V>(x, inner);
             (seen_apart, seen_close) = (seen_apart || apart, seen_close || !apart);
             let want = fusing && (min_h..=max_h).contains(&h) && (h <= free_h || apart);
-            let fuse = fused_pairs::<f64>(&tables, x);
-            assert_eq!(fuse[0], want, "n={n}, data {} bytes below the outer table", k * 64);
-            assert!(!fuse[1..].contains(&true));
+            let fuse = fused_pairs::<V>(&tables, x);
+            let at = format!("n={n}, data {} bytes below the outer table", k * 64);
+            assert_eq!(fuse[s], want, "{at}");
+            assert!(fuse.iter().enumerate().all(|(i, &f)| i == s || !f), "{at}");
             pairs_mode(PairsMode::Always);
-            assert_eq!(fused_pairs::<f64>(&tables, x)[0], fusing);
+            assert_eq!(fused_pairs::<V>(&tables, x)[s], fusing);
             pairs_mode(PairsMode::Apart);
-            assert!(!fused_pairs::<f64>(&tables, x)[0]);
+            assert!(!fused_pairs::<V>(&tables, x)[s]);
             pairs_mode(PairsMode::Tuned);
         }
         assert!(seen_apart && seen_close);
