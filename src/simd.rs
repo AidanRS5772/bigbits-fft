@@ -1529,7 +1529,7 @@ impl Lanes for Neon {
         }
         true
     }
-    // The odd-log2 top radix-2 layer, one complex per register (`neon_dif2`/`neon_dit2`):
+    // The odd-log2 top radix-2 layer, one complex per register (`neon_radix2`):
     // bit-identical to the generic loop, as `quad_fast` is.
     #[cfg(target_feature = "fcma")]
     #[inline(always)]
@@ -1883,8 +1883,9 @@ const NEON_LEAF16_ROOTS: [Complex; 9] = {
 // Each is the generic SoA loop's op graph moved to `LD1`/`ST1` registers holding one complex: a
 // lane-wise op on the `re` and `im` vectors is the same op on both lanes of one register; `cmul` /
 // `cmul_conj` are `neon_cmul` (the same two roundings); `x ± i y` is `fma(x, swap(y), (∓1, ±1))`
-// and `±(s y)` with the `i` swap is `swap(y) * (∓s, ±s)`, exact like the negation and add they
-// replace (`fl(-a) = -fl(a)` in round to nearest). So every output bit matches the generic loop
+// (an exact product, then one rounding like the add it replaces) and `±(s y)` with the `i` swap is
+// `swap(y) * (∓s, ±s)` (one rounding, the generic `fl(s y)` negated: `fl(-a) = -fl(a)` in round to
+// nearest). So every output bit matches the generic loop
 // (`test_neon_aos_kernels_match_generic_bit_for_bit`), and `bound.rs` charges them as it.
 
 #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
@@ -2037,8 +2038,8 @@ unsafe fn neon_cmadd(c: F64x2, a: F64x2, b: F64x2) -> F64x2 {
 
 // `product::recombine_halves` (a product, not a square) then `mirror_pair` on one complex per
 // register: `za[k], za[m - k]` and `zb`'s with root `w` -> `4 Zc` at `k` and at `m - k`.
-// `conj(z) + y` is `fma(z, (1, -1), y)` and `i z` is `swap(z) * (-1, 1)`, exact like the negation
-// and add they replace.
+// `conj(z) + y` is `fma(z, (1, -1), y)` (exact product, one rounding like the add it replaces) and
+// `i z` is `swap(z) * (-1, 1)` (exact, like the negation it replaces).
 #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
 #[inline(always)]
 unsafe fn neon_recombine((zak, zam): (F64x2, F64x2), (zbk, zbm): (F64x2, F64x2), w: F64x2) -> (F64x2, F64x2) {
@@ -2943,8 +2944,9 @@ impl_avx2_lanes!(Avx2, {
     // ends at the same kind of cache boundary (its L2). From `q = 16` (128 points): at 32 the
     // halves' top radix-4 layer is inside `leaf_16_fast`'s one sweep, so fusing saves no sweep and
     // would trade `leaf_16_fast` for `narrow_tail`. AVX2 without FMA keeps the default: the generic
-    // SoA `top_pass_8` spills on 16 ymm and is unmeasured.
-    const TOP_RADIX8: bool = true;
+    // SoA `top_pass_8` spills on 16 ymm and is unmeasured. Off until measured on AVX2 hardware
+    // (PERF2-M1: x86 perf lands only on x86 numbers); `top_pass_8_fast` stays built and audited.
+    const TOP_RADIX8: bool = false;
     const TOP_RADIX8_REACH: u32 = 2;
     const TOP_RADIX8_MIN_Q: usize = 16;
     #[inline(always)]

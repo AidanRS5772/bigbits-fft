@@ -38,9 +38,11 @@
 //! Audited kernels (same op graph up to product fusion; ZP variants are bit-identical on zero inputs).
 //! NEON's one-complex-per-register (`fcma`) kernels run the generic op graphs bit for bit: `cmul` /
 //! `cmul_conj` as `FMUL` by element then `FCMLA` (`neon_cmul`, the same two roundings), `cmadd` as
-//! `FCMLA` #90 then #0, and `x ± i y` / `±s y` swaps as exact `±1` / `±s` lane products
-//! (`test_quad_fast_kernels_match_generic_bit_for_bit`, `test_neon_aos_kernels_match_generic_bit_for_bit`,
-//! `test_neon_recombine_matches_generic_bit_for_bit`), so the constants below cover them unchanged:
+//! `FCMLA` #90 then #0, `x ± i y` as a lane-wise FMA by `(∓1, ±1)` (exact product, one rounding
+//! like the add it replaces), and `±(s y)` as `swap(y) * (∓s, ±s)` (one rounding, equal to
+//! `-fl(s y)` in round-to-nearest) (`test_quad_fast_kernels_match_generic_bit_for_bit`,
+//! `test_neon_aos_kernels_match_generic_bit_for_bit`, `test_neon_recombine_matches_generic_bit_for_bit`),
+//! so the constants below cover them unchanged:
 //! - `pass_3/5/7` & `pass_odd_fast`: `bfly3/5/7_core` + twiddles (AVX2: `avx2_cmul_aos` fused `cmul`;
 //!   NEON: the generic graph);
 //! - `pass_9` (odd parts 9, 27, 45; generic, or NEON `pass_9_fast`, on backends whose `pass_3` runs
