@@ -275,7 +275,8 @@ fn limb_spectra() -> Result<(), FftError> {
     let len = a.len() + b.len() - 1;
     let terms = limb::SpectrumPlan::term_weight(a.len(), b.len()) + limb::SpectrumPlan::term_weight(c.len(), d.len());
     let plan = limb::SpectrumPlan::new(len, terms, &t)?;
-    assert!(plan.guaranteed() && plan.transform_len() >= 4 * (len + 1));
+    // `transform_len` counts complex points, as `Product`'s does: two 16-bit digits each.
+    assert!(plan.guaranteed() && plan.transform_len() >= 2 * (len + 1));
     let w = plan.spectrum_len();
     let mut store = vec![0u64; 5 * w];
     let mut parts = store.chunks_exact_mut(w);

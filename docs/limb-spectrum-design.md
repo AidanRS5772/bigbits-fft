@@ -52,7 +52,7 @@ impl<'t> SpectrumPlan<'t> {
     pub fn is_cyclic(&self) -> bool;
     pub fn terms(&self) -> u64;
     pub fn guaranteed(&self) -> bool;
-    pub fn transform_len(&self) -> usize;   // N, 16-bit digits
+    pub fn transform_len(&self) -> usize;   // N / 2, complex points (as Product::transform_len)
     pub fn spectrum_len(&self) -> usize;    // u64 words: N + ALIGN_WORDS
     pub fn forward<'a>(&'a self, x: &[u64], storage: impl SpectrumStorage<'a>) -> Spectrum<'a>;
     pub fn zeroed<'a>(&'a self, storage: impl SpectrumStorage<'a>) -> Spectrum<'a>;
@@ -230,7 +230,7 @@ Overall:
 4. **Shift granularity.** Shifts move by 16-bit digits plus 2^ρ with ρ < 16. A term with `shift % 64 ≥ 32` may need one more limb of plan when the band is tight.
 5. **Errors.** `Unproven` per call and `Imprecise` per plan. The NTT has only device faults.
 6. **Degree cap.** Degree is at most 2, and a bare forward cannot be inverted.
-7. **Additions.** `cyclic*`, `cyclic_len`, `invert_carried`, `term_weight`, `guaranteed`, `transform_len`, `error_bound`.
+7. **Additions.** `cyclic*`, `cyclic_len`, `invert_carried`, `term_weight`, `guaranteed`, `transform_len`, `error_bound`. `transform_len` counts complex points, `N / 2` (changed 2026-12-08 from `N` digits, before release, to match `Product::transform_len`): at least 2(len+1) on a linear plan, exactly 2m on a cyclic one.
 8. **Not mirrored.** GPU, `DeviceStorage`, and the pool.
 
 ## 7. Test plan
