@@ -49,6 +49,9 @@ pub use spectrum::{Sign, Spectrum, SpectrumPlan, SpectrumStorage};
 #[doc(hidden)]
 pub mod dev {
     pub use crate::convolution::{fft_convolution, fft_sqr_convolution};
+    pub use crate::bound::{CostPlanner, ProductCostTable};
+    #[cfg(feature = "std")]
+    pub use crate::product::product_forced;
     pub use crate::product::{product_error_bound, product_raw};
     pub use crate::simd::fft_lanes;
     pub use crate::size::{find_fft_size, find_product_digits, FFT_ODD_PARTS};

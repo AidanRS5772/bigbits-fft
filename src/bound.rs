@@ -927,13 +927,13 @@ pub(crate) const fn max_checked_norm_product(digits: usize) -> u128 {
     (CHECKED_NORM_LIMIT - 1) / (k * k)
 }
 
-// `Product`'s plan for `len_a` by `len_b` limbs: `find_product_plan_for`'s least size of the pair's
-// tier, or the size of that tier `fastest_product_plan` measured faster.
-pub(crate) const fn find_product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
+// `Product`'s plan for `len_a` by `len_b` limbs under `costs`: `find_product_plan_for`'s least size
+// of the pair's tier, or the size of that tier `fastest_product_plan` measured faster.
+pub(crate) const fn find_product_plan_with(len_a: usize, len_b: usize, costs: &ProductCosts) -> Option<(usize, u128)> {
     let Some(limbs) = len_a.checked_add(len_b) else { return None };
     let p = norm_product(len_a, len_b);
     match find_product_plan_for(limbs, p) {
-        Some(least) => Some(fastest_product_plan(limbs, p, least)),
+        Some(least) => Some(fastest_product_plan(limbs, p, least, costs)),
         None => None,
     }
 }
@@ -1001,33 +1001,195 @@ pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usiz
 //
 // The least size is not always the fastest: a transform with radix-5 or several odd outer stages
 // can cost more than the next sizes up (on the M1, `60 = 15 * 2^2` limbs takes 1.6x the time of
-// `64`, `180 = 45 * 2^2` 1.35x that of `192`). Where `PRODUCT_COST` holds a target's measured costs,
+// `64`, `180 = 45 * 2^2` 1.35x that of `192`). Where the backend `Product` runs on has measured costs
+// (`product_costs`: AArch64 with `fcma` today; x86-64 AVX2+FMA has a slot, still zeros),
 // `Product`'s plan takes the size `fastest_product_plan` finds instead of the least, among the same
 // sizes the least was chosen from (within `PRODUCT_*_LINE` of the pair's limbs, so `table_len` and
 // `scratch_len` stay within the public lines) and of the least's own tier, so every public answer
 // on lengths (`is_guaranteed`, `is_checked`, `Imprecise`, `TooLarge`) is the least's:
 // - a guaranteed pair takes only sizes that guarantee it;
-// - a checked pair takes only sizes whose `K` is at most the least's, so its per-call check proves
-//   every product the least size's would (it can never be guaranteed: no size within the lines is).
+// - a checked pair takes only sizes whose `K` is at most the least's, so its a-priori bound
+//   `B = K u ||a|| ||b||` is no larger and rejects (before any transform) only operands the least
+//   size would reject too; the final test `B + d < 1` uses the moved transform's own rounding
+//   distance `d`, so a call near the limit may be proven on one size and `Unproven` on the other
+//   (never `Ok` with a wrong product). It can never be guaranteed: no size within the lines is.
 // A larger size is taken only when its cost is below the least's by `COST_MARGIN_PCT` percent, so
 // measurement noise does not move a plan. Limb spectra (`find_product_plan_for`) keep the least.
 // The costs are the kernels' as they stand: a change to a kernel, a pass's choice or the default
 // `Tuning` can make entries stale (a slower move costs speed, never exactness), so re-measure the
 // table after one.
 
-// `PRODUCT_COST[part][twos]`: the measured `Product::mul` time on the size `FFT_ODD_PARTS[part] << twos`
-// limbs, in hundredths of a nanosecond per limb, for a guaranteed pair filling it (`len_a + len_b`
-// the size, `len_a` its half or the largest power-of-two fraction of it the size guarantees, so no
-// entry pays the per-call check), the least of two interleaved sweeps' minima. 0 where not measured:
-// a plan whose least size has no cost keeps it, and a size without one is never taken.
-const COST_TWOS: usize = 21;
+// A cost table: `[part][twos]` is the measured `Product::mul` time on the size
+// `FFT_ODD_PARTS[part] << twos` limbs, in hundredths of a nanosecond per limb, for a guaranteed pair
+// filling it (`len_a + len_b` the size, `len_a` its half or the largest power-of-two fraction of it
+// the size guarantees, so no entry pays the per-call check), the least of two interleaved sweeps'
+// minima. 0 where not measured: a plan whose least size has no cost keeps it, and a size without one
+// is never taken. `examples/cost_sweep.rs` measures a table on the machine it runs on and re-times
+// every move it makes (`scripts/x86-cost.sh` runs it on x86-64).
+pub(crate) const COST_TWOS: usize = 21;
+pub(crate) type CostTable = [[u16; COST_TWOS]; FFT_ODD_PARTS.len()];
+
+// A backend's cost table, its `may_move` mask and its chunk model ("Chunked lopsided products"),
+// all built at compile time. `may_move[odd / 2]` bit `twos` says whether some larger size whose
+// scratch is within `PRODUCT_SCRATCH_LINE` of `odd << twos` limbs `beats` it. A plan whose least
+// size that is holds at most as many limbs, so a size past those is never its candidate. Where none
+// beats it (every size, on an unmeasured backend) the plan stays there after one lookup.
+pub(crate) struct ProductCosts {
+    cost: CostTable,
+    may_move: [u32; 23],
+    // Whether cached plans may chunk lopsided products on this table: `new`'s `chunked` (the chunk
+    // model calibrated on this backend) and some size measured.
+    #[cfg(feature = "std")]
+    chunked: bool,
+    // The sizes `search_chunk_plan` walks (the first `chunk_count`, ascending): the cost frontier.
+    #[cfg(feature = "std")]
+    chunk_sizes: [ChunkSize; COST_SIZES],
+    #[cfg(feature = "std")]
+    chunk_count: usize,
+}
+const _: () = assert!(FFT_ODD_PARTS[FFT_ODD_PARTS.len() - 1] / 2 < 23 && COST_TWOS <= 32);
+
+// The sizes a cost table holds.
+#[cfg(feature = "std")]
+const COST_SIZES: usize = FFT_ODD_PARTS.len() * COST_TWOS;
+
+impl ProductCosts {
+    // `cost` with its move mask, and with the chunk model on where `chunked` (and some size is
+    // measured).
+    pub(crate) const fn new(cost: CostTable, chunked: bool) -> ProductCosts {
+        let mut costs = ProductCosts {
+            cost,
+            may_move: [0; 23],
+            #[cfg(feature = "std")]
+            chunked: false,
+            #[cfg(feature = "std")]
+            chunk_sizes: [ChunkSize { k_sq: 0, size: 0, per_limb: 0, floor_per_limb: 0 }; COST_SIZES],
+            #[cfg(feature = "std")]
+            chunk_count: 0,
+        };
+        #[cfg(feature = "std")]
+        costs.chunk_frontier(chunked);
+        #[cfg(not(feature = "std"))]
+        let _ = chunked;
+        let mut part = 0;
+        while part < FFT_ODD_PARTS.len() {
+            let mut twos = 0;
+            while twos < COST_TWOS as u32 {
+                let (size, least_cost) = (FFT_ODD_PARTS[part] << twos, costs.cost(part, twos));
+                let scratch_cap = product_caps(size).1;
+                let mut other = 0;
+                while least_cost != 0 && other < FFT_ODD_PARTS.len() {
+                    let mut other_twos = 0;
+                    while other_twos < COST_TWOS as u32 {
+                        let larger = FFT_ODD_PARTS[other] << other_twos;
+                        let held = match product_scratch_words(4 * larger) {
+                            Some(words) => words as u128 <= scratch_cap,
+                            None => false,
+                        };
+                        if larger > size && held && beats(costs.cost(other, other_twos), least_cost) {
+                            costs.may_move[FFT_ODD_PARTS[part] / 2] |= 1 << twos;
+                        }
+                        other_twos += 1;
+                    }
+                    other += 1;
+                }
+                twos += 1;
+            }
+            part += 1;
+        }
+        costs
+    }
+
+    // `chunk_sizes`: every size with a measured cost that costs less than every larger size, by
+    // size, each with its `floor_per_limb` (the least entry of it and every size above it); and
+    // `chunked` when `chunked` and there is one.
+    #[cfg(feature = "std")]
+    const fn chunk_frontier(&mut self, chunked: bool) {
+        // Every size with a cost, by size: `(cost, entry)` (insertion; every size is distinct).
+        let mut sizes = [(0u64, ChunkSize { k_sq: 0, size: 0, per_limb: 0, floor_per_limb: 0 }); COST_SIZES];
+        let (mut count, mut part) = (0, 0);
+        while part < FFT_ODD_PARTS.len() {
+            let mut twos = 0;
+            while twos < COST_TWOS {
+                let per_limb = self.cost[part][twos];
+                if per_limb != 0 {
+                    let size = FFT_ODD_PARTS[part] << twos;
+                    assert!(size as u64 <= u32::MAX as u64);
+                    let mut at = count;
+                    while at > 0 && sizes[at - 1].1.size as usize > size {
+                        sizes[at] = sizes[at - 1];
+                        at -= 1;
+                    }
+                    let k_sq = candidate_k_sq(part, twos as u32);
+                    let entry = ChunkSize { k_sq, size: size as u32, per_limb, floor_per_limb: per_limb };
+                    sizes[at] = (self.cost(part, twos as u32), entry);
+                    count += 1;
+                }
+                twos += 1;
+            }
+            part += 1;
+        }
+        // The frontier: a size some larger one costs no more than is left out.
+        let mut at = 0;
+        while at < count {
+            let mut above = at + 1;
+            while above < count && sizes[above].0 > sizes[at].0 {
+                above += 1;
+            }
+            if above == count {
+                self.chunk_sizes[self.chunk_count] = sizes[at].1;
+                self.chunk_count += 1;
+            }
+            at += 1;
+        }
+        let mut at = self.chunk_count;
+        while at > 1 {
+            at -= 1;
+            if self.chunk_sizes[at].floor_per_limb < self.chunk_sizes[at - 1].floor_per_limb {
+                self.chunk_sizes[at - 1].floor_per_limb = self.chunk_sizes[at].floor_per_limb;
+            }
+        }
+        self.chunked = chunked && self.chunk_count != 0;
+    }
+
+    // The cost of a plan on `FFT_ODD_PARTS[part] << twos` limbs, in hundredths of a nanosecond (0:
+    // unknown).
+    #[inline(always)]
+    pub(crate) const fn cost(&self, part: usize, twos: u32) -> u64 {
+        if twos as usize >= COST_TWOS {
+            return 0;
+        }
+        self.cost[part][twos as usize] as u64 * ((FFT_ODD_PARTS[part] as u64) << twos)
+    }
+
+    // Whether some plan may move: some size beats a smaller one.
+    pub(crate) const fn moves(&self) -> bool {
+        let mut i = 0;
+        while i < self.may_move.len() {
+            if self.may_move[i] != 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub(crate) const fn table(&self) -> &CostTable {
+        &self.cost
+    }
+
+    // Whether cached plans may chunk lopsided products on this table.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) const fn chunked(&self) -> bool {
+        self.chunked
+    }
+}
 
 // AArch64 with the `fcma` kernels (`aarch64-apple-darwin` by default): an Apple M1 P-core at the
 // default `Tuning`, sizes from 8 to `2^20` limbs. Run to run the entries agree within 0.1% (median)
 // and 2.3% (worst), well inside `COST_MARGIN_PCT`; every move they make was confirmed on the M1 at
 // the moved lengths themselves (balanced `mul` and `sqr`, both faster by 4-42%).
-#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
-const PRODUCT_COST: [[u16; COST_TWOS]; FFT_ODD_PARTS.len()] = [
+pub(crate) const NEON_FCMA_COST: CostTable = [
     // twos: 0     1     2     3     4     5     6     7     8     9    10    11    12    13    14    15    16    17    18    19    20
     /*  1 */ [   0,    0,    0, 1331, 1124, 1001, 1015, 1087, 1168, 1283, 1379, 1550, 1688, 1847, 1958, 2156, 2262, 2512, 2802, 2986, 3367],
     /*  3 */ [   0,    0, 2118, 1290, 1392, 1217, 1276, 1340, 1416, 1599, 1711, 1869, 1993, 2153, 2276, 2494, 2625, 2920, 3296,    0,    0],
@@ -1041,35 +1203,233 @@ const PRODUCT_COST: [[u16; COST_TWOS]; FFT_ODD_PARTS.len()] = [
     /* 45 */ [1777, 1457, 1832, 1470, 1719, 1668, 1817, 2062, 2148, 2283, 2370, 2539, 2702, 2945, 3231,    0,    0,    0,    0,    0,    0],
 ];
 
-// Unmeasured targets: every plan is the least size.
-#[cfg(not(all(target_arch = "aarch64", target_feature = "fcma")))]
-const PRODUCT_COST: [[u16; COST_TWOS]; FFT_ODD_PARTS.len()] = [[0; COST_TWOS]; FFT_ODD_PARTS.len()];
+// x86-64 on the AVX2+FMA kernels (dispatch mode 4: builds compiled with AVX2+FMA, and generic builds
+// on an AVX2+FMA or AVX-512F CPU, which `routed` runs on the AVX2+FMA kernels). Not yet measured:
+// until `scripts/x86-cost.sh`'s table replaces these zeros, every plan there is the least size.
+pub(crate) const AVX2_FMA_COST: CostTable = [
+    // twos: 0     1     2     3     4     5     6     7     8     9    10    11    12    13    14    15    16    17    18    19    20
+    /*  1 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /*  3 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /*  5 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /*  7 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /*  9 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /* 15 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /* 21 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /* 25 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /* 27 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /* 45 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+];
 
-// Whether `PRODUCT_COST` holds this target's costs (else every size's is 0).
-#[cfg(feature = "std")]
-const COSTS_MEASURED: bool = {
-    let (mut any, mut part) = (false, 0);
-    while part < FFT_ODD_PARTS.len() {
-        let mut twos = 0;
-        while twos < COST_TWOS {
-            any |= PRODUCT_COST[part][twos] != 0;
-            twos += 1;
-        }
-        part += 1;
+// The backends' tables, each with its `may_move` mask and chunk frontier built at compile time. The
+// chunk model ("Chunked lopsided products": a chunk costs three quarters of a `mul` on its size,
+// `CHUNK_MARGIN_PCT`, `CHUNK_MIN_LIMBS`, `CHUNK_MIN_RATIO`) was calibrated on the M1 only, so it is
+// on for `NEON_FCMA_COST` alone; `AVX2_FMA_COST` keeps it off until `cost_sweep chunks` (run by
+// `scripts/x86-cost.sh`) shows the model holds on x86-64 too.
+pub(crate) static NEON_FCMA_COSTS: ProductCosts = ProductCosts::new(NEON_FCMA_COST, true);
+pub(crate) static AVX2_FMA_COSTS: ProductCosts = ProductCosts::new(AVX2_FMA_COST, false);
+// Unmeasured backends: every plan is the least size, and nothing is chunked. The `const` tier
+// queries plan on it.
+pub(crate) static NO_COSTS: ProductCosts = ProductCosts::new([[0; COST_TWOS]; FFT_ODD_PARTS.len()], false);
+
+// The table of the backend `Product`'s kernels run on in this process (`by_arch!`'s mode), for
+// mode `dispatch`: AArch64 NEON with `fcma` (2, fixed at compile time), x86-64 AVX2+FMA (4, fixed
+// at compile time or chosen at run time); none elsewhere (AVX-512F builds, AVX2 without FMA, NEON
+// without `fcma`, wasm, scalar).
+#[inline(always)]
+pub(crate) const fn costs_for_mode(dispatch: usize) -> &'static ProductCosts {
+    match dispatch {
+        2 if cfg!(all(target_arch = "aarch64", target_feature = "fcma")) => &NEON_FCMA_COSTS,
+        4 if cfg!(target_arch = "x86_64") => &AVX2_FMA_COSTS,
+        _ => &NO_COSTS,
     }
-    any
-};
+}
+
+// The table of this process's production backend (`simd::production_mode`, never a test's
+// `cap_lanes`): fixed for the process, so `Product::new`, `new_in` and `table_len` always plan the
+// same size. Only `found` CPUID bits are read at run time (x86-64 builds not compiled with both
+// AVX2 and FMA, which `widest_mode` detects); elsewhere the mode, and with it the table, is a
+// compile-time constant. Tests may replace it on their own
+// thread (`force_product_costs`).
+#[inline(always)]
+pub(crate) fn product_costs() -> &'static ProductCosts {
+    #[cfg(all(test, feature = "std"))]
+    if let Some(forced) = FORCED_COSTS.with(|c| c.get()) {
+        return forced;
+    }
+    costs_for_mode(crate::simd::production_mode())
+}
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static FORCED_COSTS: core::cell::Cell<Option<&'static ProductCosts>> = const { core::cell::Cell::new(None) };
+}
+
+// Test-only: plan this thread's products on `costs` (`None`: the backend's own table).
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn force_product_costs(costs: Option<&'static ProductCosts>) {
+    FORCED_COSTS.with(|c| c.set(costs));
+    crate::product::forget_chunking();
+}
 
 // A larger size must cost this many percent less than the least one to replace it.
 pub(crate) const COST_MARGIN_PCT: u64 = 4;
 
-// The cost of a plan on `FFT_ODD_PARTS[part] << twos` limbs, in hundredths of a nanosecond (0: unknown).
-#[inline(always)]
-pub(crate) const fn product_cost(part: usize, twos: u32) -> u64 {
-    if twos as usize >= COST_TWOS {
-        return 0;
+/// Not API (`dev`): a `Product` plan cost table, for `examples/cost_sweep.rs`, which measures one on
+/// the machine it runs on and re-times the moves it makes. `[part][twos]` is the size
+/// `FFT_ODD_PARTS[part] << twos` limbs, in hundredths of a nanosecond per limb, 0 where not measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductCostTable(pub [[u16; COST_TWOS]; FFT_ODD_PARTS.len()]);
+
+impl ProductCostTable {
+    /// The number of `twos` columns (`2^0` to `2^20`).
+    pub const TWOS: usize = COST_TWOS;
+    /// How many percent less a larger size must cost to take a plan.
+    pub const MARGIN_PCT: u64 = COST_MARGIN_PCT;
+    /// How many percent less a chunked product must cost than the whole one to be chunked.
+    #[cfg(feature = "std")]
+    pub const CHUNK_MARGIN_PCT: u64 = CHUNK_MARGIN_PCT as u64;
+
+    /// The table `Product` plans on in this process (its production backend's), and that table's
+    /// name in `bound.rs`, or `None` when the backend has no table slot (every plan the least size).
+    /// [`chunks_active`](Self::chunks_active) says whether its chunk model is on.
+    pub fn active() -> (ProductCostTable, Option<&'static str>) {
+        let costs = product_costs();
+        let name = if core::ptr::eq(costs, &NEON_FCMA_COSTS) {
+            Some("NEON_FCMA_COST")
+        } else if core::ptr::eq(costs, &AVX2_FMA_COSTS) {
+            Some("AVX2_FMA_COST")
+        } else {
+            None
+        };
+        (ProductCostTable(*costs.table()), name)
     }
-    PRODUCT_COST[part][twos as usize] as u64 * ((FFT_ODD_PARTS[part] as u64) << twos)
+
+    /// Whether cached plans in this process may chunk lopsided products (the active table's chunk
+    /// model is on).
+    #[cfg(feature = "std")]
+    pub fn chunks_active() -> bool {
+        product_costs().chunked
+    }
+
+    /// The plans this table makes ([`CostPlanner::digits`]), and the chunks its cost model picks
+    /// with the model on ([`CostPlanner::chunks`]).
+    pub fn planner(&self) -> CostPlanner {
+        CostPlanner(ProductCosts::new(self.0, true))
+    }
+
+    /// The table as `bound.rs` writes it: `pub(crate) const {name}: CostTable = [`, the `twos`
+    /// header, one row per odd part, `];`.
+    #[cfg(feature = "std")]
+    pub fn to_rust(&self, name: &str) -> std::string::String {
+        use core::fmt::Write;
+        let mut out = std::format!("pub(crate) const {name}: CostTable = [\n    // twos: 0");
+        (1..COST_TWOS).for_each(|twos| write!(out, "{twos:>6}").unwrap());
+        for (odd, row) in FFT_ODD_PARTS.iter().zip(&self.0) {
+            write!(out, "\n    /* {odd:>2} */ [").unwrap();
+            for (twos, cost) in row.iter().enumerate() {
+                write!(out, "{}{cost:>4}", if twos == 0 { "" } else { ", " }).unwrap();
+            }
+            out.push_str("],");
+        }
+        out.push_str("\n];\n");
+        out
+    }
+
+    /// Reads the rows `to_rust` writes (`/* odd */ [costs],`, in `FFT_ODD_PARTS` order) from `text`,
+    /// ignoring every other line.
+    #[cfg(feature = "std")]
+    pub fn parse(text: &str) -> Result<ProductCostTable, std::string::String> {
+        let mut table = [[0u16; COST_TWOS]; FFT_ODD_PARTS.len()];
+        let mut part = 0;
+        for line in text.lines() {
+            let Some((head, rest)) = line.trim().strip_prefix("/*").and_then(|l| l.split_once("*/")) else { continue };
+            let Some(row) = rest.trim().strip_prefix('[').and_then(|r| r.trim_end().strip_suffix("],")) else { continue };
+            let odd: usize = head.trim().parse().map_err(|_| std::format!("bad row label in `{line}`"))?;
+            if part >= FFT_ODD_PARTS.len() || FFT_ODD_PARTS[part] != odd {
+                return Err(std::format!("row `/* {odd} */` out of `FFT_ODD_PARTS` order"));
+            }
+            let costs: Result<std::vec::Vec<u16>, _> = row.split(',').map(|c| c.trim().parse::<u16>()).collect();
+            match costs {
+                Ok(costs) if costs.len() == COST_TWOS => table[part].copy_from_slice(&costs),
+                _ => return Err(std::format!("row `/* {odd} */` needs {COST_TWOS} costs under 65,536")),
+            }
+            part += 1;
+        }
+        if part != FFT_ODD_PARTS.len() {
+            return Err(std::format!("found {part} of {} rows", FFT_ODD_PARTS.len()));
+        }
+        Ok(ProductCostTable(table))
+    }
+}
+
+/// Not API (`dev`): a [`ProductCostTable`] ready to plan (its move mask and chunk frontier built).
+pub struct CostPlanner(ProductCosts);
+
+impl CostPlanner {
+    /// The 16-bit digits `Product::new(len_a, len_b)` would plan on this table (0 for an empty
+    /// operand), `None` where planning refuses the pair.
+    pub fn digits(&self, len_a: usize, len_b: usize) -> Option<usize> {
+        product_plan_with(len_a, len_b, &self.0).map(|(digits, _)| digits)
+    }
+
+    /// The least size of the pair's tier, the plan of a table without costs.
+    pub fn least_digits(len_a: usize, len_b: usize) -> Option<usize> {
+        product_plan_with(len_a, len_b, &NO_COSTS).map(|(digits, _)| digits)
+    }
+
+    /// Whether any plan on this table can move off its least size.
+    pub fn moves(&self) -> bool {
+        self.0.moves()
+    }
+
+    /// `(chunk_digits, c)`: the chunks this table's cost model (on) picks for a `mul` of `short <=
+    /// long` limbs on a plan of `digits`, or `None` for the whole product.
+    #[cfg(feature = "std")]
+    pub fn chunks(&self, short: usize, long: usize, digits: usize) -> Option<(usize, usize)> {
+        if !may_chunk(short, long, &self.0) {
+            return None;
+        }
+        search_chunk_plan(short, long, digits, &self.0)
+    }
+
+    /// Where a pair's plan may change along a limb sum, on any table: for pairs of `limbs` limbs in
+    /// all, `len_a` from 1 to `limbs / 2`, the ascending `len_a` at which a new run starts (1 first,
+    /// empty when `limbs < 2`). Every table plans each run on one size, least or moved: a plan
+    /// depends on the pair only through `limbs` and whether `(4 len_a + 3)(4 len_b + 3)` is within
+    /// each candidate size's guaranteed and checked range, and that product grows with `len_a` up to
+    /// `limbs / 2`. So one `len_a` per run (its last, the most balanced) finds every plan of the sum.
+    #[cfg(feature = "std")]
+    pub fn splits(limbs: usize) -> std::vec::Vec<usize> {
+        let half = limbs / 2;
+        if half == 0 {
+            return std::vec::Vec::new();
+        }
+        let mut splits = std::vec![1];
+        for (part, &odd) in FFT_ODD_PARTS.iter().enumerate() {
+            let Some((_, twos)) = next_part_size(limbs, odd) else { continue };
+            let k_sq = candidate_k_sq(part, twos);
+            for limit in [EXACT_NORM_LIMIT, CHECKED_NORM_LIMIT] {
+                let within = |len_a: usize| norm_within(norm_product(len_a, limbs - len_a), k_sq, limit);
+                if !within(1) || within(half) {
+                    continue;
+                }
+                // The first `len_a` out of the range: `within(lo)`, not `within(hi)`.
+                let (mut lo, mut hi) = (1, half);
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    if within(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                splits.push(hi);
+            }
+        }
+        splits.sort_unstable();
+        splits.dedup();
+        splits
+    }
 }
 
 // Whether `cost` (a larger size's) beats `least_cost` by `COST_MARGIN_PCT`, exact in integers (costs
@@ -1079,65 +1439,29 @@ const fn beats(cost: u64, least_cost: u64) -> bool {
     cost != 0 && cost * 100 < least_cost * (100 - COST_MARGIN_PCT)
 }
 
-// `PRODUCT_MAY_MOVE[odd / 2]` bit `twos`: whether some larger size whose scratch is within
-// `PRODUCT_SCRATCH_LINE` of `odd << twos` limbs `beats` it. A plan whose least size that is holds
-// at most as many limbs, so a size past those is never its candidate. Where none beats it (every
-// size, on unmeasured targets) the plan stays there after one lookup.
-const PRODUCT_MAY_MOVE: [u32; 23] = {
-    let mut may = [0u32; 23];
-    let mut part = 0;
-    while part < FFT_ODD_PARTS.len() {
-        let mut twos = 0;
-        while twos < COST_TWOS as u32 {
-            let (size, least_cost) = (FFT_ODD_PARTS[part] << twos, product_cost(part, twos));
-            let scratch_cap = product_caps(size).1;
-            let mut other = 0;
-            while least_cost != 0 && other < FFT_ODD_PARTS.len() {
-                let mut other_twos = 0;
-                while other_twos < COST_TWOS as u32 {
-                    let larger = FFT_ODD_PARTS[other] << other_twos;
-                    let held = match product_scratch_words(4 * larger) {
-                        Some(words) => words as u128 <= scratch_cap,
-                        None => false,
-                    };
-                    if larger > size && held && beats(product_cost(other, other_twos), least_cost) {
-                        may[FFT_ODD_PARTS[part] / 2] |= 1 << twos;
-                    }
-                    other_twos += 1;
-                }
-                other += 1;
-            }
-            twos += 1;
-        }
-        part += 1;
-    }
-    may
-};
-const _: () = assert!(FFT_ODD_PARTS[FFT_ODD_PARTS.len() - 1] / 2 < 23 && COST_TWOS <= 32);
-
 // Among the sizes `find_product_plan_for(limbs, p)` chose `least` from, those of its tier (above),
-// the one of least `PRODUCT_COST` if it `beats` `least`'s; else `least`.
+// the one of least cost in `costs` if it `beats` `least`'s; else `least`.
 #[inline(always)]
-const fn fastest_product_plan(limbs: usize, p: u128, least: (usize, u128)) -> (usize, u128) {
+const fn fastest_product_plan(limbs: usize, p: u128, least: (usize, u128), costs: &ProductCosts) -> (usize, u128) {
     let size = least.0 / 4;
     let twos = size.trailing_zeros();
-    if twos >= COST_TWOS as u32 || PRODUCT_MAY_MOVE[(size >> twos) / 2] & (1 << twos) == 0 {
+    if twos >= COST_TWOS as u32 || costs.may_move[(size >> twos) / 2] & (1 << twos) == 0 {
         return least;
     }
-    search_faster_plan(limbs, p, least)
+    search_faster_plan(limbs, p, least, costs)
 }
 
 // `fastest_product_plan`'s search, for a `least` some size may beat.
 #[inline(never)]
-const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128)) -> (usize, u128) {
+const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128), costs: &ProductCosts) -> (usize, u128) {
     let Some((part, twos)) = size_parts(least.0 / 4) else { return least };
-    let least_cost = product_cost(part, twos as u32);
+    let least_cost = costs.cost(part, twos as u32);
     let guaranteed = norm_within(p, least.1, EXACT_NORM_LIMIT);
     let (mut best, mut best_cost) = (least, least_cost);
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
         if let Some((size, twos)) = next_part_size(limbs, FFT_ODD_PARTS[part]) {
-            let cost = product_cost(part, twos);
+            let cost = costs.cost(part, twos);
             // A size with a cost is under `2^21` limbs, so `4 * size` cannot overflow.
             if beats(cost, least_cost) && (best.0 == least.0 || cost < best_cost) && within_lines(limbs, 4 * size) {
                 let k_sq = candidate_k_sq(part, twos);
@@ -1167,28 +1491,33 @@ const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128)) -> (usi
 //   checked whole may be chunked: `Ok` where `Unproven` was allowed), and no bound constant is new.
 //   The chunked path runs before the whole product's early norm check (`product_core`), so a pair
 //   only checked whole, with operands whose digit norms that check rejects, is `Ok` on a cached plan
-//   that chunks it, and `Unproven` on a lent plan or an unmeasured target, which run it whole
-//   (documented on `Product::mul` and `new_in`): always the caller's gain, never a wrong `Ok`.
+//   that chunks it, and `Unproven` on a lent plan, a forced one (`dev::product_forced`) or a backend
+//   without the chunk model, which run it whole (documented on `Product::mul` and `new_in`): always
+//   the caller's gain, never a wrong `Ok`.
 // - **Overlap.** After the chunks below limb `at`, `out` holds `short * (long mod B^at) < B^(short + at)`;
 //   adding the next chunk's product (`< B^(short + len)`) at `at` leaves a sum below
 //   `B^(short + at + len)`, so the `u64` carry dies within the limbs that chunk wrote (or reaches the
 //   product's top limb, which a call returns).
 // - **Cost.** Chosen per call, from the trimmed lengths and the plan's size (a plan takes many
 //   pairs). A chunk runs one forward, the recombination, one backward and the scale: about three
-//   quarters of a `Product::mul` on its size. So `n` chunks cost `PRODUCT_COST(chunk) (4 + 3 (n - 1)) / 4`
-//   against the plan's own size's `PRODUCT_COST`, and a pair is chunked, on the least-cost chunk
-//   size, only where that is below the whole product's by `CHUNK_MARGIN_PCT` percent. The costs, the
-//   three quarters and the margin were all measured on an Apple M1 (`PRODUCT_COST`'s target is any
-//   AArch64 build with `fcma`, other cores unmeasured, as for "Product plan cost"). On the M1 the
+//   quarters of a `Product::mul` on its size. So `n` chunks cost `cost(chunk) (4 + 3 (n - 1)) / 4`
+//   against the plan's own size's `cost`, both from the backend's table (`product_costs`), and a
+//   pair is chunked, on the least-cost chunk size, only where that is below the whole product's by
+//   `CHUNK_MARGIN_PCT` percent. The costs, the three quarters and the margin were all measured on an
+//   Apple M1 (`NEON_FCMA_COST`, any AArch64 build with `fcma`, other cores unmeasured, as for
+//   "Product plan cost"), so the model is on for that table alone (`ProductCosts::new`'s `chunked`);
+//   another backend's table turns it on only once `cost_sweep chunks` confirms it there. On the M1 the
 //   model's `whole / chunked` came within 1-7% of the measured (interleaved runs under load, always
 //   on the optimistic side by at most 7%): 1.67 predicted for 1.60 measured at 100 x 10,000 (11
 //   chunks), 1.68 / 1.58 at 256 x 16,384, 1.16 / 1.12 at 1000 x 15,000, 1.14 / 1.11 at 1000 x 8000
-//   and 1.23 / 1.20 at 100 x 800 (2 chunks), 3.3 / 3.0 at 1 x 100,000. Where `PRODUCT_COST` is not
-//   measured (every size 0) nothing is chunked, so on those targets every call runs the whole
+//   and 1.23 / 1.20 at 100 x 800 (2 chunks), 3.3 / 3.0 at 1 x 100,000. Where the model is off
+//   (every backend but AArch64 with `fcma`) nothing is chunked, so every call runs the whole
 //   product as before.
 // - **Scratch.** The short spectrum, the chunk's and a save of the `short` overlapped limbs fit the
 //   whole product's `2 digits` words (`chunk_scratch_words`), so `scratch_len` is unchanged; the chunk's
 //   tables come from the process cache, and lent plans (`new_in`) never chunk.
+// - **Per backend.** The frontier `search_chunk_plan` walks is built with each table
+//   (`ProductCosts::chunk_frontier`), so the search follows the table `Product` plans on.
 
 // A chunked product must cost this many percent less than the whole one: past the model's 7%
 // optimism, so a borderline pair keeps the whole product.
@@ -1222,134 +1551,74 @@ const fn chunk_fits(short: usize, c: usize, size: usize, k_sq: u128, digits: usi
         && norm_within(norm_product(short, c), k_sq, EXACT_NORM_LIMIT)
 }
 
+// `chunk_fits` for chunks of `c >= 1` limbs on `chunk_digits`, which must be a product size
+// (`dev::product_forced`'s chunks, whatever the cost model would pick).
+#[cfg(feature = "std")]
+pub(crate) const fn chunk_fits_size(short: usize, c: usize, chunk_digits: usize, digits: usize) -> bool {
+    match (c, size_parts(chunk_digits / 4)) {
+        (1.., Some((part, twos))) if chunk_digits.is_multiple_of(4) && product_table_words(chunk_digits).is_some() => {
+            chunk_fits(short, c, chunk_digits / 4, candidate_k_sq(part, twos as u32), digits)
+        }
+        _ => false,
+    }
+}
+
 // `chunk_fits` on `FFT_ODD_PARTS[part] << twos` limbs (tests).
 #[cfg(all(test, feature = "std"))]
 pub(crate) const fn chunk_holds(short: usize, c: usize, part: usize, twos: u32, digits: usize) -> bool {
     chunk_fits(short, c, FFT_ODD_PARTS[part] << twos, candidate_k_sq(part, twos), digits)
 }
 
-// Whether `short <= long` trimmed limbs may be chunked at all: a measured target, and past
-// `CHUNK_MIN_LIMBS` and `CHUNK_MIN_RATIO` (false in `const` on unmeasured targets).
+// Whether `short <= long` trimmed limbs may be chunked at all on `costs`: its chunk model on, and
+// past `CHUNK_MIN_LIMBS` and `CHUNK_MIN_RATIO`.
 #[cfg(feature = "std")]
 #[inline(always)]
-pub(crate) const fn may_chunk(short: usize, long: usize) -> bool {
-    COSTS_MEASURED && long / CHUNK_MIN_RATIO >= short && short.saturating_add(long) >= CHUNK_MIN_LIMBS
+pub(crate) const fn may_chunk(short: usize, long: usize, costs: &ProductCosts) -> bool {
+    costs.chunked && long / CHUNK_MIN_RATIO >= short && short.saturating_add(long) >= CHUNK_MIN_LIMBS
 }
 
 // `(chunk_digits, c)`: the chunked product of `short <= long` trimmed limbs the cost model above
-// picks on a plan of `digits`, or `None` for the whole product.
+// picks on a plan of `digits` on this thread's table (`product_costs`), or `None` for the whole
+// product.
 #[cfg(all(test, feature = "std"))]
-pub(crate) const fn chunk_plan(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> {
-    if !may_chunk(short, long) {
+pub(crate) fn chunk_plan(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> {
+    let costs = product_costs();
+    if !may_chunk(short, long, costs) {
         return None;
     }
-    search_chunk_plan(short, long, digits)
+    search_chunk_plan(short, long, digits, costs)
 }
 
-// The sizes `search_chunk_plan` walks, ascending: those with a measured cost below every larger
-// size's. A size some larger one costs no more than is never the better chunk size where that one
-// can be taken (more limbs a chunk, no more chunks, each no dearer), so leaving it out loses a pick
-// only where the larger size fails `chunk_fits` (past the guarantee or the plan's scratch) or would
-// take the long operand in one chunk; it halves the walk at small sizes, and over 96,800 shapes
-// lost none (`test_chunk_search_matches_a_full_walk`). Each holds the size, its `K^2`, its `PRODUCT_COST` entry (per limb) and
-// `floor_per_limb`, the least entry of it and every size above it: with costs ascending, no size from
-// there costs less than its own `cost + 3 long floor_per_limb` quarters.
+// The sizes `search_chunk_plan` walks, ascending (`ProductCosts::chunk_sizes`): those with a
+// measured cost below every larger size's. A size some larger one costs no more than is never the
+// better chunk size where that one can be taken (more limbs a chunk, no more chunks, each no
+// dearer), so leaving it out loses a pick only where the larger size fails `chunk_fits` (past the
+// guarantee or the plan's scratch) or would take the long operand in one chunk; it halves the walk
+// at small sizes, and over 96,800 shapes lost none (`test_chunk_search_matches_a_full_walk`). Each
+// holds the size, its `K^2`, its table entry (per limb) and `floor_per_limb`, the least entry of it
+// and every size above it: with costs ascending, no size from there costs less than its own
+// `cost + 3 long floor_per_limb` quarters.
 #[cfg(feature = "std")]
 #[derive(Clone, Copy)]
-struct ChunkSize {
+pub(crate) struct ChunkSize {
     k_sq: u128,
     size: u32,
     per_limb: u16,
     floor_per_limb: u16,
 }
 
-// Every size with a measured cost, by size: `(size, cost, per-limb entry, k_sq)`, and how many.
-#[cfg(feature = "std")]
-const MEASURED_SIZES: ([(usize, u64, u16, u128); FFT_ODD_PARTS.len() * COST_TWOS], usize) = {
-    let mut sizes = [(0usize, 0u64, 0u16, 0u128); FFT_ODD_PARTS.len() * COST_TWOS];
-    let (mut count, mut part) = (0, 0);
-    while part < FFT_ODD_PARTS.len() {
-        let mut twos = 0;
-        while twos < COST_TWOS {
-            let per_limb = PRODUCT_COST[part][twos];
-            if per_limb != 0 {
-                // Insertion by size: every size is distinct (a size is one `(part, twos)`).
-                let size = FFT_ODD_PARTS[part] << twos;
-                let mut at = count;
-                while at > 0 && sizes[at - 1].0 > size {
-                    sizes[at] = sizes[at - 1];
-                    at -= 1;
-                }
-                let cost = product_cost(part, twos as u32);
-                sizes[at] = (size, cost, per_limb, candidate_k_sq(part, twos as u32));
-                count += 1;
-            }
-            twos += 1;
-        }
-        part += 1;
-    }
-    (sizes, count)
-};
-
-// Whether `MEASURED_SIZES.0[at]` costs less than every larger size.
-#[cfg(feature = "std")]
-const fn on_frontier(at: usize) -> bool {
-    let (sizes, count) = MEASURED_SIZES;
-    let mut above = at + 1;
-    while above < count {
-        if sizes[above].1 <= sizes[at].1 {
-            return false;
-        }
-        above += 1;
-    }
-    true
-}
-
-#[cfg(feature = "std")]
-const CHUNK_SIZE_COUNT: usize = {
-    let (mut count, mut at) = (0, 0);
-    while at < MEASURED_SIZES.1 {
-        count += on_frontier(at) as usize;
-        at += 1;
-    }
-    count
-};
-
-#[cfg(feature = "std")]
-const CHUNK_SIZES: [ChunkSize; CHUNK_SIZE_COUNT] = {
-    let mut sizes = [ChunkSize { k_sq: 0, size: 0, per_limb: 0, floor_per_limb: 0 }; CHUNK_SIZE_COUNT];
-    let (mut count, mut at) = (0, 0);
-    while at < MEASURED_SIZES.1 {
-        if on_frontier(at) {
-            let (size, _, per_limb, k_sq) = MEASURED_SIZES.0[at];
-            assert!(size as u64 <= u32::MAX as u64);
-            sizes[count] = ChunkSize { k_sq, size: size as u32, per_limb, floor_per_limb: per_limb };
-            count += 1;
-        }
-        at += 1;
-    }
-    let mut at = CHUNK_SIZE_COUNT;
-    while at > 1 {
-        at -= 1;
-        if sizes[at].floor_per_limb < sizes[at - 1].floor_per_limb {
-            sizes[at - 1].floor_per_limb = sizes[at].floor_per_limb;
-        }
-    }
-    sizes
-};
-
 // `chunk_plan`'s search, for a pair that `may_chunk`: among the chunk sizes with a cost that hold
 // `short + 1` limbs and fewer than `short + long`, guaranteed and within the plan's scratch, the one
 // whose chunks cost least, if below the whole product's by `CHUNK_MARGIN_PCT`. It walks
-// `CHUNK_SIZES` up from `short + 1`, and stops once a size's floors show that no size from there can
-// win: `n = ceil(long / c)` chunks of `c <= size` limbs cost `cost (1 + 3 n) >= cost + 3 long
-// per_limb` quarters. A search takes 15-130 ns on the M1 (under load; `product.rs` keeps each
+// `costs.chunk_sizes` up from `short + 1`, and stops once a size's floors show that no size from
+// there can win: `n = ceil(long / c)` chunks of `c <= size` limbs cost `cost (1 + 3 n) >= cost +
+// 3 long per_limb` quarters. A search takes 15-130 ns on the M1 (under load; `product.rs` keeps each
 // thread's last answer).
 #[cfg(feature = "std")]
 #[inline(never)]
-pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> {
+pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize, costs: &ProductCosts) -> Option<(usize, usize)> {
     let Some((part, twos)) = size_parts(digits / 4) else { return None };
-    let whole = product_cost(part, twos as u32) as u128;
+    let whole = costs.cost(part, twos as u32) as u128;
     if whole == 0 {
         return None;
     }
@@ -1357,9 +1626,9 @@ pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize) 
     // `2^42` and `3 long` under `2^66`, so no product below exceeds `2^109`: no overflow.
     let (mut best, mut best_cost) = ((0usize, 0usize), 4 * whole * (100 - CHUNK_MARGIN_PCT) / 100);
     let long_q = 3 * long as u128;
-    // The first size above `short` (binary search; no size on an unmeasured target).
-    let sizes = &CHUNK_SIZES;
-    let (mut at, mut hi) = (0, sizes.len());
+    // The first size above `short` (binary search; no size on an unmeasured table).
+    let (sizes, count) = (&costs.chunk_sizes, costs.chunk_count);
+    let (mut at, mut hi) = (0, count);
     while at < hi {
         let mid = (at + hi) / 2;
         if sizes[mid].size as usize <= short {
@@ -1368,7 +1637,7 @@ pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize) 
             hi = mid;
         }
     }
-    while at < sizes.len() {
+    while at < count {
         let e = sizes[at];
         let size = e.size as usize;
         let cost = e.per_limb as u128 * size as u128;
@@ -1388,25 +1657,34 @@ pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize) 
     if best.0 != 0 { Some(best) } else { None }
 }
 
-// The plan `Product::new(len_a, len_b)` / `new_in` / `table_len` make: `(digits, k_sq)`, `(0, 0)`
-// for an empty operand, `None` when planning returns an error. The one predicate `plan_product`
-// and the public tier queries (`product_reach`) share: a size ceiling or buffer check that refuses a
-// plan `find_product_plan` found belongs here, so the queries can never promise a refused plan
-// (`test_tier_queries_match_planning_at_the_largest_plans` holds them together on every target).
-pub(crate) const fn product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
+// The plan `Product::new(len_a, len_b)` / `new_in` / `table_len` make under `costs`: `(digits,
+// k_sq)`, `(0, 0)` for an empty operand, `None` when planning returns an error. The one predicate
+// `plan_product` and the public tier queries (`product_reach`) share: a size ceiling or buffer check
+// that refuses a plan `find_product_plan_with` found belongs here, so the queries can never promise
+// a refused plan (`test_tier_queries_match_planning_at_the_largest_plans` holds them together on
+// every target).
+pub(crate) const fn product_plan_with(len_a: usize, len_b: usize, costs: &ProductCosts) -> Option<(usize, u128)> {
     if len_a == 0 || len_b == 0 {
         return Some((0, 0));
     }
-    find_product_plan(len_a, len_b)
+    find_product_plan_with(len_a, len_b, costs)
+}
+
+// `product_plan_with` on this process's backend's costs (`product_costs`): the plan `Product` makes.
+#[inline(always)]
+pub(crate) fn product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
+    product_plan_with(len_a, len_b, product_costs())
 }
 
 // The tier of the plan `product_plan` makes: `Some(true)` guaranteed (an empty operand included),
-// `Some(false)` checked per call, `None` refused.
+// `Some(false)` checked per call, `None` refused. A cost table moves a plan only within its tier
+// ("Product plan cost"), so every backend's plan has the least size's tier and these `const`
+// queries plan on `NO_COSTS` (`test_cost_plans_keep_every_public_answer` holds every table to it).
 pub(crate) const fn product_reach(len_a: usize, len_b: usize) -> Option<bool> {
     if len_a == 0 || len_b == 0 {
         return Some(true);
     }
-    match product_plan(len_a, len_b) {
+    match product_plan_with(len_a, len_b, &NO_COSTS) {
         Some((_, k_sq)) => Some(norm_within(norm_product(len_a, len_b), k_sq, EXACT_NORM_LIMIT)),
         None => None,
     }
