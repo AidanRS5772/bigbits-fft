@@ -3495,9 +3495,9 @@ impl_avx2_lanes!(Avx2, {
 // Whether AVX2+FMA fuses radix-9 pairs in production (`Avx2::PASS9_MIN_H`). Off, no inner leg is
 // within its limits, but `pass_9_fast` stays built and audited, and `PairsMode::Always` (which
 // ignores the limits) still runs it in the bit-identity tests. On only with x86 numbers (PERF2-M1),
-// like `TOP_RADIX8`.
+// like `TOP_RADIX8`: off until `scripts/x86-gate.sh` measures it (on in b8094ee, the candidate).
 #[cfg(target_arch = "x86_64")]
-pub(crate) const AVX2_PASS9: bool = true;
+pub(crate) const AVX2_PASS9: bool = false;
 
 // `Avx2`'s `pass9_apart` models the data as one set phase (its 9 legs, `16 h` bytes apart, a whole
 // number of `PASS9_SET_SPAN`s), so every inner leg it fuses past `PASS9_FREE_H` must be one. A fused
