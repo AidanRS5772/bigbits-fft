@@ -66,6 +66,10 @@ Scripts (`scripts/`, bash 3.2, sharing `lib.sh`; a bench holds `/tmp/bigbits-fft
   (`cost_sweep chunks`), writing `target/x86-cost-table.rs` to paste in.
 - `x86-gate.sh BASE CAND`: on an AVX2+FMA Linux box, release tests generic, native and `+avx2`,
   then `ab-bench.sh`; report in `target/x86-gate-report.md`.
+- `x86-candidates.sh [--quick] [--only JOB]`: on the i7, every pending x86 candidate (commits pinned,
+  bases in its header) through `x86-gate.sh`, the debb278 recheck and `x86-cost.sh` native and
+  `--generic`, into one `target/x86-candidates-report.md` with a summary table first; `--list`
+  prints the jobs and the time estimate. Runs from any checkout holding the commits.
 - `wasi-run.mjs`: the Node WASI test runner.
 
 ## Code map
