@@ -1355,7 +1355,8 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
 // `pass_3` gives it one stage after the other (`odd_bfly` on each column `a`, then each row `b`;
 // backward the rows first), so the result is bit-identical to the two passes, with one sweep of the
 // data instead of two (`h` must be a whole number of vectors: `fused_pairs`). Only backends whose
-// `pass_3` is this generic one fuse (`Lanes::PASS9_MAX_H`).
+// `pass_3` runs this generic op graph fuse (`Lanes::PASS9_MAX_H`); NEON runs both as
+// one-complex-per-register kernels (`Lanes::pass_9_fast`, `pass_odd_fast::<3>`) of the same graph.
 //
 // Radix 25 (5 * 5) stays two passes: its 25 legs, `h` points apart, outnumber an L1 set's ways once
 // `h` is a large power of two. On the M1 a fused radix-25 sweep in registers measured 1.5-2.3x slower
@@ -1373,6 +1374,9 @@ unsafe fn pass_9<V: Lanes, D: FftDir, const ZP: bool>(
 ) {
     let h = leg / 3;
     debug_assert!(h * 3 == leg && h.is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
+    if V::pass_9_fast::<ZP>(buf, total, len, leg, tw, tw_in, D::INV) {
+        return;
+    }
     let mut block = 0;
     while block < total {
         let base = buf.add(block);
@@ -1580,8 +1584,8 @@ pub(crate) fn pass9_apart(x: *const Complex, tw: *const Complex) -> bool {
 // Outer stage `s` runs fused with stage `s + 1` (`pass_9`) over the data at `x`: both radix 3,
 // paired outermost first (9 = (3 3), 27 = (3 3) 3, 45 = 5 (3 3)), when the inner leg `h` is a whole
 // number of `V` vectors (else, only on cores narrower than a vector, the stages run apart, which
-// is bit-identical) and at most `V::PASS9_MAX_H` points, and past `V::PASS9_FREE_H` only when both
-// tables are `pass9_apart` from the data.
+// is bit-identical) and from `V::PASS9_MIN_H` to `V::PASS9_MAX_H` points, and past `V::PASS9_FREE_H`
+// only when both tables are `pass9_apart` from the data.
 #[inline(always)]
 pub(crate) fn fused_pairs<V: Lanes>(tables: &StageTables<'_>, x: *const Complex) -> [bool; MAX_STAGES] {
     let mut fuse = [false; MAX_STAGES];
@@ -1600,7 +1604,8 @@ pub(crate) fn fused_pairs<V: Lanes>(tables: &StageTables<'_>, x: *const Complex)
         let ((radix, _, leg, tw), (inner, _, _, tw_in)) = (tables.outer[s], tables.outer[s + 1]);
         let h = leg / 3;
         let fits = || h <= V::PASS9_FREE_H || (pass9_apart(x, tw.as_ptr()) && pass9_apart(x, tw_in.as_ptr()));
-        if radix == 3 && inner == 3 && h.is_multiple_of(V::N) && (always || (h <= V::PASS9_MAX_H && fits())) {
+        let within = (V::PASS9_MIN_H..=V::PASS9_MAX_H).contains(&h);
+        if radix == 3 && inner == 3 && h.is_multiple_of(V::N) && (always || (within && fits())) {
             fuse[s] = true;
             s += 2;
         } else {

@@ -300,6 +300,9 @@ unsafe fn recombine_range<
     s: f64,
 ) {
     debug_assert!(len.is_multiple_of(V::N));
+    if !ACC && !ODD && !SCALED && !TWIST && V::recombine_fast::<SQR, TW>(dst, za, zb, tw, (fwd_off, rev_off, tw_off), len, block_tw) {
+        return;
+    }
     let (za_f, za_r) = (za.add(fwd_off), za.add(rev_off));
     let (zb_f, zb_r) = if SQR { (zb, zb) } else { (zb.add(fwd_off), zb.add(rev_off)) };
     let (dst_f, dst_r) = (dst.add(fwd_off), dst.add(rev_off));

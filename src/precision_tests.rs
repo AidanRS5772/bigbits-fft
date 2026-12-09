@@ -921,10 +921,11 @@ fn test_top_pass_8_matches_unfused_passes() {
     }
 }
 
-// Which outer stages fuse (`fused_pairs`): only on backends with `PASS9_MAX_H > 0`; up to
-// `PASS9_FREE_H` wherever the tables lie; past it only with both twiddle tables at least
-// `PASS9_GAP` (2 KiB) from the data modulo 16 KiB, as on the M1 a table sharing the data's L1 sets
-// made the fused sweep 6-58% slower than two passes (lent tables and data both page-aligned).
+// Which outer stages fuse (`fused_pairs`): only on backends with `PASS9_MAX_H > 0`, for inner legs
+// from `PASS9_MIN_H` to `PASS9_MAX_H`; up to `PASS9_FREE_H` wherever the tables lie; past it only
+// with both twiddle tables at least `PASS9_GAP` (2 KiB) from the data modulo 16 KiB, as on the M1
+// a table sharing the data's L1 sets made the fused sweep 6-58% slower than two passes (lent
+// tables and data both page-aligned).
 #[test]
 fn test_fused_pairs_keep_tables_apart() {
     let at = |d: usize| pass9_apart(core::ptr::null(), core::ptr::null::<u8>().wrapping_add(d).cast());
@@ -934,12 +935,14 @@ fn test_fused_pairs_keep_tables_apart() {
     for d in [2048, 4096, 8192, 12_288, 14_336, 16_384 + 2048] {
         assert!(at(d), "a table {d} bytes past the data is apart from it");
     }
-    // (`black_box`: both limits are 0 off AArch64.)
-    let (max_h, free_h) = std::hint::black_box((<f64 as Lanes>::PASS9_MAX_H, <f64 as Lanes>::PASS9_FREE_H));
+    // (`black_box`: the limits are 0 off AArch64.)
+    let (min_h, max_h, free_h) =
+        std::hint::black_box((<f64 as Lanes>::PASS9_MIN_H, <f64 as Lanes>::PASS9_MAX_H, <f64 as Lanes>::PASS9_FREE_H));
     let fusing = max_h != 0;
     assert_eq!(fusing, cfg!(target_arch = "aarch64"), "only AArch64's scalar fallback fuses");
-    // (n, inner leg h): 4608 = 9 * 512 (h at PASS9_FREE_H), 18,432 = 9 * 2048, 9 * 2^15 past PASS9_MAX_H.
-    for (n, h) in [(4608usize, 512usize), (18_432, 2048), (9 << 15, 1 << 15)] {
+    // (n, inner leg h): 4608 = 9 * 512 (below PASS9_MIN_H with `fcma`), 9216 = 9 * 1024 (at it),
+    // 18,432 = 9 * 2048, 9 * 2^15 past PASS9_MAX_H.
+    for (n, h) in [(4608usize, 512usize), (9216, 1024), (18_432, 2048), (9 << 15, 1 << 15)] {
         let mut buf = vec![Complex::ZERO; fft_table_points(n)];
         let tw = SliceFftTwiddles::build(n, &mut buf);
         let tables = StageTables::of(n, &tw);
@@ -950,7 +953,7 @@ fn test_fused_pairs_keep_tables_apart() {
             let x = out.cast::<u8>().wrapping_sub(k * 64).cast::<Complex>();
             let apart = pass9_apart(x, out) && pass9_apart(x, inner);
             (seen_apart, seen_close) = (seen_apart || apart, seen_close || !apart);
-            let want = fusing && h <= max_h && (h <= free_h || apart);
+            let want = fusing && (min_h..=max_h).contains(&h) && (h <= free_h || apart);
             let fuse = fused_pairs::<f64>(&tables, x);
             assert_eq!(fuse[0], want, "n={n}, data {} bytes below the outer table", k * 64);
             assert!(!fuse[1..].contains(&true));

@@ -17,7 +17,7 @@ unsafe fn pointwise_on<V: Lanes, const SQR: bool>(a: &mut [Complex], b: &[Comple
     let whole = len - len % V::N;
     let (ap, bp) = (a.as_mut_ptr(), b.as_ptr());
     let sv = V::splat(scale);
-    let mut i = 0;
+    let mut i = if !SQR && V::cmul_scale_fast(ap, bp, whole, scale) { whole } else { 0 };
     while i < whole {
         let x = V::load_complex(ap.add(i));
         let p = if SQR { csqr(x) } else { cmul(x, V::load_complex(bp.add(i))) };
