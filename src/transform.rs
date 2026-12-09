@@ -1353,8 +1353,9 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
 // (length `leg`, leg `h = leg / 3`, table `tw_in`), with the 9 points `x[b * leg + a * h + j]` in
 // registers per `j`. Every value takes the ops and twiddles (read from the same stage tables) that
 // `pass_3` gives it one stage after the other (`odd_bfly` on each column `a`, then each row `b`;
-// backward the rows first), so the result is bit-identical to the two passes, with one sweep of the
-// data instead of two (`h` must be a whole number of vectors: `fused_pairs`). A backend fuses
+// backward the rows first), so the result is bit-identical to the two passes (finite values; on
+// AVX2 a NaN's payload may differ), with one sweep of the data instead of two (`h` must be a whole
+// number of vectors: `fused_pairs`). A backend fuses
 // (`Lanes::PASS9_MAX_H`) only if its fused pass runs its `pass_3`'s op graph: this generic one where
 // `pass_3` is generic; NEON runs both as one-complex-per-register kernels (`Lanes::pass_9_fast`,
 // `pass_odd_fast::<3>`) of the same graph; AVX2+FMA's `pass_9_fast` runs its

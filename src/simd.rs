@@ -2574,22 +2574,25 @@ unsafe fn avx2_odd_store<const SAFE: bool>(
 
 // One twiddled radix-3 butterfly on two AoS points per register, in registers: forward
 // `avx2_odd_pair`'s sums, the core, then `avx2_odd_store`'s sums and twiddles (`avx2_cmul_aos`);
-// backward the twiddles first. Twiddle `k` (1 or 2) is at `w + (k - 1) * stride` `f64`s; `SAFE` as
-// in `avx2_cmul_aos`. `ZP` (forward): `x[2]` is zero and unread. `avx2_odd_step::<3>` (AVX2+FMA's
-// `pass_odd_fast::<3>`) and the fused `avx2_pass9_step` both run it, so a value takes the same ops
-// in each and the fused pass is bit-identical to two radix-3 passes.
+// backward the twiddles first. Twiddle `k` (1 or 2) is at `w + (k - 1) * stride` `f64`s (the halves
+// take the two pointers); `SAFE` as in `avx2_cmul_aos`. `ZP` (forward): `x[2]` is zero and unread.
+// `avx2_odd_step::<3>` (AVX2+FMA's `pass_odd_fast::<3>`) and the fused `avx2_pass9_step` both run
+// it, so a finite value takes the same ops in each and the fused pass is bit-identical to two
+// radix-3 passes (a NaN's payload may differ: LLVM may commute an add's operands, which picks the
+// NaN x86 propagates). In two halves, `avx2_bfly3_head` (the sums and the core: `[y0, m1, m2]`) and
+// `avx2_bfly3_tail` (outputs 1 and 2), so `avx2_odd_step::<3>` stores `y0` before the twiddles as it
+// did before the fused pass: its loops keep their instructions (up to register moves and an add's
+// operand order).
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_feature = "avx512f", allow(dead_code))]
 #[inline(always)]
-unsafe fn avx2_bfly3_aos<const SAFE: bool, const ZP: bool>(
+unsafe fn avx2_bfly3_head<const SAFE: bool, const ZP: bool>(
     x: [core::arch::x86_64::__m256d; 3],
-    w: *const f64,
-    stride: usize,
+    (w1, w2): (*const f64, *const f64),
     inv: bool,
 ) -> [core::arch::x86_64::__m256d; 3] {
     use super::transform::R3_S1;
     use core::arch::x86_64::*;
-    let (w1, w2) = (w, w.add(stride));
     let (t1, t2) = if ZP {
         (x[1], x[1])
     } else {
@@ -2603,11 +2606,41 @@ unsafe fn avx2_bfly3_aos<const SAFE: bool, const ZP: bool>(
     let y0 = _mm256_add_pd(x[0], t1);
     let m1 = _mm256_fnmadd_pd(_mm256_set1_pd(0.5), t1, x[0]);
     let m2 = _mm256_mul_pd(_mm256_permute_pd::<0x5>(t2), avx2_alt_sign(R3_S1, inv));
+    [y0, m1, m2]
+}
+
+// `avx2_bfly3_head`'s second half: outputs `1` and `2` from `m1` and `m2`.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_bfly3_tail<const SAFE: bool>(
+    m1: core::arch::x86_64::__m256d,
+    m2: core::arch::x86_64::__m256d,
+    (w1, w2): (*const f64, *const f64),
+    inv: bool,
+) -> [core::arch::x86_64::__m256d; 2] {
+    use core::arch::x86_64::*;
     let (mut ya, mut yb) = (_mm256_add_pd(m1, m2), _mm256_sub_pd(m1, m2));
     if !inv {
         ya = avx2_cmul_aos::<SAFE>(ya, w1, false);
         yb = avx2_cmul_aos::<SAFE>(yb, w2, false);
     }
+    [ya, yb]
+}
+
+// The whole butterfly (`avx2_bfly3_head`, then `avx2_bfly3_tail`), for `avx2_pass9_step`.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(target_feature = "avx512f", allow(dead_code))]
+#[inline(always)]
+unsafe fn avx2_bfly3_aos<const SAFE: bool, const ZP: bool>(
+    x: [core::arch::x86_64::__m256d; 3],
+    w: *const f64,
+    stride: usize,
+    inv: bool,
+) -> [core::arch::x86_64::__m256d; 3] {
+    let w12 = (w, w.add(stride));
+    let [y0, m1, m2] = avx2_bfly3_head::<SAFE, ZP>(x, w12, inv);
+    let [ya, yb] = avx2_bfly3_tail::<SAFE>(m1, m2, w12, inv);
     [y0, ya, yb]
 }
 
@@ -2628,10 +2661,12 @@ unsafe fn avx2_odd_step<const R: usize, const SAFE: bool, const ZP: bool>(
     let x0 = _mm256_loadu_pd(p(0));
     match R {
         3 => {
-            // (`avx2_bfly3_aos`, the butterfly `avx2_pass9_step` runs too.)
-            let x2 = if ZP { x0 } else { _mm256_loadu_pd(p(2)) };
-            let [y0, y1, y2] = avx2_bfly3_aos::<SAFE, ZP>([x0, _mm256_loadu_pd(p(1)), x2], w(1), stride, inv);
+            // (`avx2_bfly3_aos` in its two halves, the butterfly `avx2_pass9_step` runs too.)
+            let x1 = _mm256_loadu_pd(p(1));
+            let x2 = if ZP { x1 } else { _mm256_loadu_pd(p(2)) };
+            let [y0, m1, m2] = avx2_bfly3_head::<SAFE, ZP>([x0, x1, x2], (w(1), w(2)), inv);
             _mm256_storeu_pd(p(0), y0);
+            let [y1, y2] = avx2_bfly3_tail::<SAFE>(m1, m2, (w(1), w(2)), inv);
             _mm256_storeu_pd(p(1), y1);
             _mm256_storeu_pd(p(2), y2);
         }
@@ -2762,8 +2797,13 @@ unsafe fn avx2_pass9_step<const SAFE: bool, const ZP: bool>(
             *row = avx2_bfly3_aos::<SAFE, false>(*row, w_in, s, false);
         }
     }
-    for (b, row) in x.iter().enumerate() {
-        for (a, v) in row.iter().enumerate() {
+    // Stored last leg first (values do not depend on the order): from `h = 512` the 9 legs' lines
+    // share one 8-way L1d set and the loads just touched legs 0-8 in order (leg 8 evicting leg 0), so
+    // under LRU-like replacement storing 8-0 misses once (leg 0), and the next half-line's loads once
+    // (leg 8): about 12 misses per 9 lines. Storing 0-8 would miss on every store and every load of
+    // the second half-line too (about 36).
+    for (b, row) in x.iter().enumerate().rev() {
+        for (a, v) in row.iter().enumerate().rev() {
             _mm256_storeu_pd(p.add(b * leg + a * s), *v);
         }
     }
@@ -3071,7 +3111,8 @@ impl_avx2_lanes!(Avx2, {
     const TOP_RADIX8: bool = false;
     const TOP_RADIX8_REACH: u32 = 2;
     const TOP_RADIX8_MIN_Q: usize = 16;
-    // Fused radix-9 (`pass_9_fast`): a candidate held to the x86 measurement of PERF2-M1. Its limits
+    // Fused radix-9 (`pass_9_fast`): a candidate for the x86 measurement of PERF2-M1, in production
+    // only while `AVX2_PASS9` is set (below). Its limits
     // come from the cache geometry (an i7-8750H: 32 KiB 8-way L1d of 64 sets of 64 B, so a 4 KiB set
     // period; 256 KiB L2; 9 MiB L3) and NEON's measurements, each on the side of fusing less:
     // - `PASS9_MIN_H` 512: fusing saves one sweep of the data, which pays only once the 9 legs
@@ -3082,16 +3123,26 @@ impl_avx2_lanes!(Avx2, {
     //   periods (the `const` check below).
     // - `PASS9_MAX_H` `2^12` (data 576 KiB, tables 512 KiB, both inside L3): a quarter of NEON's
     //   `2^14`, past which the M1 measured the fused pass slower as its streams left the caches;
-    //   x86's L2 is far smaller. It covers the products that fuse (4097 limbs: 18,432 points,
-    //   `h = 2048`; 6401: 27,648, `h = 3072`).
+    //   x86's L2 is far smaller.
+    // - So (with the placement below) these transforms fuse: `h = 2^k` or `3 * 2^k` from 512 to
+    //   4096, that is 9 * 2^9..2^12 (4608..36,864 points), 27 * 2^8..2^10 (6912..27,648) and
+    //   45 * 2^9..2^12 (23,040..184,320; the pair is stages 1 and 2). Products on them (x86 keeps the
+    //   least size): 1025 limbs (4608 points, `h = 512`), 2049 (9216, 1024), 4097 (18,432, 2048),
+    //   6401 (27,648, 3072) and 10,753 (46,080 = 45 * 2^10, 1024), among others.
     // - `PASS9_FREE_H` 0, `PASS9_SET_SPAN` 4 KiB, `PASS9_GAP` 512: from 512 the 9 data legs, `16 h`
-    //   bytes apart, map to one L1d set (9 lines in 8 ways: the risk the x86 bench must weigh), the
+    //   bytes apart, map to one L1d set (9 lines in 8 ways: the risk the x86 bench must weigh;
+    //   `avx2_pass9_step` stores in reverse leg order to hold it to about 12 misses per 9 lines), the
     //   6 outer twiddle legs to one set and the 2 inner ones to one set. A table on the data's set
     //   would put 15-17 lines in 8 ways (on the M1, 6-58% slower), so every fused pass needs both
     //   tables at least 512 bytes (8 sets; the M1's gap is an eighth of its span too) from the data
     //   modulo 4 KiB. Cached tables (`TABLE_SKEW`, half a page) sit about 2 KiB from page-aligned
-    //   data and fuse; lent tables fuse wherever they land apart (3/4 of placements).
-    const PASS9_MIN_H: usize = 512;
+    //   data and fuse; lent tables fuse wherever they land apart (3/4 of placements). The gate does
+    //   not place the tables against each other: cached stage tables all start at `TABLE_SKEW`, and
+    //   from `h = 512` a lent outer table (`96 h` bytes) is a whole number of set periods, so the 6
+    //   outer and 2 inner twiddle lines share one set and fill its 8 ways exactly (no room for a
+    //   spilled register's line). If x86 shows twiddle misses, model that distance in `pass9_apart`
+    //   or offset the inner table by a line.
+    const PASS9_MIN_H: usize = if AVX2_PASS9 { 512 } else { usize::MAX };
     const PASS9_MAX_H: usize = 1 << 12;
     const PASS9_FREE_H: usize = 0;
     const PASS9_SET_SPAN: usize = 1 << 12;
@@ -3440,6 +3491,13 @@ impl_avx2_lanes!(Avx2, {
         true
     }
 });
+
+// Whether AVX2+FMA fuses radix-9 pairs in production (`Avx2::PASS9_MIN_H`). Off, no inner leg is
+// within its limits, but `pass_9_fast` stays built and audited, and `PairsMode::Always` (which
+// ignores the limits) still runs it in the bit-identity tests. On only with x86 numbers (PERF2-M1),
+// like `TOP_RADIX8`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const AVX2_PASS9: bool = true;
 
 // `Avx2`'s `pass9_apart` models the data as one set phase (its 9 legs, `16 h` bytes apart, a whole
 // number of `PASS9_SET_SPAN`s), so every inner leg it fuses past `PASS9_FREE_H` must be one. A fused

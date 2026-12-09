@@ -835,8 +835,8 @@ fn test_zero_padded_forward_is_bit_identical() {
 }
 
 // The fused radix-9 pass (`pass_9`, odd parts 9, 27 and 45) is the two radix-3 passes it replaces,
-// bit for bit: forward (plain and zero-padded, with NaN past the cutoff so a read of the padding
-// shows) and backward, on every backend (NEON's and AVX2+FMA's `pass_9_fast` included), with the
+// bit for bit on finite values (all it compares; an AVX2 NaN's payload may differ): forward (plain
+// and zero-padded, with NaN past the cutoff so a read of the padding shows) and backward, on every backend (NEON's and AVX2+FMA's `pass_9_fast` included), with the
 // pairs as tuned and with every pair the backend can fuse (`PairsMode::Always`: any inner leg, any
 // table placement), over cores narrower than a vector (which run unfused) to inner legs past
 // `PASS9_MAX_H`. Odd part 25 (unfused) checks the stage sequencing around the pairs.
@@ -956,7 +956,8 @@ fn test_fused_pairs_keep_tables_apart() {
             assert!(at::<Avx2>(d), "AVX2: a table {d} bytes past the data is apart from it");
         }
         let (min_h, max_h) = (<Avx2 as Lanes>::PASS9_MIN_H, <Avx2 as Lanes>::PASS9_MAX_H);
-        assert!(min_h > 0 && max_h >= min_h);
+        // (Off, `AVX2_PASS9` empties the range; `PairsMode::Always` still fuses.)
+        assert!(max_h > 0 && (max_h >= min_h) == std::hint::black_box(crate::simd::AVX2_PASS9));
         // 2304 = 9 * 256 and 3456 = 27 * 128 (h = 384) below PASS9_MIN_H; 4608 = 9 * 512 at it;
         // 18,432 (4097 limbs) and 27,648 = 27 * 2^10 (h = 3072, 6401 limbs); 36,864 = 9 * 2^12 at
         // PASS9_MAX_H; 9 * 2^13 past it; 45 * 2^10 (the pair is stages 1 and 2, five blocks).
