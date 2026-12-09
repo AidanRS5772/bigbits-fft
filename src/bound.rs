@@ -37,6 +37,9 @@
 //!
 //! Audited kernels (same op graph up to product fusion; ZP variants are bit-identical on zero inputs):
 //! - `pass_3/5/7` & AVX2 `pass_odd_fast`: `bfly3/5/7_core` + twiddles (`avx2_cmul_aos` fused `cmul`);
+//! - `pass_9` (odd parts 9, 27, 45; backends without `pass_odd_fast`): two radix-3 stages in one
+//!   sweep, each value through the ops of `pass_3` (bit-identical, so `OUTER_SUMS` charges two `R3`
+//!   stages; `test_fused_outer_pairs_are_bit_identical`);
 //! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8`: `bfly4_core` + twiddles (NEON
 //!   `quad_fast`: `cmul`/`cmul_conj` as `FMUL` by element then `FCMLA`, the same two roundings,
 //!   bit-identical to `quad_generic` by test; AVX2 `quad_fast`: `avx2_cmul_aos` fused `cmul`);

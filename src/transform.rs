@@ -1,5 +1,6 @@
 //! In-place complex FFT kernels: up to three outer radix-3, radix-5 and radix-7 stages (odd parts
-//! 3, 5, 7, 9, 15, 21, 25, 27, 45) over a power-of-two radix-4/radix-2 core with depth-first cache blocking.
+//! 3, 5, 7, 9, 15, 21, 25, 27, 45; two radix-3 stages run as one radix-9 sweep, `pass_9`) over a
+//! power-of-two radix-4/radix-2 core with depth-first cache blocking.
 //!
 //! Forward is decimation-in-frequency (DIF) into stages' order; backward is its exact conjugate
 //! transpose (DIT on the conjugate roots). Backward after forward is `n * x` in natural order with
@@ -398,6 +399,12 @@ impl<'a> StageTables<'a> {
             }
         }
         StageTables { outer, core, top_rad2: tw.top_rad2(), core_even: tw.core_even() }
+    }
+
+    // Test-only: outer stage `s`'s twiddle table.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn outer_table(&self, s: usize) -> *const Complex {
+        self.outer[s].3.as_ptr()
     }
 
     // Complex point boundary past which the outermost forward odd stage reads only zeros.
@@ -1128,6 +1135,83 @@ pub(crate) fn bfly3_core<V: Lanes, D: FftDir>(x0: (V, V), (t1, t2): ((V, V), (V,
     (y0, cadd(m1, m2), csub(m1, m2))
 }
 
+// One twiddled radix-`R` outer-stage butterfly (`R` = 3 or 5) on `x` in registers: forward (DIF)
+// `bfly*_core` then twiddles, backward (DIT) conjugate twiddles then the core. Twiddle `k`
+// (`1 <= k < R`) is at `tw + (k - 1) * stride`. `ZP` (forward only): `x[R / 2 + 1..]` are zero and
+// unread. `pass_3`, `pass_5` and the fused `pass_9` run it, so a value takes the same ops in each.
+#[inline(always)]
+unsafe fn odd_bfly<V: Lanes, D: FftDir, const R: usize, const ZP: bool>(
+    x: &mut [(V, V); R],
+    tw: *const Complex,
+    stride: usize,
+) {
+    let w = |k: usize| V::load_complex(tw.add((k - 1) * stride));
+    match R {
+        3 => {
+            let (w1, w2) = (w(1), w(2));
+            let ts = if ZP {
+                (x[1], x[1])
+            } else {
+                let (mut x1, mut x2) = (x[1], x[2]);
+                if D::INV {
+                    x1 = cmul_conj(x1, w1);
+                    x2 = cmul_conj(x2, w2);
+                }
+                (cadd(x1, x2), csub(x1, x2))
+            };
+            let (y0, mut y1, mut y2) = bfly3_core::<V, D>(x[0], ts);
+            if !D::INV {
+                y1 = cmul(y1, w1);
+                y2 = cmul(y2, w2);
+            }
+            (x[0], x[1], x[2]) = (y0, y1, y2);
+        }
+        5 => {
+            let (w1, w2, w3, w4) = (w(1), w(2), w(3), w(4));
+            let ts = if ZP {
+                (x[1], x[2], x[1], x[2])
+            } else {
+                let (mut x1, mut x2, mut x3, mut x4) = (x[1], x[2], x[3], x[4]);
+                if D::INV {
+                    x1 = cmul_conj(x1, w1);
+                    x2 = cmul_conj(x2, w2);
+                    x3 = cmul_conj(x3, w3);
+                    x4 = cmul_conj(x4, w4);
+                }
+                (cadd(x1, x4), cadd(x2, x3), csub(x1, x4), csub(x2, x3))
+            };
+            let (y0, mut y1, mut y2, mut y3, mut y4) = bfly5_core::<V, D>(x[0], ts);
+            if !D::INV {
+                y1 = cmul(y1, w1);
+                y2 = cmul(y2, w2);
+                y3 = cmul(y3, w3);
+                y4 = cmul(y4, w4);
+            }
+            (x[0], x[1], x[2], x[3], x[4]) = (y0, y1, y2, y3, y4);
+        }
+        _ => unreachable!(),
+    }
+}
+
+// Load the `R` legs (`leg` apart) of a radix-`R` butterfly at `p`; `ZP` leaves the zero upper legs unread.
+#[inline(always)]
+unsafe fn load_legs<V: Lanes, const R: usize, const ZP: bool>(p: *const Complex, leg: usize) -> [(V, V); R] {
+    let mut x = [(V::splat(0.0), V::splat(0.0)); R];
+    for (k, xk) in x.iter_mut().enumerate() {
+        if !ZP || k <= R / 2 {
+            *xk = V::load_complex(p.add(k * leg));
+        }
+    }
+    x
+}
+
+#[inline(always)]
+unsafe fn store_legs<V: Lanes, const R: usize>(p: *mut Complex, leg: usize, x: &[(V, V); R]) {
+    for (k, xk) in x.iter().enumerate() {
+        V::store_complex(p.add(k * leg), xk.0, xk.1);
+    }
+}
+
 #[inline(always)]
 unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
     buf: *mut Complex,
@@ -1141,35 +1225,14 @@ unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
     if from == 0 && V::pass_odd_fast::<3, ZP>(buf, total, len, leg, tw, to, D::INV, None) {
         return;
     }
-    let (w1_ptr, w2_ptr) = (tw, tw.add(leg));
     let mut block = 0;
     while block < total {
         let base = buf.add(block);
-        let (p0, p1, p2) = (base, base.add(leg), base.add(2 * leg));
         let mut j = from;
         while j < to {
-            let x0 = V::load_complex(p0.add(j));
-            let mut x1 = V::load_complex(p1.add(j));
-            let w1 = V::load_complex(w1_ptr.add(j));
-            let w2 = V::load_complex(w2_ptr.add(j));
-            let ts = if ZP {
-                (x1, x1)
-            } else {
-                let mut x2 = V::load_complex(p2.add(j));
-                if D::INV {
-                    x1 = cmul_conj(x1, w1);
-                    x2 = cmul_conj(x2, w2);
-                }
-                (cadd(x1, x2), csub(x1, x2))
-            };
-            let (y0, mut y1, mut y2) = bfly3_core::<V, D>(x0, ts);
-            if !D::INV {
-                y1 = cmul(y1, w1);
-                y2 = cmul(y2, w2);
-            }
-            V::store_complex(p0.add(j), y0.0, y0.1);
-            V::store_complex(p1.add(j), y1.0, y1.1);
-            V::store_complex(p2.add(j), y2.0, y2.1);
+            let mut x = load_legs::<V, 3, ZP>(base.add(j), leg);
+            odd_bfly::<V, D, 3, ZP>(&mut x, tw.add(j), leg);
+            store_legs(base.add(j), leg, &x);
             j += V::N;
         }
         if ZP {
@@ -1239,38 +1302,74 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
             if far {
                 ask_legs(base, tw, 5, leg, j + t.prefetch_ahead);
             }
-            let x0 = V::load_complex(base.add(j));
-            let mut x1 = V::load_complex(base.add(leg + j));
-            let mut x2 = V::load_complex(base.add(2 * leg + j));
-            let w1 = V::load_complex(tw.add(j));
-            let w2 = V::load_complex(tw.add(leg + j));
-            let w3 = V::load_complex(tw.add(2 * leg + j));
-            let w4 = V::load_complex(tw.add(3 * leg + j));
-            let ts = if ZP {
-                (x1, x2, x1, x2)
-            } else {
-                let mut x3 = V::load_complex(base.add(3 * leg + j));
-                let mut x4 = V::load_complex(base.add(4 * leg + j));
-                if D::INV {
-                    x1 = cmul_conj(x1, w1);
-                    x2 = cmul_conj(x2, w2);
-                    x3 = cmul_conj(x3, w3);
-                    x4 = cmul_conj(x4, w4);
+            let mut x = load_legs::<V, 5, ZP>(base.add(j), leg);
+            odd_bfly::<V, D, 5, ZP>(&mut x, tw.add(j), leg);
+            store_legs(base.add(j), leg, &x);
+            j += V::N;
+        }
+        if ZP {
+            break;
+        }
+        block += len;
+    }
+}
+
+// Two radix-3 outer stages in one sweep, a radix-9 pass (odd parts 9, 27 and 45; PERF2-M1): the
+// outer stage (`len`, `leg`, table `tw`), then the inner one over each of the outer stage's 3 legs
+// (length `leg`, leg `h = leg / 3`, table `tw_in`), with the 9 points `x[b * leg + a * h + j]` in
+// registers per `j`. Every value takes the ops and twiddles (read from the same stage tables) that
+// `pass_3` gives it one stage after the other (`odd_bfly` on each column `a`, then each row `b`;
+// backward the rows first), so the result is bit-identical to the two passes, with one sweep of the
+// data instead of two (`h` must be a whole number of vectors: `fused_pairs`). Only backends whose
+// `pass_3` is this generic one fuse (`Lanes::PASS9_MAX_H`).
+//
+// Radix 25 (5 * 5) stays two passes: its 25 legs, `h` points apart, outnumber an L1 set's ways once
+// `h` is a large power of two. On the M1 a fused radix-25 sweep in registers measured 1.5-2.3x slower
+// than two radix-5 passes from 12,800 points (`h = 512`) up and gained a few percent only below
+// 6,400; blocked through L1 (`h`-chunks of 16-64 points, both stages per chunk) it gained nothing.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn pass_9<V: Lanes, D: FftDir, const ZP: bool>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    tw: *const Complex,
+    tw_in: *const Complex,
+) {
+    let h = leg / 3;
+    debug_assert!(h * 3 == leg && h.is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block);
+        let mut j = 0;
+        while j < h {
+            // `x[b][a]` is `p[b * leg + a * h]`: column `a` is an outer butterfly, row `b` an inner one.
+            let p = base.add(j);
+            let mut x = [[(V::splat(0.0), V::splat(0.0)); 3]; 3];
+            for (b, row) in x.iter_mut().enumerate() {
+                if !ZP || b < 2 {
+                    *row = load_legs::<V, 3, false>(p.add(b * leg), h);
                 }
-                (cadd(x1, x4), cadd(x2, x3), csub(x1, x4), csub(x2, x3))
-            };
-            let (y0, mut y1, mut y2, mut y3, mut y4) = bfly5_core::<V, D>(x0, ts);
-            if !D::INV {
-                y1 = cmul(y1, w1);
-                y2 = cmul(y2, w2);
-                y3 = cmul(y3, w3);
-                y4 = cmul(y4, w4);
             }
-            V::store_complex(base.add(j), y0.0, y0.1);
-            V::store_complex(base.add(leg + j), y1.0, y1.1);
-            V::store_complex(base.add(2 * leg + j), y2.0, y2.1);
-            V::store_complex(base.add(3 * leg + j), y3.0, y3.1);
-            V::store_complex(base.add(4 * leg + j), y4.0, y4.1);
+            if D::INV {
+                for row in &mut x {
+                    odd_bfly::<V, D, 3, false>(row, tw_in.add(j), h);
+                }
+            }
+            for a in 0..3 {
+                let mut col = [x[0][a], x[1][a], x[2][a]];
+                odd_bfly::<V, D, 3, ZP>(&mut col, tw.add(a * h + j), leg);
+                (x[0][a], x[1][a], x[2][a]) = (col[0], col[1], col[2]);
+            }
+            if !D::INV {
+                for row in &mut x {
+                    odd_bfly::<V, D, 3, false>(row, tw_in.add(j), h);
+                }
+            }
+            for (b, row) in x.iter().enumerate() {
+                store_legs(p.add(b * leg), h, row);
+            }
             j += V::N;
         }
         if ZP {
@@ -1427,6 +1526,86 @@ unsafe fn stage_on<V: Lanes, D: FftDir, const ZP: bool>(
     }
 }
 
+// The fused sweep's 17 streams (9 data legs, 6 outer and 2 inner twiddle legs, each table's legs `h`
+// points apart like the data's) advance in step, so each table's distance from the data modulo the
+// L1d set span never changes. Once the legs leave L1 (`h > Lanes::PASS9_FREE_H`) and `16 h` is a
+// multiple of the span, a table within `PASS9_GAP` bytes of the data shares its sets and the lines
+// thrash. On the M1 (span 16 KiB: tables 4, 8 and 12 KiB off ran as fast as 2 KiB off) that cost
+// 6-8% against two passes and up to 58% for a table 64-128 bytes behind the data; from 2 KiB
+// either way the sweep saved 4-5% (`Lanes::PASS9_MAX_H` on `Neon`).
+const PASS9_SET_SPAN: usize = 1 << 14;
+const PASS9_GAP: usize = 2048;
+
+// Whether twiddle table `tw` lies at least `PASS9_GAP` bytes from the data at `x`, modulo the set span.
+#[inline(always)]
+pub(crate) fn pass9_apart(x: *const Complex, tw: *const Complex) -> bool {
+    let d = (tw as usize).wrapping_sub(x as usize) % PASS9_SET_SPAN;
+    (PASS9_GAP..=PASS9_SET_SPAN - PASS9_GAP).contains(&d)
+}
+
+// Outer stage `s` runs fused with stage `s + 1` (`pass_9`) over the data at `x`: both radix 3,
+// paired outermost first (9 = (3 3), 27 = (3 3) 3, 45 = 5 (3 3)), when the inner leg `h` is a whole
+// number of `V` vectors (else, only on cores narrower than a vector, the stages run apart, which
+// is bit-identical) and at most `V::PASS9_MAX_H` points, and past `V::PASS9_FREE_H` only when both
+// tables are `pass9_apart` from the data.
+#[inline(always)]
+pub(crate) fn fused_pairs<V: Lanes>(tables: &StageTables<'_>, x: *const Complex) -> [bool; MAX_STAGES] {
+    let mut fuse = [false; MAX_STAGES];
+    #[cfg(all(test, feature = "std"))]
+    let (apart, always) = {
+        let mode = PAIRS_MODE.with(|m| m.get());
+        (mode == PairsMode::Apart, mode == PairsMode::Always)
+    };
+    #[cfg(not(all(test, feature = "std")))]
+    let (apart, always) = (false, false);
+    if apart || V::PASS9_MAX_H == 0 {
+        return fuse;
+    }
+    let mut s = 0;
+    while s + 1 < MAX_STAGES {
+        let ((radix, _, leg, tw), (inner, _, _, tw_in)) = (tables.outer[s], tables.outer[s + 1]);
+        let h = leg / 3;
+        let fits = || h <= V::PASS9_FREE_H || (pass9_apart(x, tw.as_ptr()) && pass9_apart(x, tw_in.as_ptr()));
+        if radix == 3 && inner == 3 && h.is_multiple_of(V::N) && (always || (h <= V::PASS9_MAX_H && fits())) {
+            fuse[s] = true;
+            s += 2;
+        } else {
+            s += 1;
+        }
+    }
+    fuse
+}
+
+// Test-only choice of the fused pairs (`fused_pairs`) on this thread, like `cap_lanes`.
+#[cfg(all(test, feature = "std"))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum PairsMode {
+    // As in production.
+    Tuned,
+    // Every outer stage on its own, as before the fused pairs.
+    Apart,
+    // Every pair the backend can fuse (`PASS9_MAX_H > 0`, `h` whole vectors), at any leg or placement.
+    Always,
+}
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static PAIRS_MODE: core::cell::Cell<PairsMode> = const { core::cell::Cell::new(PairsMode::Tuned) };
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn pairs_mode(mode: PairsMode) {
+    PAIRS_MODE.with(|u| u.set(mode));
+}
+
+// The fused outer stages `s` and `s + 1` (`fused_pairs`).
+#[inline(always)]
+unsafe fn pair_on<V: Lanes, D: FftDir, const ZP: bool>(buf: *mut Complex, total: usize, tables: &StageTables<'_>, s: usize) {
+    let ((radix, len, leg, tw), tw_in) = (tables.outer[s], tables.outer[s + 1].3.as_ptr());
+    debug_assert!(radix == 3);
+    pass_9::<V, D, ZP>(buf, total, len, leg, tw.as_ptr(), tw_in);
+}
+
 #[inline(always)]
 unsafe fn cores_on<V: Lanes, D: FftDir>(
     x: *mut Complex,
@@ -1491,26 +1670,40 @@ unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<
     let (top_rad2, core_even) = (tables.top_rad2.as_ptr(), tables.core_even.as_ptr());
     debug_assert!(core.is_power_of_two() && !n.is_power_of_two());
 
+    let fuse = fused_pairs::<V>(tables, x);
     if D::INV {
         cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
-    }
-    let start = if !D::INV && zp {
-        let (radix, len, leg, tw) = tables.outer[0];
-        stage_on::<V, D, true>(x, n, len, leg, radix, tw.as_ptr(), t);
-        1
-    } else {
-        0
-    };
-    for step in start..MAX_STAGES {
-        let at = if D::INV { MAX_STAGES - 1 - step } else { step };
-        let (radix, len, leg, tw) = tables.outer[at];
-        if radix != 0 {
-            stage_on::<V, D, false>(x, n, len, leg, radix, tw.as_ptr(), t);
+        // Innermost stage first; a fused pair `(s - 1, s)` runs when its inner stage `s` comes up.
+        let mut s = MAX_STAGES;
+        while s > 0 {
+            s -= 1;
+            if s > 0 && fuse[s - 1] {
+                s -= 1;
+                pair_on::<V, D, false>(x, n, tables, s);
+            } else {
+                let (radix, len, leg, tw) = tables.outer[s];
+                if radix != 0 {
+                    stage_on::<V, D, false>(x, n, len, leg, radix, tw.as_ptr(), t);
+                }
+            }
         }
+        return;
     }
-    if !D::INV {
-        cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
+    let mut s = 0;
+    while s < MAX_STAGES {
+        let (radix, len, leg, tw) = tables.outer[s];
+        if radix != 0 {
+            // Only the outermost forward stage reads zero padding.
+            match (fuse[s], zp && s == 0) {
+                (true, true) => pair_on::<V, D, true>(x, n, tables, s),
+                (true, false) => pair_on::<V, D, false>(x, n, tables, s),
+                (false, true) => stage_on::<V, D, true>(x, n, len, leg, radix, tw.as_ptr(), t),
+                (false, false) => stage_on::<V, D, false>(x, n, len, leg, radix, tw.as_ptr(), t),
+            }
+        }
+        s += if fuse[s] { 2 } else { 1 };
     }
+    cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
 }
 
 by_arch!(pub(crate) fn transform_with_tables<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, zp: bool) => fft_on);

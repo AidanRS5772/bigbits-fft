@@ -724,6 +724,15 @@ pub(crate) trait Lanes: Copy {
     // are at most `TOP_RADIX8_REACH` log2 levels past `leaf_log` (`core_block`).
     const TOP_RADIX8: bool = false;
     const TOP_RADIX8_REACH: u32 = 0;
+    // Fused radix-9 outer pass (`transform::pass_9`, `transform::fused_pairs`): two radix-3 stages
+    // run as one sweep while the inner leg `h` is at most `PASS9_MAX_H` points (0: never) and, past
+    // `PASS9_FREE_H`, only when both twiddle tables lie well apart from the data in the L1 sets
+    // (`transform::pass9_apart`). Only for backends whose `pass_3` is the generic one (no
+    // `pass_odd_fast::<3>`; the fused pass runs its op graph, so its results are bit-identical) and
+    // that hold the 9 points in registers: 32-register AArch64. AVX2, AVX-512, Wasm and scalar x86
+    // keep two passes (16 registers, 8-way 32 KiB L1s, unmeasured: PERF2-M1).
+    const PASS9_MAX_H: usize = 0;
+    const PASS9_FREE_H: usize = 0;
     // Store the `N` lanes of `re` (memory order, as `load` reads them) as `N` consecutive
     // `Complex { re, im: 0.0 }`. The default suits backends whose `store_complex` lane order is
     // memory order (scalar, NEON, Wasm); AVX2 and AVX-512 permute complex lanes and override it.
@@ -1099,6 +1108,11 @@ pub(crate) fn backends() -> std::vec::Vec<(usize, &'static str)> {
 
 impl Lanes for f64 {
     const N: usize = 1;
+    // The scalar fallback fuses as NEON does on AArch64 (32 registers), never elsewhere.
+    #[cfg(target_arch = "aarch64")]
+    const PASS9_MAX_H: usize = Neon::PASS9_MAX_H;
+    #[cfg(target_arch = "aarch64")]
+    const PASS9_FREE_H: usize = Neon::PASS9_FREE_H;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         x
@@ -1174,6 +1188,15 @@ impl Lanes for Neon {
     // Measured on the M1 with `leaf_log` 12: the fused pass saves 8-12% of a transform through
     // `2^17` points (halves of `2^16`, 1 MiB) and costs 10-15% at `2^19` and `2^21`.
     const TOP_RADIX8_REACH: u32 = 4;
+    // Measured on the M1 (fused against two `pass_3` sweeps, min of 24 alternating runs):
+    // - up to `h = 512` (9 legs of 8 KiB, all in the 128 KiB L1d) fusing saves 5-9% of a transform
+    //   wherever the twiddle tables lie;
+    // - from `h = 1024` it saves 4-5% when both tables start at least `PASS9_GAP` from the data
+    //   modulo `PASS9_SET_SPAN`, but costs 6-8% when they share the data's sets (lent tables and
+    //   data both page-aligned) and up to 58% when they trail it by 64-128 bytes;
+    // - past `h = 2^14` it is even at `2^15` and 6-11% slower at `2^16`-`2^17`.
+    const PASS9_MAX_H: usize = 1 << 14;
+    const PASS9_FREE_H: usize = 512;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Neon(core::arch::aarch64::vdupq_n_f64(x)) }
@@ -2463,6 +2486,11 @@ impl_avx2_lanes!(Avx2, {
         true
     }
 });
+
+// AVX2's `pass_odd_fast::<3>` rounds unlike the generic `pass_3` that `transform::pass_9` fuses, so
+// it must not fuse (`Lanes::PASS9_MAX_H`) without a fused kernel of its own op graph.
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(<Avx2 as Lanes>::PASS9_MAX_H == 0);
 
 // --- x86-64 AVX-512F backend (8 f64 lanes, lane order [0, 4, 1, 5, 2, 6, 3, 7]) ---
 
