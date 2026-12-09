@@ -447,15 +447,19 @@ impl<'t> SpectrumPlan<'t> {
         self.guaranteed
     }
 
-    /// `N`, the 16-bit digits its transforms hold: `4 o 2^k` with `o` among 1, 3, 5, 7, 9, 15, 21,
-    /// 25, 27, 45 (each a half-length real transform of `N / 2` points). At least
-    /// `4 (len + 1)` on a linear plan, exactly `4 m` on a cyclic one.
+    /// The length, in complex points, of its transforms, as
+    /// [`Product::transform_len`](crate::Product::transform_len) counts them: a limb is four
+    /// balanced 16-bit digits, and each point packs two of them into a half-length real FFT, so
+    /// the transform holds `2 * transform_len()` digits. It is `o * 2^k` with `o` among 1, 3, 5, 7,
+    /// 9, 15, 21, 25, 27, 45 and `k >= 1`: at least `2 (len + 1)` on a linear plan, exactly `2 m`
+    /// on a cyclic one.
     pub fn transform_len(&self) -> usize {
-        self.digits
+        self.digits / 2
     }
 
-    /// The `u64` words a spectrum's storage takes: `N` and up to 7 to start it on a 64-byte
-    /// boundary wherever the storage starts.
+    /// The `u64` words a spectrum's storage takes: `2 *` [`transform_len`](Self::transform_len)
+    /// (two per complex point) and up to 7 to start it on a 64-byte boundary wherever the storage
+    /// starts.
     pub fn spectrum_len(&self) -> usize {
         self.digits + ALIGN_WORDS
     }
@@ -794,7 +798,7 @@ impl core::fmt::Debug for Spectrum<'_> {
         write!(
             f,
             "Spectrum {{ transform_len: {}, deg: {}, reach: {}, error_bound: {:e} }}",
-            self.plan.digits,
+            self.plan.transform_len(),
             self.deg,
             self.reach,
             self.error_bound()
@@ -1300,7 +1304,7 @@ mod tests {
                 ops.iter().enumerate().map(|(j, (x, y))| if j % 3 == 1 { (&x[..], &x[..]) } else { (&x[..], &y[..]) }).collect();
             let weight: u64 = terms.iter().map(|(x, y)| SpectrumPlan::term_weight(x.len(), y.len())).sum();
             let plan = if cyclic { SpectrumPlan::cyclic(len, weight, &t) } else { SpectrumPlan::new(len, weight, &t) }.unwrap();
-            let n = plan.transform_len();
+            let n = 2 * plan.transform_len();
             let c = digit_coefficients(&terms, if cyclic { n } else { 2 * n }, cyclic);
             if !cyclic {
                 assert!(c[4 * (len + 1)..].iter().all(|&v| v == 0), "a linear sum past its band");
@@ -1385,7 +1389,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(47);
         for m in [1, 2, 3, 5, 7, 9, 12, 15, 21, 25, 27, 45, 64, 90, 96, 1 << 10] {
             let plan = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
-            assert_eq!((plan.transform_len(), plan.len(), plan.is_cyclic()), (4 * m, m, true));
+            assert_eq!((plan.transform_len(), plan.len(), plan.is_cyclic()), (2 * m, m, true));
             for kind in 0..3 {
                 let a = operand(&mut rng, m, kind);
                 let mut store = vec![0u64; plan.spectrum_len()];
@@ -1420,7 +1424,7 @@ mod tests {
                 let (table_line, spectrum_line) = lines(len);
                 let tables = SpectrumPlan::table_len(len, terms).unwrap();
                 assert!(tables as u128 <= table_line && plan.spectrum_len() as u128 <= spectrum_line, "{len} {terms}");
-                assert!(plan.transform_len() >= 4 * (len + 1) && size_parts(plan.transform_len() / 4).is_some());
+                assert!(plan.transform_len() >= 2 * (len + 1) && size_parts(plan.transform_len() / 2).is_some());
                 assert_eq!((plan.len(), plan.is_empty(), plan.is_cyclic(), plan.terms()), (len, len == 0, false, terms));
             }
         }
@@ -1432,9 +1436,9 @@ mod tests {
         for n in [1, 15, 30, 100, 4095, 4096, 4097, 8000, 15_809] {
             let plan = SpectrumPlan::new(2 * n - 1, SpectrumPlan::term_weight(n, n), &t).unwrap();
             assert_eq!(plan.guaranteed(), Product::is_guaranteed(n, n), "{n}");
-            assert_eq!(plan.transform_len(), find_product_plan_for(2 * n, norm_product(n, n)).unwrap().0, "{n}");
+            assert_eq!(2 * plan.transform_len(), find_product_plan_for(2 * n, norm_product(n, n)).unwrap().0, "{n}");
             let product = Product::new(n, n, &t).unwrap();
-            assert!(plan.transform_len() <= product.digits(), "{n}");
+            assert!(plan.transform_len() <= product.transform_len(), "{n}");
             assert_eq!(product.guarantees(n, n), plan.guaranteed(), "{n}");
         }
         let past = SpectrumPlan::term_weight(15_810, 15_810);
@@ -1465,6 +1469,39 @@ mod tests {
 
     // Storage of any offset is used from its first 64-byte boundary; a lent plan never touches the
     // cache, and a cached one's spectrum fetches its tables once, in `forward`.
+    // `transform_len` counts complex points, as `Product::transform_len` does: a linear plan for
+    // `len_a + len_b - 1` limbs and one product's weight is on `Product::new(len_a, len_b)`'s size
+    // wherever `Product` takes the least size (squares, whose weight is exact, and lopsided pairs),
+    // and a cyclic plan is exactly `2 m` points.
+    #[test]
+    fn test_transform_len_counts_points_as_product_does() {
+        let t = Tuning::default();
+        let mut rng = StdRng::seed_from_u64(113);
+        let mut pairs: Vec<(usize, usize)> = (1..=64).flat_map(|a| (1..=a).map(move |b| (a, b))).collect();
+        pairs.extend([(100, 100), (1000, 7), (4095, 4095), (4096, 4096), (4097, 4097), (8000, 8000), (15_809, 15_809)]);
+        pairs.extend((0..60).map(|_| (rng.gen_range(1..20_000), rng.gen_range(1..2_000))));
+        let mut least = 0;
+        for (la, lb) in pairs {
+            let product = Product::new(la, lb, &t).unwrap();
+            let Ok(plan) = SpectrumPlan::new(la + lb - 1, SpectrumPlan::term_weight(la, lb), &t) else {
+                continue;
+            };
+            assert!(plan.transform_len() >= 2 * (la + lb) && 2 * plan.transform_len() == plan.digits, "{la} x {lb}");
+            let (digits, _) = find_product_plan_for(la + lb, norm_product(la, lb)).unwrap();
+            if product.transform_len() == digits / 2 {
+                assert_eq!(plan.transform_len(), product.transform_len(), "{la} x {lb}");
+                assert_eq!(plan.guaranteed(), product.guarantees(la, lb), "{la} x {lb}");
+                least += 1;
+            }
+        }
+        assert!(least > 1000, "{least}");
+        for m in [1, 2, 3, 5, 7, 9, 12, 15, 21, 25, 27, 45, 64, 90, 96, 1 << 10, 4096, 14_336] {
+            let plan = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
+            assert_eq!(plan.transform_len(), 2 * m, "{m}");
+            assert_eq!(2 * plan.transform_len() + ALIGN_WORDS, plan.spectrum_len(), "{m}");
+        }
+    }
+
     #[test]
     fn test_storage_alignment_and_table_fetches() {
         let t = Tuning::default();
@@ -1827,7 +1864,7 @@ mod tests {
             for m in if RELEASE { &[1, 2, 3, 5, 6, 9, 12, 32, 96][..] } else { &[1, 2, 3, 5, 6, 9, 12, 32][..] } {
                 let m = *m;
                 let plan = checked_plan(m, true, &if m < 32 { t } else { t.with_twist_run(16) });
-                let n = plan.transform_len();
+                let n = 2 * plan.transform_len();
                 let (a, b) = (operand(&mut rng, m, 3), operand(&mut rng, m, 3));
                 for (d, rho, sign) in (0..n as u64).flat_map(|d| (0..16).flat_map(move |rho| [(d, rho, Sign::Plus), (d, rho, Sign::Minus)])) {
                     if !rhos(&rho, sign) || m >= 32 && d % 16 != 0 && ![0, 9, 15].contains(&rho) {
@@ -1869,7 +1906,7 @@ mod tests {
             let terms = [(&a[..], &b[..], 0, Sign::Plus), (&a[..], &a[..], sq & !14, Sign::Plus), (&b[..], &a[..], ab, Sign::Minus)];
             let weight = 3 * SpectrumPlan::term_weight(len, len);
             let plan = if cyclic { SpectrumPlan::cyclic(len, weight, &t) } else { SpectrumPlan::new(len, weight, &t) }.unwrap();
-            let mut c = vec![0i128; if cyclic { plan.transform_len() } else { 4 * (len + 2) }];
+            let mut c = vec![0i128; if cyclic { 2 * plan.transform_len() } else { 4 * (len + 2) }];
             shifted_coefficients(&terms, &mut c, cyclic);
             fn sum<'a>(plan: &'a SpectrumPlan<'a>, store: &'a mut [u64], a: &[u64], b: &[u64], terms: &[(&[u64], &[u64], u64, Sign)]) -> Spectrum<'a> {
                 let mut parts = store.chunks_exact_mut(plan.spectrum_len());
@@ -2205,7 +2242,7 @@ mod tests {
                 .enumerate()
                 .map(|(j, (x, y, sh, sg))| (&x[..], if j % 4 == 1 { &x[..] } else { &y[..] }, *sh, *sg))
                 .collect();
-            let mut c = vec![0i128; if cyclic { plan.transform_len() } else { 4 * (len + 2) }];
+            let mut c = vec![0i128; if cyclic { 2 * plan.transform_len() } else { 4 * (len + 2) }];
             shifted_coefficients(&digits, &mut c, cyclic);
             let l = if cyclic { len } else { len + 1 };
             let (mut a, mut b) = (vec![0u64; l], vec![0u64; l]);
@@ -2337,7 +2374,7 @@ mod tests {
             assert_eq!(plan.as_ref().ok().map(SpectrumPlan::guaranteed), want, "middle product s = {s}: the plan");
             if let Ok(plan) = plan {
                 // `fft_mid_size(s)`: Product's size for `3 s` limbs or a guaranteed one within the lines.
-                assert!(plan.transform_len() >= 4 * (2 * s + 1), "s = {s}");
+                assert!(plan.transform_len() >= 2 * (2 * s + 1), "s = {s}");
             }
         }
         let mut m = 1;
@@ -2426,7 +2463,7 @@ mod tests {
                     } else {
                         checked_plan(len, cyclic, &t)
                     };
-                    let n = plan.transform_len();
+                    let n = 2 * plan.transform_len();
                     let mut c = if cyclic { vec![0i128; n] } else { window_coefficients(&terms, 0, n) };
                     if cyclic {
                         shifted_coefficients(&terms, &mut c, true);
@@ -2469,7 +2506,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(107);
         let n = 8192;
         let plan = SpectrumPlan::new(2 * n - 1, SpectrumPlan::term_weight(n, n), &t).unwrap();
-        let m = plan.transform_len() / 2;
+        let m = plan.transform_len();
         let a = random_limbs(&mut rng, n);
         let prod = Product::new(n, n, &t).unwrap();
         let mut square = vec![0u64; 2 * n];

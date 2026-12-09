@@ -224,7 +224,9 @@ a signed carry (`invert_carried`, for middle products and `B^m - 1` folds), or a
 `SpectrumPlan::new(len, terms)` plans results of `len` limbs on the least transform `Product`'s
 search considers for `len + 1` (`Product` itself may take a faster one);
 `cyclic(m, terms)` plans them modulo `B^m - 1` on exactly `4 m` digits (`cyclic_len` gives the
-sizes). A spectrum's degree is at most 2: an operand's transform multiplies once.
+sizes). `transform_len` counts complex points, as `Product`'s does: at least `2 (len + 1)` on a
+linear plan, exactly `2 m` on a cyclic one. A spectrum's degree is at most 2: an operand's
+transform multiplies once.
 
 `terms` is a weight budget: a product of `a`- and `b`-limb operands weighs
 `term_weight(a, b) = ceil(sqrt((4a + 3)(4b + 3)))`, and a shift of `16 j + rho` bits `2^rho` times
