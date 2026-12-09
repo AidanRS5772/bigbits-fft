@@ -140,6 +140,56 @@ fn bench_product(c: &mut Criterion) {
     group.finish();
 }
 
+// Lopsided products on cached plans (`Product::new`), which may run in chunks of the longer
+// operand where the target's cost table says that is faster; 1000 x 2000 and 3000 x 5000 are
+// controls no target chunks. `2048 x 16,384` is checked whole. `mul_alternating` runs `22 x 139`
+// then `40 x 300` (both chunked on the M1), so every call searches anew: against the two `mul`s'
+// sum it measures the search a shape change costs.
+fn bench_product_lopsided(c: &mut Criterion) {
+    let mut group = c.benchmark_group("product_lopsided");
+    let t = Tuning::default();
+    let shapes = [
+        (22usize, 139usize),
+        (40, 300),
+        (64, 512),
+        (100, 800),
+        (100, 10_000),
+        (256, 2048),
+        (256, 16_384),
+        (1000, 8000),
+        (1000, 15_000),
+        (2048, 16_384),
+        (1000, 2000),
+        (3000, 5000),
+    ];
+    for (la, lb) in shapes {
+        let (a, b_in) = (make_limbs(la, 3), make_limbs(lb, 4));
+        let prod = Product::new(la, lb, &t).unwrap();
+        let mut out = vec![0u64; la + lb];
+        let mut scr = vec![0u64; prod.scratch_len()];
+        group.bench_with_input(BenchmarkId::new("mul", format!("{la}x{lb}")), &(la, lb), |b, _| {
+            b.iter(|| {
+                prod.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut scr).unwrap();
+            });
+        });
+    }
+    let pairs: Vec<_> = [(22usize, 139usize), (40, 300)]
+        .iter()
+        .map(|&(la, lb)| (Product::new(la, lb, &t).unwrap(), make_limbs(la, 3), make_limbs(lb, 4)))
+        .collect();
+    let mut out = vec![0u64; 340];
+    let mut scr = vec![0u64; pairs.iter().map(|p| p.0.scratch_len()).max().unwrap()];
+    group.bench_function("mul_alternating/22x139+40x300", |b| {
+        b.iter(|| {
+            for (prod, a, b_in) in &pairs {
+                let n = a.len() + b_in.len();
+                prod.mul(black_box(a), black_box(b_in), black_box(&mut out[..n]), &mut scr).unwrap();
+            }
+        });
+    });
+    group.finish();
+}
+
 // Lent table builds (`new_in`): the one-time cost of the near-correctly-rounded twiddles.
 fn bench_product_tables(c: &mut Criterion) {
     let mut group = c.benchmark_group("product_tables");
@@ -316,6 +366,7 @@ criterion_group!(
     bench_complex_fft,
     bench_convolution,
     bench_product,
+    bench_product_lopsided,
     bench_product_tables,
     bench_spectrum,
     bench_limb,
