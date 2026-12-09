@@ -1483,9 +1483,10 @@ fn test_spectrum_expanded_operations_and_edge_cases() {
     assert_eq!(rep.reach(), usize::MAX);
 }
 
-// PERF-M8: every SIMD `Lanes::scale_and_accumulate_4` (NEON on AArch64; AVX2 with and without FMA on
-// x86-64 when the CPU has it) against an `i128` oracle: limbs, carry and `CHECK` distance, over
-// digits up to `|d| < 2^50` (the bound's limit), signed fractions, and exact ties (to even).
+// PERF-M8: every SIMD `Lanes::scale_and_accumulate_4` (NEON on AArch64; simd128 on wasm32; AVX2 with
+// and without FMA on x86-64 when the CPU has it) against an `i128` oracle: limbs, carry and `CHECK`
+// distance, over digits up to `|d| < 2^50` (the bound's limit), signed fractions, and exact ties (to
+// even).
 #[test]
 fn test_simd_scale_and_accumulate_matches_i128() {
     use crate::simd::Lanes;
@@ -1552,6 +1553,8 @@ fn test_simd_scale_and_accumulate_matches_i128() {
     }
     #[cfg(target_arch = "aarch64")]
     check::<crate::simd::Neon>("NEON");
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check::<crate::simd::Wasm>("simd128");
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         check::<crate::simd::Avx2NoFma>("AVX2 unfused");
@@ -1685,11 +1688,14 @@ fn test_neon_aos_kernels_match_generic_bit_for_bit() {
     // `pass_odd_fast` for radix 3, 5 and 7, `pass_9_fast`) against the generic SoA loops they
     // replace, through whole transforms: every output bit, forward (plain and zero-padded, with NaN
     // past the cutoff so a read of the padding shows) and backward. Small leaves and every fusable
-    // radix-9 pair put each kernel at small sizes; odd inner legs leave a scalar tail. On other
-    // backends both runs take the same path.
+    // radix-9 pair put each kernel at small sizes; odd inner legs leave a scalar tail. simd128's
+    // `leaf_16_fast` is held the same way (under WASI). On other backends both runs take the same
+    // path.
     #[cfg(target_arch = "aarch64")]
     let force = crate::simd::force_neon_generic;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let force = |_: bool| {};
     let mut sizes: Vec<usize> = (2..=13).map(|log| 1usize << log).collect();
     for odd in [3usize, 5, 7, 9, 15, 21, 25, 27, 45] {
@@ -1755,6 +1761,73 @@ fn test_neon_aos_kernels_match_generic_bit_for_bit() {
     cap_lanes(usize::MAX);
 }
 
+// simd128's `leaf_16_fast` against the generic `double_layer(q = 4)` + `narrow_radix4` on leaf inputs
+// of signed zeros, small integers and infinities, where a skipped multiply by an exact `1` twiddle
+// would show: every output bit (signed zeros included; NaN only where the generic one has NaN, whose
+// sign wasm leaves open). On other backends both runs take the same path.
+#[test]
+fn test_wasm_leaf_16_keeps_signed_zeros() {
+    use crate::transform::core_2;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let force = |_: bool| {};
+    let same = |a: &[Complex], b: &[Complex]| {
+        let eq = |x: f64, y: f64| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan());
+        a.iter().zip(b).all(|(x, y)| eq(x.re, y.re) && eq(x.im, y.im))
+    };
+    let mut rng = StdRng::seed_from_u64(9650);
+    let t = Tuning::default();
+    for n in [16usize, 64, 256] {
+        let tw = dyn_fft_table(n);
+        for case in 0..200 {
+            let part = |rng: &mut StdRng| match rng.gen_range(0..if case < 150 { 6 } else { 7 }) {
+                0 | 1 => 0.0,
+                2 | 3 => -0.0,
+                4 => 1.0,
+                5 => -1.0,
+                _ => f64::INFINITY,
+            };
+            let x: Vec<Complex> = (0..n).map(|_| Complex::new(part(&mut rng), part(&mut rng))).collect();
+            for &(cap, name) in &crate::simd::backends() {
+                cap_lanes(cap);
+                let run = |generic: bool| {
+                    force(generic);
+                    let (mut fwd, mut bwd) = (x.clone(), x.clone());
+                    core_2::<FftForward>(&mut fwd, tw.top_rad2(), tw.core_even(), &t, false);
+                    core_2::<FftBackward>(&mut bwd, tw.top_rad2(), tw.core_even(), &t, false);
+                    force(false);
+                    (fwd, bwd)
+                };
+                let ((fast_f, fast_b), (gen_f, gen_b)) = (run(false), run(true));
+                assert!(same(&fast_f, &gen_f), "{name}: forward n {n}, case {case}");
+                assert!(same(&fast_b, &gen_b), "{name}: backward n {n}, case {case}");
+            }
+        }
+    }
+    cap_lanes(usize::MAX);
+}
+
+// simd128's `leaf_16_fast` multiplies by compile-time roots in place of `double_layer(q = 4)`'s
+// `core_even` rows: they must be the same bits (signed zeros too) in every table, lent or cached, for
+// any even core it is cut from.
+#[test]
+fn test_wasm_leaf16_roots_match_table() {
+    use crate::simd::WASM_LEAF16_ROOTS;
+    let bits = |z: &Complex| (z.re.to_bits(), z.im.to_bits());
+    for log in (4..=16).step_by(2) {
+        let n = 1usize << log;
+        let mut buf = vec![Complex::ZERO; crate::size::fft_table_points(n)];
+        let lent = SliceFftTwiddles::build(n, &mut buf);
+        let cached = dyn_fft_table(n);
+        for (table, kind) in [(lent.core_even(), "lent"), (cached.core_even(), "cached")] {
+            for (t, root) in WASM_LEAF16_ROOTS.iter().enumerate() {
+                assert_eq!(bits(&table[t]), bits(root), "{kind} table of {n} points, row {}, column {}", t / 4 + 1, t % 4);
+            }
+        }
+    }
+}
+
 #[test]
 fn test_neon_recombine_matches_generic_bit_for_bit() {
     use crate::product::{recombine, recombine_acc};
@@ -1765,7 +1838,9 @@ fn test_neon_recombine_matches_generic_bit_for_bit() {
     // (signed zeros, subnormals, wide exponents) at every packed size up to `2^12` (`2^9` in debug).
     #[cfg(target_arch = "aarch64")]
     let force = crate::simd::force_neon_generic;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let force = |_: bool| {};
     for m in test_sizes(if cfg!(debug_assertions) { 1 << 9 } else { 1 << 12 }, 1) {
         let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
@@ -1803,7 +1878,9 @@ fn test_neon_pointwise_matches_generic_bit_for_bit() {
     // loop, through whole cyclic convolutions (odd lengths leave a scalar tail): every output bit.
     #[cfg(target_arch = "aarch64")]
     let force = crate::simd::force_neon_generic;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let force = |_: bool| {};
     let t = Tuning::default();
     for n in [2usize, 3, 4, 5, 6, 9, 12, 15, 16, 20, 45, 64, 96, 1024, 1536] {

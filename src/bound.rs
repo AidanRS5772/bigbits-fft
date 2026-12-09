@@ -41,8 +41,11 @@
 //! `FCMLA` #90 then #0, `x ± i y` as a lane-wise FMA by `(∓1, ±1)` (exact product, one rounding
 //! like the add it replaces), and `±(s y)` as `swap(y) * (∓s, ±s)` (one rounding, equal to
 //! `-fl(s y)` in round-to-nearest) (`test_quad_fast_kernels_match_generic_bit_for_bit`,
-//! `test_neon_aos_kernels_match_generic_bit_for_bit`, `test_neon_recombine_matches_generic_bit_for_bit`),
-//! so the constants below cover them unchanged:
+//! `test_neon_aos_kernels_match_generic_bit_for_bit`, `test_neon_recombine_matches_generic_bit_for_bit`).
+//! simd128's `leaf_16_fast` (no FMA) runs the unfused generic graph bit for bit the same way, `cmul` /
+//! `cmul_conj` as `fl(z (wr, wr)) + fl(swap(z) (∓wi, ±wi))` and `x ∓ i d` as `x + (swap(d) ^ sign)`
+//! (`test_neon_aos_kernels_match_generic_bit_for_bit` under WASI). So the constants below cover them
+//! unchanged:
 //! - `pass_3/5/7` & `pass_odd_fast`: `bfly3/5/7_core` + twiddles (AVX2: `avx2_cmul_aos` fused `cmul`;
 //!   NEON: the generic graph);
 //! - `pass_9` (odd parts 9, 27, 45; generic, or NEON `pass_9_fast`, on backends whose `pass_3` runs
