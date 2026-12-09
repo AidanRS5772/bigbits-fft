@@ -900,7 +900,7 @@ w<sub>n</sub><sup>d&middot;k</sup> = w<sub>run</sub><sup>d&middot;rev_r(l)</sup>
               </p>
               <ul class="arch-list">
                 <li>TOP_RADIX8 = true (NEON, AVX-512): 32 vector registers hold 8 points + 7 twiddles without spilling</li>
-                <li>Avx2::pass_4_fast: AoS interleaved radix-4 using vfmaddsub/vfmsubadd + load-port vmovddup (zero cache-line splits)</li>
+                <li>quad_fast: radix-4 butterflies row to row; Avx2: AoS interleaved using vfmaddsub/vfmsubadd + load-port vmovddup (zero cache-line splits); Neon (with the compile-time fcma feature): FMUL by element + FCMLA</li>
                 <li>narrow_radix4 (NEON, Wasm, AVX2): zero-multiply interleaved 4-point butterfly using sign-bit XOR</li>
               </ul>
             </div>

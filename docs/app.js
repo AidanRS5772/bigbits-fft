@@ -1156,7 +1156,7 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
           q /= 4;
         }
         if (pass4Count > 0) {
-          const fastNote = arch === ARCH_PROPS.avx2 ? " [pass_4_fast AoS]" : "";
+          const fastNote = arch === ARCH_PROPS.avx2 ? " [quad_fast AoS]" : arch === ARCH_PROPS.neon ? " [quad_fast FCMLA]" : "";
           pills.push({ cls: "rad4", text: `pass_4 × ${pass4Count}${fastNote}${dfNote}` });
         }
         const narrowLabel =
@@ -1660,7 +1660,7 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
       loadNote: "Single hardware deinterleaving instruction vld2q_f64 / vst2q_f64 gives natural order [0, 1].",
       revNote: "load_complex_rev loads z[0] and z[-1] via vld1q_f64 then transposes with vtrn1q_f64 / vtrn2q_f64.",
       splitNote: "H=1 uses vtrn1q_f64 / vtrn2q_f64 (self-inverse). Narrow H=2 uses dedicated zero-mul narrow_radix4.",
-      fastHooks: "TOP_RADIX8 = true (32 vector regs) · narrow_radix4 = true · pass_4_fast = false",
+      fastHooks: "TOP_RADIX8 = true (32 vector regs) · narrow_radix4 = true · quad_fast = true (FMUL by element + FCMLA; needs the compile-time fcma feature) · SWEEP_16 = false",
       dispatch: "Compile-time Vector = Neon on target_arch = aarch64",
     },
     avx2: {
@@ -1673,7 +1673,7 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
       loadNote: "In-lane _mm256_unpacklo_pd / unpackhi_pd puts 4 Complex points into [0, 2, 1, 3] order with ZERO cross-lane permutes in wide passes!",
       revNote: "load_complex_rev loads [p-2, p-6], unpacks in-lane, then swaps 128-bit halves with permute2f128(0x01) -> exact [0, 2, 1, 3] mirror order!",
       splitNote: "Under [0, 2, 1, 3], H=2 is in-lane unpacklo/hi and H=1 is permute2f128 (both self-inverse). narrow_radix4 handles 8 Complex/iter.",
-      fastHooks: "TOP_RADIX8 = false (16 YMM regs) · pass_4_fast = true (AoS vfmaddsub + load-port vmovddup) · narrow_radix4 = true",
+      fastHooks: "TOP_RADIX8 = false (16 YMM regs) · quad_fast = true (AoS vfmaddsub + load-port vmovddup) · narrow_radix4 = true · SWEEP_16 = false",
       dispatch: "Compile-time if +avx2,+fma, else core-only CPUID + XCR0 runtime dispatch",
     },
     avx512: {
@@ -1699,7 +1699,7 @@ plan.<span class="fn">invert_i64</span>(sum, &amp;<span class="kw">mut</span> ou
       loadNote: "Loads two v128 vectors and deinterleaves via i64x2_shuffle::<0, 2> and <1, 3> into natural order [0, 1].",
       revNote: "load_complex_rev loads v128 at p and p-1 and applies the same <0, 2> / <1, 3> shuffles.",
       splitNote: "H=1 uses i64x2_shuffle::<0, 2> / <1, 3>; custom narrow_radix4 computes 4-point zero-mul butterfly via v128_xor.",
-      fastHooks: "TOP_RADIX8 = false · narrow_radix4 = true · pass_4_fast = false",
+      fastHooks: "TOP_RADIX8 = false · narrow_radix4 = true · quad_fast = false · SWEEP_16 = false",
       dispatch: "Compile-time Vector = Wasm when target_arch = wasm32 & target_feature = simd128",
     },
     scalar: {

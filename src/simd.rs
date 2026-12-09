@@ -766,10 +766,24 @@ pub(crate) trait Lanes: Copy {
     unsafe fn single_layer_fast<const ZP: bool>(_x: *mut Complex, _h: usize, _tw: *const Complex, _inv: bool) -> bool {
         false
     }
+    // `transform::quad_run`'s butterflies (`src`, `dst`, twiddle rows `w`, `len` a multiple of 4).
     #[inline(always)]
-    unsafe fn pass_4_fast<const ZP: bool>(_x: *mut Complex, _q: usize, _core_even: *const Complex, _inv: bool) -> bool {
+    unsafe fn quad_fast<const ZP: bool>(
+        _src: [*const Complex; 4],
+        _dst: [*mut Complex; 4],
+        _w: [*const Complex; 3],
+        _len: usize,
+        _inv: bool,
+    ) -> bool {
         false
     }
+    // Fuse radix-4 level pairs above the leaves into radix-16 sweeps (`transform::pass_16`). The
+    // butterflies are `quad_run`'s either way, so the output is the same bits; only speed differs.
+    // Off on every backend: on the M1 (NEON) the sweeps measured 1-10% slower than the separate
+    // passes from `2^16` to `2^20` points, as a pass above a 4,096-point leaf costs only about 1.4x
+    // one in L1d there and a sweep's 16 rows, a power-of-two stride apart, share one set of the
+    // 8-way L1d, so its writes miss again. Unmeasured on x86-64 (its L2-bound passes cost more).
+    const SWEEP_16: bool = false;
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn pass_odd_fast<const R: usize, const ZP: bool>(
@@ -1371,6 +1385,63 @@ impl Lanes for Neon {
         }
         true
     }
+    // `quad_run`'s butterflies with one complex `(re, im)` per register (plain `LD1`/`ST1` instead of
+    // de-interleaving `LD2`/`ST2`), bit-identical to the generic loop: `neon_cmul` rounds the same
+    // products and fuses the same sums as `cmul`/`cmul_conj`, and `x ∓ i d` is `fma(x, swap(d), ±1)`,
+    // exact like the add it replaces (`leaf_16_fast`).
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    unsafe fn quad_fast<const ZP: bool>(
+        src: [*const Complex; 4],
+        dst: [*mut Complex; 4],
+        w: [*const Complex; 3],
+        len: usize,
+        inv: bool,
+    ) -> bool {
+        use core::arch::aarch64::*;
+        debug_assert!(!ZP || !inv);
+        let rot = vld1q_f64(if !inv { NEON_ROT_FWD.as_ptr() } else { NEON_ROT_INV.as_ptr() });
+        let (s, d, w) = (src.map(|p| p as *const f64), dst.map(|p| p as *mut f64), w.map(|p| p as *const f64));
+        let step = |o: usize| {
+            let ld = |p: *const f64| vld1q_f64(p.add(o));
+            let (w1, w2, w3) = (ld(w[0]), ld(w[1]), ld(w[2]));
+            let (y0, y1, y2, y3) = if !inv {
+                let (x0, x1) = (ld(s[0]), ld(s[1]));
+                let ((t0, t2), (t1, e)) = if ZP {
+                    ((x0, x0), (x1, x1))
+                } else {
+                    let (x2, x3) = (ld(s[2]), ld(s[3]));
+                    ((vaddq_f64(x0, x2), vsubq_f64(x0, x2)), (vaddq_f64(x1, x3), vsubq_f64(x1, x3)))
+                };
+                let es = vextq_f64::<1>(e, e);
+                (
+                    vaddq_f64(t0, t1),
+                    neon_cmul::<false>(vsubq_f64(t0, t1), w2),
+                    neon_cmul::<false>(vfmaq_f64(t2, es, rot), w1),
+                    neon_cmul::<false>(vfmsq_f64(t2, es, rot), w3),
+                )
+            } else {
+                let x0 = ld(s[0]);
+                let a1 = neon_cmul::<true>(ld(s[1]), w2);
+                let a2 = neon_cmul::<true>(ld(s[2]), w1);
+                let a3 = neon_cmul::<true>(ld(s[3]), w3);
+                let (t0, t1) = (vaddq_f64(x0, a1), vsubq_f64(x0, a1));
+                let (t2, e) = (vaddq_f64(a2, a3), vsubq_f64(a2, a3));
+                let es = vextq_f64::<1>(e, e);
+                (vaddq_f64(t0, t2), vfmaq_f64(t1, es, rot), vsubq_f64(t0, t2), vfmsq_f64(t1, es, rot))
+            };
+            vst1q_f64(d[0].add(o), y0);
+            vst1q_f64(d[1].add(o), y1);
+            vst1q_f64(d[2].add(o), y2);
+            vst1q_f64(d[3].add(o), y3);
+        };
+        let mut o = 0;
+        while o < 2 * len {
+            step(o);
+            o += 2;
+        }
+        true
+    }
     // Fused radix-16 leaf: `pass_4(q=4)` + 4-point butterflies over each 16-point block, one complex
     // `(re, im)` per register. Same op graph as `double_layer(q=4)` + `narrow_radix4` up to product
     // fusion (`bound.rs` models a FMA as a rounded product then a rounded sum): `bfly4_core` adds,
@@ -1485,6 +1556,33 @@ impl Lanes for Neon {
             p = p.add(32);
         }
         true
+    }
+}
+
+// One complex `z = (zr, zi)` times a twiddle `w = (wr, wi)` per register, rounded as `cmul`
+// (forward: `fl(zr wr) - zi wi`, `fl(zr wi) + zi wr`) or `cmul_conj` (`INV`: `fl(zr wr) + zi wi`,
+// `fl(zi wr) - zr wi`), each `±` one fused multiply-add: `FMUL` by element rounds the two first
+// products, then `FCMLA` (#90 forward, #270 backward) adds the two others, fused.
+#[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
+#[inline(always)]
+unsafe fn neon_cmul<const INV: bool>(
+    z: core::arch::aarch64::float64x2_t,
+    w: core::arch::aarch64::float64x2_t,
+) -> core::arch::aarch64::float64x2_t {
+    use core::arch::aarch64::vmulq_laneq_f64;
+    use core::arch::asm;
+    if !INV {
+        // `p = (wr zr, wi zr)`; `#90`: `p.re += zi (-wi)`, `p.im += zi wr`.
+        let mut p = vmulq_laneq_f64::<0>(w, z);
+        asm!("fcmla {p:v}.2d, {z:v}.2d, {w:v}.2d, #90", p = inout(vreg) p, z = in(vreg) z, w = in(vreg) w,
+             options(pure, nomem, nostack, preserves_flags));
+        p
+    } else {
+        // `p = (zr wr, zi wr)`; `#270`: `p.re += wi zi`, `p.im += wi (-zr)`.
+        let mut p = vmulq_laneq_f64::<0>(z, w);
+        asm!("fcmla {p:v}.2d, {w:v}.2d, {z:v}.2d, #270", p = inout(vreg) p, z = in(vreg) z, w = in(vreg) w,
+             options(pure, nomem, nostack, preserves_flags));
+        p
     }
 }
 
@@ -2190,25 +2288,32 @@ impl_avx2_lanes!(Avx2, {
         }
         true
     }
-    // Interleaved AoS radix-4 pass (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
+    // Interleaved AoS radix-4 butterflies (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
     #[inline(always)]
-    unsafe fn pass_4_fast<const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex, inv: bool) -> bool {
+    unsafe fn quad_fast<const ZP: bool>(
+        src: [*const Complex; 4],
+        dst: [*mut Complex; 4],
+        w: [*const Complex; 3],
+        len: usize,
+        inv: bool,
+    ) -> bool {
         use core::arch::x86_64::*;
-        debug_assert!(q >= 4 && q.is_multiple_of(4) && (!ZP || !inv));
+        debug_assert!(len >= 4 && len.is_multiple_of(4) && (!ZP || !inv));
 
         #[inline(always)]
         unsafe fn step<const SAFE: bool, const ZP: bool>(
+            (s0, s1, s2, s3): (*const f64, *const f64, *const f64, *const f64),
             (p0, p1, p2, p3): (*mut f64, *mut f64, *mut f64, *mut f64),
             (w1, w2, w3): (*const f64, *const f64, *const f64),
             sign: __m256d,
             inv: bool,
         ) {
             if !inv {
-                let (x0, x1) = (_mm256_loadu_pd(p0), _mm256_loadu_pd(p1));
+                let (x0, x1) = (_mm256_loadu_pd(s0), _mm256_loadu_pd(s1));
                 let ((t0, t2), (t1, d)) = if ZP {
                     ((x0, x0), (x1, x1))
                 } else {
-                    let (x2, x3) = (_mm256_loadu_pd(p2), _mm256_loadu_pd(p3));
+                    let (x2, x3) = (_mm256_loadu_pd(s2), _mm256_loadu_pd(s3));
                     ((_mm256_add_pd(x0, x2), _mm256_sub_pd(x0, x2)), (_mm256_add_pd(x1, x3), _mm256_sub_pd(x1, x3)))
                 };
                 let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
@@ -2217,10 +2322,10 @@ impl_avx2_lanes!(Avx2, {
                 _mm256_storeu_pd(p2, avx2_cmul_aos::<SAFE>(_mm256_add_pd(t2, t3), w1, false));
                 _mm256_storeu_pd(p3, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(t2, t3), w3, false));
             } else {
-                let x0 = _mm256_loadu_pd(p0);
-                let a1 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p1), w2, true);
-                let a2 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p2), w1, true);
-                let a3 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(p3), w3, true);
+                let x0 = _mm256_loadu_pd(s0);
+                let a1 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(s1), w2, true);
+                let a2 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(s2), w1, true);
+                let a3 = avx2_cmul_aos::<SAFE>(_mm256_loadu_pd(s3), w3, true);
                 let (t0, t1) = (_mm256_add_pd(x0, a1), _mm256_sub_pd(x0, a1));
                 let (t2, d) = (_mm256_add_pd(a2, a3), _mm256_sub_pd(a2, a3));
                 let t3 = _mm256_xor_pd(_mm256_permute_pd::<0x5>(d), sign);
@@ -2232,27 +2337,21 @@ impl_avx2_lanes!(Avx2, {
         }
 
         let sign = avx2_i_sign(inv);
-        let stride = 2 * q;
-        let w1_base = core_even.add(q - 4) as *const f64;
-        let (w2_base, w3_base) = (w1_base.add(stride), w1_base.add(2 * stride));
-        let p0_base = x as *mut f64;
-        let (p1_base, p2_base, p3_base) = (p0_base.add(stride), p0_base.add(2 * stride), p0_base.add(3 * stride));
+        let (s, p, w) = (src.map(|p| p as *const f64), dst.map(|p| p as *mut f64), w.map(|p| p as *const f64));
+        let at = |off: usize| {
+            (
+                (s[0].add(off), s[1].add(off), s[2].add(off), s[3].add(off)),
+                (p[0].add(off), p[1].add(off), p[2].add(off), p[3].add(off)),
+                (w[0].add(off), w[1].add(off), w[2].add(off)),
+            )
+        };
         let mut off = 0;
         // Two pairs (64 B) per iter: first uses load-port vmovddup; second uses 32 B load (zero splits/OOB).
-        while off < stride {
-            step::<false, ZP>(
-                (p0_base.add(off), p1_base.add(off), p2_base.add(off), p3_base.add(off)),
-                (w1_base.add(off), w2_base.add(off), w3_base.add(off)),
-                sign,
-                inv,
-            );
-            let off2 = off + 4;
-            step::<true, ZP>(
-                (p0_base.add(off2), p1_base.add(off2), p2_base.add(off2), p3_base.add(off2)),
-                (w1_base.add(off2), w2_base.add(off2), w3_base.add(off2)),
-                sign,
-                inv,
-            );
+        while off < 2 * len {
+            let (s, p, w) = at(off);
+            step::<false, ZP>(s, p, w, sign, inv);
+            let (s, p, w) = at(off + 4);
+            step::<true, ZP>(s, p, w, sign, inv);
             off += 8;
         }
         true

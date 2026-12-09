@@ -478,33 +478,145 @@ fn bfly4<V: Lanes, D: FftDir>(xs: Quad<V>, (w1, w2, w3): ((V, V), (V, V), (V, V)
     }
 }
 
-// 3-multiply radix-4 pass over four quarters of `q` points (`q >= V::N`).
+// The twiddle rows `(w1, w2, w3)` of the radix-4 pass of quarter `q` in the `core_even` table.
 #[inline(always)]
-unsafe fn pass_4<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex) {
-    debug_assert!(q >= V::N && q.is_multiple_of(V::N) && (!ZP || !D::INV));
-    if V::pass_4_fast::<ZP>(x, q, core_even, D::INV) {
+unsafe fn quad_tw(core_even: *const Complex, q: usize) -> [*const Complex; 3] {
+    let w1 = core_even.add(q - 4);
+    [w1, w1.add(q), w1.add(2 * q)]
+}
+
+// `len` radix-4 butterflies (`len >= V::N`, a multiple of `V::N`; of 4 with a `quad_fast` kernel):
+// butterfly `j` reads `src[k][j]`, multiplies by `w[0..3][j]` and writes `dst[k][j]`; each `dst[k]`
+// is either `src[k]` (in place) or disjoint from every `src`. `ZP`: `src[2]`, `src[3]` are zero and
+// unread. `pass_4` runs one in place; `pass_16` runs them through its buffer, on the same values.
+#[inline(always)]
+unsafe fn quad_run<V: Lanes, D: FftDir, const ZP: bool>(
+    src: [*const Complex; 4],
+    dst: [*mut Complex; 4],
+    w: [*const Complex; 3],
+    len: usize,
+) {
+    debug_assert!(len >= V::N && len.is_multiple_of(V::N) && (!ZP || !D::INV));
+    if V::quad_fast::<ZP>(src, dst, w, len, D::INV) {
         return;
     }
-    let w1_ptr = core_even.add(q - 4);
-    let (w2_ptr, w3_ptr) = (w1_ptr.add(q), w1_ptr.add(2 * q));
-    let (p0, p1, p2, p3) = (x, x.add(q), x.add(2 * q), x.add(3 * q));
+    quad_generic::<V, D, ZP>(src, dst, w, len);
+}
+
+// `quad_run`'s portable loop (`load_complex` lanes): the op graph `bound.rs` charges.
+#[inline(always)]
+unsafe fn quad_generic<V: Lanes, D: FftDir, const ZP: bool>(
+    src: [*const Complex; 4],
+    dst: [*mut Complex; 4],
+    w: [*const Complex; 3],
+    len: usize,
+) {
     let mut j = 0;
-    while j < q {
-        let x0 = V::load_complex(p0.add(j));
-        let x1 = V::load_complex(p1.add(j));
-        let ws = (V::load_complex(w1_ptr.add(j)), V::load_complex(w2_ptr.add(j)), V::load_complex(w3_ptr.add(j)));
+    while j < len {
+        let x0 = V::load_complex(src[0].add(j));
+        let x1 = V::load_complex(src[1].add(j));
+        let ws = (V::load_complex(w[0].add(j)), V::load_complex(w[1].add(j)), V::load_complex(w[2].add(j)));
         let (y0, y1, y2, y3) = if ZP {
             let t3 = (x1.1, x1.0.vneg());
             (cadd(x0, x1), cmul(csub(x0, x1), ws.1), cmul(cadd(x0, t3), ws.0), cmul(csub(x0, t3), ws.2))
         } else {
-            let xs = (x0, x1, V::load_complex(p2.add(j)), V::load_complex(p3.add(j)));
+            let xs = (x0, x1, V::load_complex(src[2].add(j)), V::load_complex(src[3].add(j)));
             bfly4::<V, D>(xs, ws)
         };
-        V::store_complex(p0.add(j), y0.0, y0.1);
-        V::store_complex(p1.add(j), y1.0, y1.1);
-        V::store_complex(p2.add(j), y2.0, y2.1);
-        V::store_complex(p3.add(j), y3.0, y3.1);
+        V::store_complex(dst[0].add(j), y0.0, y0.1);
+        V::store_complex(dst[1].add(j), y1.0, y1.1);
+        V::store_complex(dst[2].add(j), y2.0, y2.1);
+        V::store_complex(dst[3].add(j), y3.0, y3.1);
         j += V::N;
+    }
+}
+
+// 3-multiply radix-4 pass over four quarters of `q` points (`q >= V::N`).
+#[inline(always)]
+unsafe fn pass_4<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, q: usize, core_even: *const Complex) {
+    debug_assert!(q >= V::N && q.is_multiple_of(V::N) && (!ZP || !D::INV));
+    let p = [x, x.add(q), x.add(2 * q), x.add(3 * q)];
+    quad_run::<V, D, ZP>(p.map(|p| p as *const Complex), p, quad_tw(core_even, q), q);
+}
+
+// Columns per chunk of `pass_16`: its buffer holds `16 * SWEEP_COLS` points (16 KiB).
+const SWEEP_COLS: usize = 64;
+
+// `pass_16`'s chunk buffer, on a 64-byte boundary.
+#[repr(C, align(64))]
+struct SweepBuf([Complex; 16 * SWEEP_COLS]);
+
+// Two radix-4 levels fused into one radix-16 sweep over `16 q` points (`q >= 16`, a power of two):
+// forward, the pass of quarter `4 q` then the four passes of quarter `q` under it; backward, the
+// reverse. It runs `SWEEP_COLS` columns at a time: the first level's butterflies read the chunk's
+// 16 strided rows and write `buf`, the second's read `buf` and write the rows back, so a point
+// crosses the cache hierarchy once per two levels. Every butterfly is a `quad_run` on the same
+// values with the same twiddle entries as in `pass_4(4 q)` + `4 x pass_4(q)`; only the order of
+// independent butterflies differs, so the output is bit-identical and `bound.rs` charges the sweep
+// as the two passes (`test_pass_16_matches_pass_4_bit_for_bit`). `ZP` (forward only): the top half
+// `x[8 q..16 q]` is zero and unread, as in `pass_4::<ZP>`. Run only where `Lanes::SWEEP_16`.
+#[inline(always)]
+unsafe fn pass_16<V: Lanes, D: FftDir, const ZP: bool>(
+    x: *mut Complex,
+    q: usize,
+    core_even: *const Complex,
+    buf: *mut Complex,
+) {
+    debug_assert!(q.is_power_of_two() && q >= 16 && q >= V::N && (!ZP || !D::INV));
+    let big = 4 * q;
+    let cols = if q < SWEEP_COLS { q } else { SWEEP_COLS };
+    let (w_big, w_small) = (quad_tw(core_even, big), quad_tw(core_even, q));
+    let mut j0 = 0;
+    while j0 < q {
+        // Chunk row `r`: `x[r q + j0..]` in memory, `buf[r cols..]` in the buffer. The level of
+        // quarter `4 q` butterflies rows `a, a + 4, a + 8, a + 12` at twiddle `a q + j0`; the level
+        // of quarter `q` in block `b`, rows `4 b..4 b + 4` at twiddle `j0`.
+        let (rows, chunk) = (x.add(j0), w_big.map(|w| w.add(j0)));
+        if !D::INV {
+            for a in 0..4 {
+                let w = chunk.map(|w| w.add(a * q));
+                sweep_quad::<V, D, ZP>(rows, buf, [a, a + 4, a + 8, a + 12], q, cols, w, true);
+            }
+            for b in 0..4 {
+                let w = w_small.map(|w| w.add(j0));
+                sweep_quad::<V, D, false>(rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, w, false);
+            }
+        } else {
+            for b in 0..4 {
+                let w = w_small.map(|w| w.add(j0));
+                sweep_quad::<V, D, false>(rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, w, true);
+            }
+            for a in 0..4 {
+                let w = chunk.map(|w| w.add(a * q));
+                sweep_quad::<V, D, false>(rows, buf, [a, a + 4, a + 8, a + 12], q, cols, w, false);
+            }
+        }
+        j0 += cols;
+    }
+}
+
+// One butterfly level of a `pass_16` chunk on rows `r` (row `r[k]` at `rows + r[k] q` in memory
+// and at `buf + r[k] cols` in the buffer), twiddles `w`: memory to buffer (`to_buf`, reading only
+// rows `r[0..2]` under `ZP`) or buffer to memory. A function and not a closure: a closure does not
+// inherit the `#[target_feature]` of the `by_arch!` wrapper it is inlined into, so generic x86-64
+// builds would compile the AVX2 kernel inside it as out-of-line intrinsic calls.
+#[inline(always)]
+unsafe fn sweep_quad<V: Lanes, D: FftDir, const ZP: bool>(
+    rows: *mut Complex,
+    buf: *mut Complex,
+    r: [usize; 4],
+    q: usize,
+    cols: usize,
+    w: [*const Complex; 3],
+    to_buf: bool,
+) {
+    let mem = [rows.add(r[0] * q), rows.add(r[1] * q), rows.add(r[2] * q), rows.add(r[3] * q)];
+    let tmp = [buf.add(r[0] * cols), buf.add(r[1] * cols), buf.add(r[2] * cols), buf.add(r[3] * cols)];
+    if to_buf {
+        quad_run::<V, D, ZP>(mem.map(|p| p as *const Complex), tmp, w, cols);
+    } else {
+        debug_assert!(!ZP);
+        quad_run::<V, D, false>(tmp.map(|p| p as *const Complex), mem, w, cols);
     }
 }
 
@@ -797,36 +909,129 @@ unsafe fn core_even_block<V: Lanes, D: FftDir, const TOP_DONE: bool>(
     }
     let leaf_len = 1usize << leaf_log;
     let levels = (log - leaf_log) / 2;
+    let start = TOP_DONE as u32;
+    // Levels `start..levels` above the leaves; with `sweep_16`, pairs `(l, l + 1)` from `start` run
+    // as one `pass_16` (level `l` its head) and an odd count leaves the bottom level (the smallest
+    // blocks) to a `pass_4`.
+    let fused = sweep_16::<V>() && levels - start >= 2;
+    let paired = if fused { (levels - start) & !1 } else { 0 };
+    let mut buf = core::mem::MaybeUninit::<SweepBuf>::uninit();
+    let buf = buf.as_mut_ptr() as *mut Complex;
     let mut at = 0;
     while at < n {
         if !D::INV {
-            let mut level = TOP_DONE as u32;
+            let mut level = start;
             while level < levels {
                 let len = n >> (2 * level);
+                let head = level - start < paired;
                 if at & (len - 1) == 0 {
-                    if zp && at == 0 && level == 0 {
-                        pass_4::<V, D, true>(x, len / 4, core_even);
-                    } else {
-                        pass_4::<V, D, false>(x.add(at), len / 4, core_even);
+                    let first = zp && at == 0 && level == 0;
+                    match (head, first) {
+                        (true, true) => pass_16::<V, D, true>(x, len / 16, core_even, buf),
+                        (true, false) => pass_16::<V, D, false>(x.add(at), len / 16, core_even, buf),
+                        (false, true) => pass_4::<V, D, true>(x, len / 4, core_even),
+                        (false, false) => pass_4::<V, D, false>(x.add(at), len / 4, core_even),
                     }
                 }
-                level += 1;
+                level += if head { 2 } else { 1 };
             }
         }
         leaf_even::<V, D, false>(x.add(at), leaf_len, core_even);
         at += leaf_len;
         if D::INV {
             let mut level = levels;
-            while level > TOP_DONE as u32 {
+            while level > start {
                 level -= 1;
+                // `level` ends a pair: its head `level - 1` runs both.
+                let tail = level - start < paired;
+                if tail {
+                    level -= 1;
+                }
                 let len = n >> (2 * level);
                 if at & (len - 1) == 0 {
-                    pass_4::<V, D, false>(x.add(at - len), len / 4, core_even);
+                    if tail {
+                        pass_16::<V, D, false>(x.add(at - len), len / 16, core_even, buf);
+                    } else {
+                        pass_4::<V, D, false>(x.add(at - len), len / 4, core_even);
+                    }
                 }
             }
         }
     }
 }
+
+// Whether `core_even_block` fuses radix-4 level pairs into `pass_16` sweeps on this backend
+// (`Lanes::SWEEP_16`; tests may force either path on every backend with `force_sweep_16`).
+#[inline(always)]
+fn sweep_16<V: Lanes>() -> bool {
+    #[cfg(all(test, feature = "std"))]
+    if let Some(force) = SWEEP_16_FORCE.with(|f| f.get()) {
+        return force;
+    }
+    V::SWEEP_16
+}
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static SWEEP_16_FORCE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
+}
+
+// Test-only: force `pass_16` sweeps on (`Some(true)`) or off on this thread; `None` restores the
+// backend's `Lanes::SWEEP_16`.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn force_sweep_16(force: Option<bool>) {
+    SWEEP_16_FORCE.with(|f| f.set(force));
+}
+
+// Test-only: `len` butterflies of `rows` (four rows of `len` points) by `tw` (three rows), through
+// `quad_run` (`fast`: the backend's `quad_fast` where it has one) or `quad_generic`, in place or
+// into a fresh buffer. Returns the four output rows.
+#[cfg(all(test, feature = "std"))]
+#[inline(always)]
+unsafe fn quad_kernel_on<V: Lanes, D: FftDir>(
+    rows: &[Complex],
+    tw: &[Complex],
+    len: usize,
+    zp: bool,
+    in_place: bool,
+    fast: bool,
+) -> std::vec::Vec<Complex> {
+    assert!(rows.len() == 4 * len && tw.len() == 3 * len);
+    let mut data = rows.to_vec();
+    let mut out = std::vec![Complex::new(f64::NAN, f64::NAN); 4 * len];
+    let (sp, dp) = if in_place {
+        let p = data.as_mut_ptr();
+        (p as *const Complex, p)
+    } else {
+        (data.as_ptr(), out.as_mut_ptr())
+    };
+    let src = [sp, sp.add(len), sp.add(2 * len), sp.add(3 * len)];
+    let dst = [dp, dp.add(len), dp.add(2 * len), dp.add(3 * len)];
+    let w = [tw.as_ptr(), tw.as_ptr().add(len), tw.as_ptr().add(2 * len)];
+    match (fast, zp) {
+        (true, true) => quad_run::<V, D, true>(src, dst, w, len),
+        (true, false) => quad_run::<V, D, false>(src, dst, w, len),
+        (false, true) => quad_generic::<V, D, true>(src, dst, w, len),
+        (false, false) => quad_generic::<V, D, false>(src, dst, w, len),
+    }
+    if in_place {
+        data
+    } else {
+        out
+    }
+}
+
+by_arch!(
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn quad_kernel<D: FftDir>(
+        rows: &[Complex],
+        tw: &[Complex],
+        len: usize,
+        zp: bool,
+        in_place: bool,
+        fast: bool,
+    ) -> std::vec::Vec<Complex> => quad_kernel_on
+);
 
 #[inline(always)]
 unsafe fn core_block<V: Lanes, D: FftDir>(
