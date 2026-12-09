@@ -646,28 +646,33 @@ unsafe fn top_pass_8<V: Lanes, D: FftDir, const ZP: bool>(
     while j < q {
         let p = |k: usize| x.add(k * q + j);
         let mut lo = (V::load_complex(p(0)), V::load_complex(p(1)), V::load_complex(p(2)), V::load_complex(p(3)));
-        let r = |k: usize| V::load_complex(top_rad2.add(k * q + j));
+        let (r0, r1, r2, r3) = (
+            V::load_complex(top_rad2.add(j)),
+            V::load_complex(top_rad2.add(q + j)),
+            V::load_complex(top_rad2.add(2 * q + j)),
+            V::load_complex(top_rad2.add(3 * q + j)),
+        );
         let ws = (V::load_complex(w1_ptr.add(j)), V::load_complex(w2_ptr.add(j)), V::load_complex(w3_ptr.add(j)));
         let hi = if ZP {
-            let hi = (cmul(lo.0, r(0)), cmul(lo.1, r(1)), cmul(lo.2, r(2)), cmul(lo.3, r(3)));
+            let hi = (cmul(lo.0, r0), cmul(lo.1, r1), cmul(lo.2, r2), cmul(lo.3, r3));
             lo = bfly4::<V, D>(lo, ws);
             bfly4::<V, D>(hi, ws)
         } else {
             let mut hi = (V::load_complex(p(4)), V::load_complex(p(5)), V::load_complex(p(6)), V::load_complex(p(7)));
             if !D::INV {
-                (lo.0, hi.0) = dif2(lo.0, hi.0, r(0));
-                (lo.1, hi.1) = dif2(lo.1, hi.1, r(1));
-                (lo.2, hi.2) = dif2(lo.2, hi.2, r(2));
-                (lo.3, hi.3) = dif2(lo.3, hi.3, r(3));
+                (lo.0, hi.0) = dif2(lo.0, hi.0, r0);
+                (lo.1, hi.1) = dif2(lo.1, hi.1, r1);
+                (lo.2, hi.2) = dif2(lo.2, hi.2, r2);
+                (lo.3, hi.3) = dif2(lo.3, hi.3, r3);
                 lo = bfly4::<V, D>(lo, ws);
                 hi = bfly4::<V, D>(hi, ws);
             } else {
                 lo = bfly4::<V, D>(lo, ws);
                 hi = bfly4::<V, D>(hi, ws);
-                (lo.0, hi.0) = dit2(lo.0, hi.0, r(0));
-                (lo.1, hi.1) = dit2(lo.1, hi.1, r(1));
-                (lo.2, hi.2) = dit2(lo.2, hi.2, r(2));
-                (lo.3, hi.3) = dit2(lo.3, hi.3, r(3));
+                (lo.0, hi.0) = dit2(lo.0, hi.0, r0);
+                (lo.1, hi.1) = dit2(lo.1, hi.1, r1);
+                (lo.2, hi.2) = dit2(lo.2, hi.2, r2);
+                (lo.3, hi.3) = dit2(lo.3, hi.3, r3);
             }
             hi
         };
@@ -1179,10 +1184,9 @@ unsafe fn odd_bfly<V: Lanes, D: FftDir, const R: usize, const ZP: bool>(
     tw: *const Complex,
     stride: usize,
 ) {
-    let w = |k: usize| V::load_complex(tw.add((k - 1) * stride));
     match R {
         3 => {
-            let (w1, w2) = (w(1), w(2));
+            let (w1, w2) = (odd_tw::<V>(tw, stride, 1), odd_tw::<V>(tw, stride, 2));
             let ts = if ZP {
                 (x[1], x[1])
             } else {
@@ -1201,7 +1205,12 @@ unsafe fn odd_bfly<V: Lanes, D: FftDir, const R: usize, const ZP: bool>(
             (x[0], x[1], x[2]) = (y0, y1, y2);
         }
         5 => {
-            let (w1, w2, w3, w4) = (w(1), w(2), w(3), w(4));
+            let (w1, w2, w3, w4) = (
+                odd_tw::<V>(tw, stride, 1),
+                odd_tw::<V>(tw, stride, 2),
+                odd_tw::<V>(tw, stride, 3),
+                odd_tw::<V>(tw, stride, 4),
+            );
             let ts = if ZP {
                 (x[1], x[2], x[1], x[2])
             } else {
@@ -1225,6 +1234,13 @@ unsafe fn odd_bfly<V: Lanes, D: FftDir, const R: usize, const ZP: bool>(
         }
         _ => unreachable!(),
     }
+}
+
+// Twiddle `w^k` of an `odd_bfly` (`k >= 1`, `stride` apart from `w^1` at `tw`). A function and not
+// a closure: a closure does not inherit the `#[target_feature]` of a `by_arch!` wrapper.
+#[inline(always)]
+unsafe fn odd_tw<V: Lanes>(tw: *const Complex, stride: usize, k: usize) -> (V, V) {
+    V::load_complex(tw.add((k - 1) * stride))
 }
 
 // Load the `R` legs (`leg` apart) of a radix-`R` butterfly at `p`; `ZP` leaves the zero upper legs unread.

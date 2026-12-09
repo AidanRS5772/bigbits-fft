@@ -642,7 +642,9 @@ pub(crate) const MAX_LANES: usize = 8;
 // Prefetch `ptr` into L1 (`prfm` on AArch64, `prefetcht0` on x86-64, no-op elsewhere).
 #[inline(always)]
 pub(crate) fn ahead<T>(ptr: *const T) {
-    // SAFETY: a prefetch faults on no address and writes nothing.
+    // SAFETY: a prefetch faults on no address and writes nothing (no register, no flag: so
+    // `preserves_flags` holds, `NZCV` and `FPSR` alike). Do not copy these options to asm that
+    // writes `FPSR` (any float instruction, e.g. `FCMLA`): see the note above `neon_cmul`.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly))
@@ -1429,7 +1431,7 @@ impl Lanes for Neon {
             dmax: &mut float64x2_t,
         ) -> (uint64x2_t, uint64x2_t) {
             let x = [vld1q_f64(p), vld1q_f64(p.add(2)), vld1q_f64(p.add(4)), vld1q_f64(p.add(6))];
-            let v = [0, 1, 2, 3].map(|i| vfmaq_f64(magic, x[i], inv));
+            let v = [vfmaq_f64(magic, x[0], inv), vfmaq_f64(magic, x[1], inv), vfmaq_f64(magic, x[2], inv), vfmaq_f64(magic, x[3], inv)];
             if CHECK {
                 for i in 0..4 {
                     let d = vabsq_f64(vsubq_f64(vmulq_f64(x[i], inv), vsubq_f64(v[i], magic)));
@@ -1438,11 +1440,19 @@ impl Lanes for Neon {
             }
             // `u_k = d_k + 2^51` (`d_k` the signed digit); lanes: limb `k`, limb `k + 1`.
             let mask52 = vdupq_n_u64((1u64 << 52) - 1);
-            let r = v.map(|v| vandq_u64(vreinterpretq_u64_f64(v), mask52));
+            let r = [
+                vandq_u64(vreinterpretq_u64_f64(v[0]), mask52),
+                vandq_u64(vreinterpretq_u64_f64(v[1]), mask52),
+                vandq_u64(vreinterpretq_u64_f64(v[2]), mask52),
+                vandq_u64(vreinterpretq_u64_f64(v[3]), mask52),
+            ];
             let (u0, u1) = (vtrn1q_u64(r[0], r[2]), vtrn2q_u64(r[0], r[2]));
             let (u2, u3) = (vtrn1q_u64(r[1], r[3]), vtrn2q_u64(r[1], r[3]));
             // The bias of the packed `u_k` is `2^51 + ((1 << 3) + (1 << 19) + (1 << 35)) 2^64`.
-            let low16 = |u: uint64x2_t| vshlq_n_u64::<16>(vandq_u64(u, vdupq_n_u64(0xFFFF)));
+            #[inline(always)]
+            unsafe fn low16(u: uint64x2_t) -> uint64x2_t {
+                vshlq_n_u64::<16>(vandq_u64(u, vdupq_n_u64(0xFFFF)))
+            }
             let a = vaddq_u64(u0, low16(u1));
             let b = vsubq_u64(vaddq_u64(vsraq_n_u64::<16>(u2, u1), low16(u3)), vdupq_n_u64(1 << 19));
             let b2 = vsraq_n_u64::<32>(b, a);
@@ -1489,15 +1499,18 @@ impl Lanes for Neon {
         debug_assert!(!ZP || !inv);
         let rot = vld1q_f64(if !inv { NEON_ROT_FWD.as_ptr() } else { NEON_ROT_INV.as_ptr() });
         let (s, d, w) = (src.map(|p| p as *const f64), dst.map(|p| p as *mut f64), w.map(|p| p as *const f64));
-        let step = |o: usize| {
-            let ld = |p: *const f64| vld1q_f64(p.add(o));
-            let (w1, w2, w3) = (ld(w[0]), ld(w[1]), ld(w[2]));
+        // The loop body is written out, not a closure, to keep CLAUDE.md's `by_arch!` rule
+        // literal on every backend. AArch64's `by_arch!` has no `#[target_feature]` wrapper, so a
+        // closure here had no x86-style hazard (likewise `low16`, `leaf_16_fast`'s loads).
+        let mut o = 0;
+        while o < 2 * len {
+            let (w1, w2, w3) = (vld1q_f64(w[0].add(o)), vld1q_f64(w[1].add(o)), vld1q_f64(w[2].add(o)));
             let (y0, y1, y2, y3) = if !inv {
-                let (x0, x1) = (ld(s[0]), ld(s[1]));
+                let (x0, x1) = (vld1q_f64(s[0].add(o)), vld1q_f64(s[1].add(o)));
                 let ((t0, t2), (t1, e)) = if ZP {
                     ((x0, x0), (x1, x1))
                 } else {
-                    let (x2, x3) = (ld(s[2]), ld(s[3]));
+                    let (x2, x3) = (vld1q_f64(s[2].add(o)), vld1q_f64(s[3].add(o)));
                     ((vaddq_f64(x0, x2), vsubq_f64(x0, x2)), (vaddq_f64(x1, x3), vsubq_f64(x1, x3)))
                 };
                 let es = vextq_f64::<1>(e, e);
@@ -1508,10 +1521,10 @@ impl Lanes for Neon {
                     neon_cmul::<false>(vfmsq_f64(t2, es, rot), w3),
                 )
             } else {
-                let x0 = ld(s[0]);
-                let a1 = neon_cmul::<true>(ld(s[1]), w2);
-                let a2 = neon_cmul::<true>(ld(s[2]), w1);
-                let a3 = neon_cmul::<true>(ld(s[3]), w3);
+                let x0 = vld1q_f64(s[0].add(o));
+                let a1 = neon_cmul::<true>(vld1q_f64(s[1].add(o)), w2);
+                let a2 = neon_cmul::<true>(vld1q_f64(s[2].add(o)), w1);
+                let a3 = neon_cmul::<true>(vld1q_f64(s[3].add(o)), w3);
                 let (t0, t1) = (vaddq_f64(x0, a1), vsubq_f64(x0, a1));
                 let (t2, e) = (vaddq_f64(a2, a3), vsubq_f64(a2, a3));
                 let es = vextq_f64::<1>(e, e);
@@ -1521,10 +1534,6 @@ impl Lanes for Neon {
             vst1q_f64(d[1].add(o), y1);
             vst1q_f64(d[2].add(o), y2);
             vst1q_f64(d[3].add(o), y3);
-        };
-        let mut o = 0;
-        while o < 2 * len {
-            step(o);
             o += 2;
         }
         true
@@ -1772,11 +1781,10 @@ impl Lanes for Neon {
         let mut p = x as *mut f64;
         let end = p.add(2 * n);
         while p < end {
-            let ld = |k: usize| vld1q_f64(p.add(2 * k));
             let mut v = [vdupq_n_f64(0.0); 16];
             let mut k = 0;
             while k < 16 {
-                v[k] = ld(k);
+                v[k] = vld1q_f64(p.add(2 * k));
                 k += 1;
             }
             if !inv {
@@ -1835,6 +1843,15 @@ impl Lanes for Neon {
 // (forward: `fl(zr wr) - zi wi`, `fl(zr wi) + zi wr`) or `cmul_conj` (`INV`: `fl(zr wr) + zi wi`,
 // `fl(zi wr) - zr wi`), each `±` one fused multiply-add: `FMUL` by element rounds the two first
 // products, then `FCMLA` (#90 forward, #270 backward) adds the two others, fused.
+//
+// The `FCMLA` blocks (here and `neon_cmadd`) declare `pure, nomem, nostack` but not
+// `preserves_flags`: an `FCMLA` sets `FPSR`'s cumulative exception bits (`IXC` on nearly every
+// call), and on AArch64 `preserves_flags` promises `FPSR` is restored as well as `NZCV`. Without
+// it the compiler treats both as clobbered. `pure, nomem` still hold: the result depends only on
+// the register inputs (default rounding mode, as every Rust float op assumes), no memory is read
+// or written, and a sticky `FPSR` bit is not a side effect Rust observes (Rust assumes the default
+// floating-point environment and never reads the exception flags); `nostack`: no stack use. Rule
+// for every asm block in this crate: one that writes `FPSR` must not claim `preserves_flags`.
 #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
 #[inline(always)]
 unsafe fn neon_cmul<const INV: bool>(
@@ -1847,13 +1864,13 @@ unsafe fn neon_cmul<const INV: bool>(
         // `p = (wr zr, wi zr)`; `#90`: `p.re += zi (-wi)`, `p.im += zi wr`.
         let mut p = vmulq_laneq_f64::<0>(w, z);
         asm!("fcmla {p:v}.2d, {z:v}.2d, {w:v}.2d, #90", p = inout(vreg) p, z = in(vreg) z, w = in(vreg) w,
-             options(pure, nomem, nostack, preserves_flags));
+             options(pure, nomem, nostack));
         p
     } else {
         // `p = (zr wr, zi wr)`; `#270`: `p.re += wi zi`, `p.im += wi (-zr)`.
         let mut p = vmulq_laneq_f64::<0>(z, w);
         asm!("fcmla {p:v}.2d, {w:v}.2d, {z:v}.2d, #270", p = inout(vreg) p, z = in(vreg) z, w = in(vreg) w,
-             options(pure, nomem, nostack, preserves_flags));
+             options(pure, nomem, nostack));
         p
     }
 }
@@ -2022,7 +2039,7 @@ unsafe fn neon_top8_inv(p: *mut f64, r: *const f64, w: *const f64, s: usize) {
 }
 
 // `cmadd(c, a, b)`: `fma(ar, br, fl(cr - ai bi))`, `fma(ar, bi, fl(ci + ai br))`, as `FCMLA` #90
-// then #0.
+// then #0. Options as `neon_cmul`'s (no `preserves_flags`: `FCMLA` writes `FPSR`).
 #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
 #[inline(always)]
 unsafe fn neon_cmadd(c: F64x2, a: F64x2, b: F64x2) -> F64x2 {
@@ -2031,7 +2048,7 @@ unsafe fn neon_cmadd(c: F64x2, a: F64x2, b: F64x2) -> F64x2 {
         "fcmla {d:v}.2d, {a:v}.2d, {b:v}.2d, #90",
         "fcmla {d:v}.2d, {a:v}.2d, {b:v}.2d, #0",
         d = inout(vreg) d, a = in(vreg) a, b = in(vreg) b,
-        options(pure, nomem, nostack, preserves_flags)
+        options(pure, nomem, nostack)
     );
     d
 }
@@ -2872,8 +2889,12 @@ macro_rules! impl_avx2_lanes {
                     let (x0, x1, x2, x3) = (Self::load(p), Self::load(p.add(4)), Self::load(p.add(8)), Self::load(p.add(12)));
                     let (v0, v1, v2, v3) = (x0.fmadd(inv, magic), x1.fmadd(inv, magic), x2.fmadd(inv, magic), x3.fmadd(inv, magic));
                     if CHECK {
-                        let d = |x: Self, v: Self| _mm256_andnot_pd(sign, x.vmul(inv).vsub(v.vsub(magic)).0);
-                        dmax = _mm256_max_pd(_mm256_max_pd(dmax, _mm256_max_pd(d(x0, v0), d(x1, v1))), _mm256_max_pd(d(x2, v2), d(x3, v3)));
+                        // `|x inv - (v - magic)|` per lane, written out: no closure on a `by_arch!` path.
+                        let d0 = _mm256_andnot_pd(sign, x0.vmul(inv).vsub(v0.vsub(magic)).0);
+                        let d1 = _mm256_andnot_pd(sign, x1.vmul(inv).vsub(v1.vsub(magic)).0);
+                        let d2 = _mm256_andnot_pd(sign, x2.vmul(inv).vsub(v2.vsub(magic)).0);
+                        let d3 = _mm256_andnot_pd(sign, x3.vmul(inv).vsub(v3.vsub(magic)).0);
+                        dmax = _mm256_max_pd(_mm256_max_pd(dmax, _mm256_max_pd(d0, d1)), _mm256_max_pd(d2, d3));
                     }
                     let r0 = _mm256_and_si256(_mm256_castpd_si256(v0.0), mask52);
                     let r1 = _mm256_and_si256(_mm256_castpd_si256(v1.0), mask52);
