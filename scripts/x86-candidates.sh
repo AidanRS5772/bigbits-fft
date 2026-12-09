@@ -10,7 +10,8 @@
 #    x86/aos-recombine (against x86/aos) and x86/sweep16-skew (against x86/sweep16 and 18b572f).
 #    A REGRESSION (exit 2) is recorded and the run goes on; a correctness failure (exit 1; x86-gate.sh
 #    still finishes its A/B) skips the candidate's remaining comparisons;
-# 2. the debb278 recheck: scripts/ab-bench.sh 2cf0beb debb278 'product_limbs|product_tables';
+# 2. the debb278 recheck: scripts/ab-bench.sh 34de8c6 debb278 'product_limbs|product_tables' (its
+#    parent, so PERF-M3's 34de8c6 is not counted with it);
 # 3. scripts/x86-cost.sh, native and then --generic, at analysis-fixes (18b572f): the
 #    AVX2_FMA_COST table lands in target/x86-cost-table.rs (native) and
 #    target/x86-cost-table-generic.rs, with `cost_sweep compare` of the two.
@@ -112,10 +113,10 @@ job_def() {
             ;;
         debb278)
             J_KIND=ab
-            J_BASE=x86/debb-base J_BASE_SHA=2cf0beb32bdbe428f077658e5d4f13290c17a9a7
+            J_BASE=x86/debb-base J_BASE_SHA=34de8c64d78741494d17a35623a9eebc030e3326
             J_REF=x86/debb J_SHA=debb278c9be90eb9cd0eb298f47a5c1425cb684c J_IDS=15
             J_FILTER='product_limbs|product_tables'
-            J_EXPECT='Recheck of debb278 (AVX2 product carry chain fed from stores, not lane extracts) against its parent line 2cf0beb: A/B only.'
+            J_EXPECT='Recheck of debb278 (AVX2 product carry chain fed from stores, not lane extracts) against its parent 34de8c6 (PERF-M3, not included): A/B only. Keep debb278 if neutral or better; if it regresses, revert its AVX2 scale_and_accumulate_4 hunk.'
             ;;
         cost)
             J_KIND=cost
@@ -127,7 +128,7 @@ job_def() {
     esac
 }
 
-usage() { sed -n '2,43p' "$0" >&2; exit "${1:-64}"; }
+usage() { sed -n '2,44p' "$0" >&2; exit "${1:-64}"; }
 
 QUICK=0
 DRY=0
@@ -472,9 +473,9 @@ run_cost() {
     local job=$1 dir wt rc mode start args st=ok summary=""
     dir=$(new_job_dir "$job")
     start=$(date +%s)
-    wt=$(ensure_worktree "$J_SHA")
-    if [ ! -x "$wt/scripts/x86-cost.sh" ]; then
-        put "$dir" status "error (no scripts/x86-cost.sh at ${J_SHA:0:12})"
+    wt=$(ensure_worktree "$J_SHA") || wt=""
+    if [ -z "$wt" ] || [ ! -x "$wt/scripts/x86-cost.sh" ]; then
+        put "$dir" status "error (no worktree with scripts/x86-cost.sh at ${J_SHA:0:12})"
         ANY_FAIL=1
         return 0
     fi
