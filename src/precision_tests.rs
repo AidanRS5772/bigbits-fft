@@ -4,7 +4,8 @@
 //! boundary.
 
 use crate::bound::{
-    core_constant, error_bound, max_checked_norm_product, max_norm_product, norm_product, operand_bound,
+    core_constant, error_bound, error_k, find_product_plan, find_product_plan_for, max_checked_norm_product,
+    max_norm_product, norm_product, norm_within, operand_bound, product_cost, COST_MARGIN_PCT, EXACT_NORM_LIMIT,
     transform_rhos, BETA, BETA_W, CMADD_ACC, CMADD_TERM, CSQR_GAMMA, GAMMA, MAX_CHECKED_SQUARE_LIMBS,
     MAX_SQUARE_LIMBS, MU, MUL_SHIFT_ACC_TERM, MUL_SHIFT_FRESH, PLAIN_MUL_GEN_ACC, PLAIN_MUL_GEN_FRESH,
     PLAIN_SQR_GEN_ACC, PLAIN_SQR_GEN_FRESH, SHIFT_ACC_TERM, SHIFT_FRESH, SQR_SHIFT_ACC_TERM, SQR_SHIFT_FRESH,
@@ -15,8 +16,8 @@ use crate::dev::{fft_natural_order, fft_transform_order, product_raw, transform}
 use crate::product::{digit_norm_sq, recombine};
 use crate::simd::{backends, cadd, cap_lanes, csub, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
 use crate::size::{
-    fft_table_points, find_product_digits, next_part_size, product_scratch_words, product_table_words, FFT_ODD_PARTS,
-    PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
+    fft_table_points, find_product_digits, next_part_size, product_scratch_words, product_table_words, size_parts,
+    FFT_ODD_PARTS, PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
 use crate::spectrum::{twist_factors_for_test, RunTwists};
 use crate::tests::{boundary, conv_by, schoolbook, test_sizes};
@@ -1103,6 +1104,44 @@ fn find_product_digits_within(len_a: usize, len_b: usize, checked: bool) -> Opti
         .min()
 }
 
+// Whether this target's `PRODUCT_COST` is measured (`bound.rs`, "Product plan cost"): elsewhere
+// every plan is the least size.
+const COST_TARGET: bool = cfg!(all(target_arch = "aarch64", target_feature = "fcma"));
+
+// The least size of `(len_a, len_b)`'s tier: the plan `Product` made before the cost table, and
+// still makes off `COST_TARGET`.
+fn least_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
+    find_product_plan_for(len_a.checked_add(len_b)?, norm_product(len_a, len_b))
+}
+
+// The plan `Product` makes for `(len_a, len_b)`, re-derived from the rule: the least size of the
+// pair's tier, or where `product_cost` knows it, the cheapest size within the lines of the same
+// tier (one that guarantees the pair; for a checked pair, one whose `K` is no larger) that costs
+// under `100 - COST_MARGIN_PCT` percent of it.
+fn expected_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
+    let least = least_plan(len_a, len_b)?;
+    let (limbs, p) = (len_a + len_b, norm_product(len_a, len_b));
+    let cost = |d: usize| {
+        let (part, twos) = size_parts(d / 4).unwrap();
+        product_cost(part, twos as u32)
+    };
+    let k_sq = |d: usize| (error_k(d / 2) as u128).pow(2);
+    let guaranteed = p <= max_norm_product(least.0);
+    let table_cap = PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128;
+    let scratch_cap = PRODUCT_SCRATCH_LINE.0 as u128 * limbs as u128 + PRODUCT_SCRATCH_LINE.1 as u128;
+    let fastest = FFT_ODD_PARTS
+        .iter()
+        .filter_map(|&odd| next_part_size(limbs, odd)?.0.checked_mul(4))
+        .filter(|&d| {
+            product_table_words(d).is_some_and(|w| w as u128 <= table_cap)
+                && product_scratch_words(d).is_some_and(|s| s as u128 <= scratch_cap)
+        })
+        .filter(|&d| if guaranteed { p <= max_norm_product(d) } else { k_sq(d) <= least.1 })
+        .filter(|&d| cost(d) > 0 && cost(least.0) > 0 && 100 * cost(d) < (100 - COST_MARGIN_PCT) * cost(least.0))
+        .min_by_key(|&d| (cost(d), d));
+    Some(fastest.map_or(least, |d| (d, k_sq(d))))
+}
+
 fn max_lb(ok: impl Fn(usize) -> bool) -> usize {
     let mut lb = 1;
     while ok(2 * lb) {
@@ -1227,7 +1266,8 @@ fn test_plans_stop_at_the_proven_boundary() {
     let max = MAX_CHECKED_SQUARE_LIMBS;
     for l in MAX_SQUARE_LIMBS + 1..=if RELEASE { max } else { MAX_SQUARE_LIMBS + 64 } {
         assert_eq!(find_product_digits_within(l, l, false), None, "square of {l} guaranteed");
-        assert_eq!(Some(Product::new(l, l, &t).unwrap().digits()), find_product_digits_within(l, l, true), "square of {l}");
+        assert_eq!(least_plan(l, l).map(|p| p.0), find_product_digits_within(l, l, true), "square of {l}");
+        assert_eq!(Some(Product::new(l, l, &t).unwrap().digits()), expected_plan(l, l).map(|p| p.0), "square of {l}");
     }
     assert!(Product::new(max, max, &t).is_ok());
     let mut tables = vec![0u64; Product::table_len(max, max, &t).unwrap()];
@@ -1241,11 +1281,19 @@ fn test_plans_stop_at_the_proven_boundary() {
     let plan = Product::new(max, max, &t).unwrap();
     assert_eq!(plan.digits(), 131_072);
     assert!(plan.takes(max, max) && plan.takes(1, 32_767) && !plan.takes(max + 1, max + 1) && !plan.takes(16_384, 16_384));
-    let plan = Product::new(3823, 3823, &t).unwrap();
-    assert_eq!(plan.digits(), 30_720);
+    // The least size guaranteeing a square of 3823 limbs is 30,720 digits (`15 * 2^9` limbs), of
+    // 3824 limbs 32,768; the plan may take a faster size of the tier (`COST_TARGET`).
+    assert_eq!(least_plan(3823, 3823).map(|p| p.0), Some(30_720));
     assert!(norm_product(3823, 3823) <= max_norm_product(30_720) && norm_product(3824, 3824) > max_norm_product(30_720));
-    assert!(plan.takes(3840, 3840) && plan.takes(1, 7679) && !plan.takes(3840, 3841) && !plan.takes(1, 7680));
-    assert_eq!(Product::new(3824, 3824, &t).unwrap().digits(), 32_768);
+    assert_eq!(least_plan(3824, 3824).map(|p| p.0), Some(32_768));
+    for n in [3823, 3824] {
+        let plan = Product::new(n, n, &t).unwrap();
+        assert!(Some(plan.digits()) == expected_plan(n, n).map(|p| p.0) && plan.guarantees(n, n));
+        assert!(COST_TARGET || plan.digits() == least_plan(n, n).unwrap().0, "{n}");
+        // It takes every pair its transform holds up to a square's norm, and no longer pair.
+        let half = plan.digits() / 8;
+        assert!(plan.takes(half, half) && plan.takes(1, 2 * half - 1) && !plan.takes(half, half + 1) && !plan.takes(1, 2 * half));
+    }
 
     let reach = |la, lb| find_product_digits_within(la, lb, false).is_some();
     assert!(max_lb(|lb| reach(64, lb)) > 150_000 && reach(1000, 15_000) && reach(100, 120_000));
@@ -1258,22 +1306,107 @@ fn test_plans_stop_at_the_proven_boundary() {
         let least = find_product_digits(4 * (la + lb)).unwrap();
         let p = norm_product(la, lb);
         let guaranteed = find_product_digits_within(la, lb, false);
+        // The least size of the pair's tier, as the plan search made it before the cost table.
+        let tier_least = least_plan(la, lb).map(|p| p.0);
         match Product::new(la, lb, &t) {
-            Ok(plan) if p <= max_norm_product(least) => assert_eq!(plan.digits(), least),
-            Ok(plan) if guaranteed.is_some() => {
-                assert!(Some(plan.digits()) == guaranteed && plan.digits() > least && p <= max_norm_product(plan.digits()))
+            Ok(_) if p <= max_norm_product(least) => assert_eq!(tier_least, Some(least)),
+            Ok(_) if guaranteed.is_some() => {
+                let d = tier_least.unwrap();
+                assert!(Some(d) == guaranteed && d > least && p <= max_norm_product(d))
             }
-            Ok(plan) => {
-                assert!(plan.digits() >= least && p <= max_checked_norm_product(plan.digits()));
-                assert!(plan.digits() == least || p > max_checked_norm_product(least));
+            Ok(_) => {
+                let d = tier_least.unwrap();
+                assert!(d >= least && p <= max_checked_norm_product(d));
+                assert!(d == least || p > max_checked_norm_product(least));
             }
             Err(e) => assert!(e == FftError::Imprecise { len_a: la, len_b: lb } && p > max_checked_norm_product(least)),
         }
+        let plan = Product::new(la, lb, &t).ok().map(|plan| plan.digits());
+        assert_eq!(plan, expected_plan(la, lb).map(|p| p.0), "{la} x {lb}");
+        assert!(plan.is_none() || Product::is_guaranteed(la, lb) == (p <= max_norm_product(plan.unwrap())));
     }
     let e = FftError::Imprecise { len_a: 15_810, len_b: 15_810 };
     assert!(e.to_string().contains("15810") && e.to_string().contains("NTT"));
     let e = FftError::Unproven { len_a: 9000, len_b: 8000 };
     assert!(e.to_string().contains("9000") && e.to_string().contains("8000") && e.to_string().contains("NTT"));
+}
+
+// PERF2-L2: the cost table moves a plan only to a size of its pair's own tier within the public
+// lines, so every answer on lengths (`is_guaranteed`, `is_checked`, `Imprecise`, `TooLarge`) is the
+// least size's, as before the table; `Product::new`, `new_in` and `table_len` plan the same size;
+// and off `COST_TARGET` every plan is the least. Dense: every pair to 400 limbs (120 in debug),
+// near-squares and skewed pairs to 20,000, lopsided pairs to `2^23`.
+#[test]
+fn test_cost_plans_keep_every_public_answer() {
+    let t = Tuning::default();
+    let n = if RELEASE { 400 } else { 120 };
+    let mut pairs: Vec<(usize, usize)> = (1..=n).flat_map(|la| (la..=n).map(move |lb| (la, lb))).collect();
+    for la in 1..=if RELEASE { 20_000 } else { 2_000 } {
+        pairs.extend([(la, la), (la, la + 1), (la, 2 * la + 1), (la, 7 * la + 3)]);
+    }
+    for la in [1, 2, 3, 5, 16, 64, 100, 333, 1000, 4096, 15_000] {
+        let mut lb = 1usize;
+        while lb < 1 << 23 {
+            pairs.push((la, lb));
+            lb += 1 + lb / if RELEASE { 256 } else { 32 };
+        }
+    }
+    let huge = usize::MAX / 8;
+    pairs.extend([(0, 5), (7, 0), (15_810, 15_810), (1, huge), (huge, huge), (1, usize::MAX - 1), (usize::MAX, 2)]);
+    let (mut moved, mut lent_checked) = (0, 0);
+    let mut tables = Vec::new();
+    for (i, &(la, lb)) in pairs.iter().enumerate() {
+        let what = format!("{la} x {lb}");
+        let p = norm_product(la, lb);
+        let tier = |found: Option<(usize, u128)>| found.map(|(_, k_sq)| norm_within(p, k_sq, EXACT_NORM_LIMIT));
+        if la == 0 || lb == 0 {
+            assert!(Product::is_guaranteed(la, lb) && Product::new(la, lb, &t).unwrap().transform_len() == 0);
+            continue;
+        }
+        let (least, plan) = (least_plan(la, lb), find_product_plan(la, lb));
+        assert_eq!(plan, expected_plan(la, lb), "{what}");
+        assert_eq!(tier(plan), tier(least), "{what}");
+        let want = (tier(least) == Some(true), tier(least) == Some(false));
+        assert_eq!((Product::is_guaranteed(la, lb), Product::is_checked(la, lb)), want, "{what}");
+        let (Some(plan), Some(least)) = (plan, least) else {
+            // Refused: `TooLarge` when no transform holds the limbs, else `Imprecise`, as before.
+            let fits = la.checked_add(lb).and_then(|l| l.checked_mul(4)).and_then(find_product_digits).is_some();
+            let want = if fits {
+                FftError::Imprecise { len_a: la, len_b: lb }
+            } else {
+                FftError::TooLarge { coefficients: (la - 1).saturating_add(lb) }
+            };
+            assert_eq!(Product::new(la, lb, &t).unwrap_err(), want, "{what}");
+            assert_eq!(Product::table_len(la, lb, &t).unwrap_err(), want, "{what}");
+            continue;
+        };
+        let limbs = (la + lb) as u128;
+        assert!(plan.0 >= least.0 && (tier(Some(least)) == Some(true) || plan.1 <= least.1), "{what}");
+        assert!(COST_TARGET || plan == least, "{what}");
+        let words = product_table_words(plan.0).unwrap() as u128;
+        let scratch = product_scratch_words(plan.0).unwrap() as u128;
+        assert!(words <= PRODUCT_TABLE_LINE.0 as u128 * limbs + PRODUCT_TABLE_LINE.1 as u128, "{what}");
+        assert!(scratch <= PRODUCT_SCRATCH_LINE.0 as u128 * limbs + PRODUCT_SCRATCH_LINE.1 as u128, "{what}");
+        let cached = Product::new(la, lb, &t).unwrap();
+        assert_eq!(cached.transform_len(), plan.0 / 2, "{what}");
+        assert_eq!(Product::table_len(la, lb, &t).unwrap(), words as usize, "{what}");
+        assert!(cached.takes(la, lb) && cached.guarantees(la, lb) == want.0, "{what}");
+        if i % 61 == 0 && la + lb <= 40_000 {
+            tables.resize(words as usize, 0);
+            let lent = Product::new_in(la, lb, &mut tables, &t).unwrap();
+            assert_eq!((lent.transform_len(), lent.scratch_len()), (cached.transform_len(), cached.scratch_len()), "{what}");
+            lent_checked += 1;
+        }
+        moved += usize::from(plan != least);
+    }
+    assert!(lent_checked > 100 && (moved > 0) == COST_TARGET, "{moved} moved");
+    // The moves the M1's table makes at these lengths (both `mul` and `sqr` measured 4-42% faster).
+    if COST_TARGET {
+        for (la, lb, least, fast) in [(7, 8, 15, 16), (30, 30, 60, 64), (50, 50, 100, 120), (90, 90, 180, 192), (3456, 3456, 6912, 7168)] {
+            assert_eq!(least_plan(la, lb).unwrap().0, 4 * least, "{la} x {lb}");
+            assert_eq!(Product::new(la, lb, &t).unwrap().transform_len(), 2 * fast, "{la} x {lb}");
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -117,7 +117,8 @@ fn bench_product(c: &mut Criterion) {
     let t = Tuning::default();
     // Up to the largest square `Product` guarantees exact (4096 limbs), then checked squares (each
     // call proves its own product) up to 15,809 limbs; past them, use an NTT. 4097 and 6401 limbs
-    // transform 18,432 = 9 * 2^11 and 27,648 = 27 * 2^10 points (the fused radix-9 pass); 128, 500,
+    // transform 18,432 = 9 * 2^11 and 27,648 = 27 * 2^10 points (the fused radix-9 pass; on AArch64
+    // with `fcma` the plan's cost table moves 6401 to the faster 28,672 = 7 * 2^12); 128, 500,
     // 1500 and 6000 limbs have odd-log2 power-of-two cores (512, 2048, 2048, 8192: the top radix-8 pass).
     for n in [128usize, 256, 500, 1024, 1500, 2048, 4096, 4097, 6000, 6401, 8192, 15_809] {
         let a = make_limbs(n, 1);
