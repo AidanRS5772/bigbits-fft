@@ -1095,15 +1095,21 @@ pub(crate) const fn routed(widest: usize) -> usize {
     }
 }
 
+// The mode production runs on this CPU, `routed(widest)`: the backend `Product`'s plan cost table
+// is chosen for (`bound::product_costs`), in tests too, whatever `cap_lanes` says.
+#[inline(always)]
+pub(crate) fn production_mode() -> usize {
+    routed(widest_mode())
+}
+
 // Active dispatch mode, numbered as `widest_mode`: 8 only on an AVX-512F CPU, 4 only with AVX2+FMA,
-// 3 only with AVX2. Production runs `routed(widest)`; tests run `capped(widest)`.
+// 3 only with AVX2. Production runs `production_mode()`; tests run `capped(widest)`.
 #[inline(always)]
 pub(crate) fn dispatch_mode() -> usize {
-    let widest = widest_mode();
     #[cfg(all(test, feature = "std"))]
-    return capped(widest);
+    return capped(widest_mode());
     #[cfg(not(all(test, feature = "std")))]
-    routed(widest)
+    production_mode()
 }
 
 /// The number of `f64` lanes the FFT kernels run in: 8 in builds compiled with AVX-512F

@@ -338,7 +338,7 @@ const fn product_words(digits: usize) -> Option<(usize, usize)> {
     }
 }
 // The table words, and the one check of every `Product` limit: a `digits` it returns `Some` for
-// plans (its scratch fits too). `find_product_plan` and `find_product_digits` ask it.
+// plans (its scratch fits too). `find_product_plan_for` and `find_product_digits` ask it.
 pub(crate) const fn product_table_words(digits: usize) -> Option<usize> {
     match product_words(digits) {
         Some((tables, _)) => Some(tables),

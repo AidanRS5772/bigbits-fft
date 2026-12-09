@@ -4,8 +4,10 @@
 //! boundary.
 
 use crate::bound::{
-    core_constant, error_bound, error_k, find_product_plan, find_product_plan_for, max_checked_norm_product,
-    max_norm_product, norm_product, norm_within, operand_bound, product_cost, COST_MARGIN_PCT, EXACT_NORM_LIMIT,
+    core_constant, costs_for_mode, error_bound, error_k, find_product_plan_for, force_product_costs,
+    max_checked_norm_product, max_norm_product, norm_product, norm_within, operand_bound, product_costs, product_plan,
+    CostPlanner, ProductCostTable, ProductCosts, AVX2_FMA_COST, AVX2_FMA_COSTS, COST_MARGIN_PCT, COST_TWOS, EXACT_NORM_LIMIT,
+    NEON_FCMA_COST, NEON_FCMA_COSTS, NO_COSTS,
     transform_rhos, BETA, BETA_W, CMADD_ACC, CMADD_TERM, CSQR_GAMMA, GAMMA, MAX_CHECKED_SQUARE_LIMBS,
     MAX_SQUARE_LIMBS, MU, MUL_SHIFT_ACC_TERM, MUL_SHIFT_FRESH, PLAIN_MUL_GEN_ACC, PLAIN_MUL_GEN_FRESH,
     PLAIN_SQR_GEN_ACC, PLAIN_SQR_GEN_FRESH, SHIFT_ACC_TERM, SHIFT_FRESH, SQR_SHIFT_ACC_TERM, SQR_SHIFT_FRESH,
@@ -14,7 +16,7 @@ use crate::bound::{
 use crate::bound::{SpectrumError, SpectrumErrorOf, Ub, CHAIN_DEPTH, CHAIN_FLOOR, CHAIN_SLACK, CHAIN_UNDERFLOWS};
 use crate::dev::{fft_natural_order, fft_transform_order, product_raw, transform};
 use crate::product::{digit_norm_sq, recombine};
-use crate::simd::{backends, cadd, cap_lanes, csub, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
+use crate::simd::{backends, cadd, cap_lanes, csub, production_mode, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
 use crate::size::{
     fft_table_points, find_product_digits, next_part_size, product_scratch_words, product_table_words, size_parts,
     FFT_ODD_PARTS, PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
@@ -1142,18 +1144,21 @@ fn find_product_digits_within(len_a: usize, len_b: usize, checked: bool) -> Opti
         .min()
 }
 
-// Whether this target's `PRODUCT_COST` is measured (`bound.rs`, "Product plan cost"): elsewhere
-// every plan is the least size.
-const COST_TARGET: bool = cfg!(all(target_arch = "aarch64", target_feature = "fcma"));
+// Whether the table `Product` plans on in this thread (`product_costs`: the backend's, or a test's
+// `force_product_costs`) moves any plan (`bound.rs`, "Product plan cost"): elsewhere every plan is
+// the least size.
+fn cost_target() -> bool {
+    product_costs().moves()
+}
 
 // The least size of `(len_a, len_b)`'s tier: the plan `Product` made before the cost table, and
-// still makes off `COST_TARGET`.
+// still makes off `cost_target()`.
 fn least_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     find_product_plan_for(len_a.checked_add(len_b)?, norm_product(len_a, len_b))
 }
 
 // The plan `Product` makes for `(len_a, len_b)`, re-derived from the rule: the least size of the
-// pair's tier, or where `product_cost` knows it, the cheapest size within the lines of the same
+// pair's tier, or where `product_costs` knows it, the cheapest size within the lines of the same
 // tier (one that guarantees the pair; for a checked pair, one whose `K` is no larger) that costs
 // under `100 - COST_MARGIN_PCT` percent of it.
 fn expected_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
@@ -1161,7 +1166,7 @@ fn expected_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     let (limbs, p) = (len_a + len_b, norm_product(len_a, len_b));
     let cost = |d: usize| {
         let (part, twos) = size_parts(d / 4).unwrap();
-        product_cost(part, twos as u32)
+        product_costs().cost(part, twos as u32)
     };
     let k_sq = |d: usize| (error_k(d / 2) as u128).pow(2);
     let guaranteed = p <= max_norm_product(least.0);
@@ -1272,8 +1277,9 @@ fn test_adversarial_products_at_the_boundary() {
 // operand (`K^2 (4 short + 3)(4 c + 3)` within a few percent under `2^76`), over three and a half
 // chunks, and the operands are all `2^15 - 1`, all `-2^15`, alternating and random-sign digits, so
 // every chunk's coefficients peak near the bound. Both operand orders, every backend, held to the
-// schoolbook product; the model's own picks (`ChunkMode::Model`, chunked only where `PRODUCT_COST`
-// is measured) and `2048 x 16,384` in 4096-limb chunks on the same digits.
+// schoolbook product; the model's own picks (`ChunkMode::Model`, chunked only where the table
+// `Product` plans on has its chunk model on) and `2048 x 16,384` in 4096-limb chunks on the same
+// digits.
 #[test]
 fn test_chunked_products_at_the_boundary() {
     use crate::product::{chunk_mode, ChunkMode, CHUNKED_RUNS};
@@ -1335,7 +1341,7 @@ fn test_chunked_products_at_the_boundary() {
                     chunk_mode(ChunkMode::Model);
                     let chunked = CHUNKED_RUNS.with(|r| r.get()) > before;
                     let what = format!("{short} x {long} family {k} under {mode:?} ({on}, {} first)", a.len());
-                    let expect_chunked = mode != ChunkMode::Model || (COST_TARGET && short + long >= 128);
+                    let expect_chunked = mode != ChunkMode::Model || (product_costs().chunked() && short + long >= 128);
                     assert_eq!(chunked, expect_chunked, "{what}: chunked");
                     assert_eq!(r, Ok(0), "{what}");
                     assert!(out == want, "{what}: wrong product");
@@ -1399,14 +1405,14 @@ fn test_plans_stop_at_the_proven_boundary() {
     assert_eq!(plan.digits(), 131_072);
     assert!(plan.takes(max, max) && plan.takes(1, 32_767) && !plan.takes(max + 1, max + 1) && !plan.takes(16_384, 16_384));
     // The least size guaranteeing a square of 3823 limbs is 30,720 digits (`15 * 2^9` limbs), of
-    // 3824 limbs 32,768; the plan may take a faster size of the tier (`COST_TARGET`).
+    // 3824 limbs 32,768; the plan may take a faster size of the tier (`cost_target()`).
     assert_eq!(least_plan(3823, 3823).map(|p| p.0), Some(30_720));
     assert!(norm_product(3823, 3823) <= max_norm_product(30_720) && norm_product(3824, 3824) > max_norm_product(30_720));
     assert_eq!(least_plan(3824, 3824).map(|p| p.0), Some(32_768));
     for n in [3823, 3824] {
         let plan = Product::new(n, n, &t).unwrap();
         assert!(Some(plan.digits()) == expected_plan(n, n).map(|p| p.0) && plan.guarantees(n, n));
-        assert!(COST_TARGET || plan.digits() == least_plan(n, n).unwrap().0, "{n}");
+        assert!(cost_target() || plan.digits() == least_plan(n, n).unwrap().0, "{n}");
         // It takes every pair its transform holds up to a square's norm, and no longer pair.
         let half = plan.digits() / 8;
         assert!(plan.takes(half, half) && plan.takes(1, 2 * half - 1) && !plan.takes(half, half + 1) && !plan.takes(1, 2 * half));
@@ -1448,13 +1454,28 @@ fn test_plans_stop_at_the_proven_boundary() {
     assert!(e.to_string().contains("9000") && e.to_string().contains("8000") && e.to_string().contains("NTT"));
 }
 
-// PERF2-L2: the cost table moves a plan only to a size of its pair's own tier within the public
+// PERF2-L2: a cost table moves a plan only to a size of its pair's own tier within the public
 // lines, so every answer on lengths (`is_guaranteed`, `is_checked`, `Imprecise`, `TooLarge`) is the
 // least size's, as before the table; `Product::new`, `new_in` and `table_len` plan the same size;
-// and off `COST_TARGET` every plan is the least. Dense: every pair to 400 limbs (120 in debug),
-// near-squares and skewed pairs to 20,000, lopsided pairs to `2^23`.
+// and on a table without costs every plan is the least. Held for the backend's own table and, on
+// every target (x86-64 under Rosetta included), for the M1's table and none, forced on this thread.
+// Dense: every pair to 400 limbs (120 in debug), near-squares and skewed pairs to 20,000, lopsided
+// pairs to `2^23`.
 #[test]
 fn test_cost_plans_keep_every_public_answer() {
+    let own = product_costs();
+    check_cost_plans(own);
+    for costs in [&NEON_FCMA_COSTS, &NO_COSTS] {
+        if !core::ptr::eq(costs, own) {
+            force_product_costs(Some(costs));
+            check_cost_plans(costs);
+            force_product_costs(None);
+        }
+    }
+}
+
+fn check_cost_plans(costs: &'static ProductCosts) {
+    assert!(core::ptr::eq(product_costs(), costs));
     let t = Tuning::default();
     let n = if RELEASE { 400 } else { 120 };
     let mut pairs: Vec<(usize, usize)> = (1..=n).flat_map(|la| (la..=n).map(move |lb| (la, lb))).collect();
@@ -1480,7 +1501,7 @@ fn test_cost_plans_keep_every_public_answer() {
             assert!(Product::is_guaranteed(la, lb) && Product::new(la, lb, &t).unwrap().transform_len() == 0);
             continue;
         }
-        let (least, plan) = (least_plan(la, lb), find_product_plan(la, lb));
+        let (least, plan) = (least_plan(la, lb), product_plan(la, lb));
         assert_eq!(plan, expected_plan(la, lb), "{what}");
         assert_eq!(tier(plan), tier(least), "{what}");
         let want = (tier(least) == Some(true), tier(least) == Some(false));
@@ -1499,7 +1520,7 @@ fn test_cost_plans_keep_every_public_answer() {
         };
         let limbs = (la + lb) as u128;
         assert!(plan.0 >= least.0 && (tier(Some(least)) == Some(true) || plan.1 <= least.1), "{what}");
-        assert!(COST_TARGET || plan == least, "{what}");
+        assert!(costs.moves() || plan == least, "{what}");
         let words = product_table_words(plan.0).unwrap() as u128;
         let scratch = product_scratch_words(plan.0).unwrap() as u128;
         assert!(words <= PRODUCT_TABLE_LINE.0 as u128 * limbs + PRODUCT_TABLE_LINE.1 as u128, "{what}");
@@ -1516,14 +1537,228 @@ fn test_cost_plans_keep_every_public_answer() {
         }
         moved += usize::from(plan != least);
     }
-    assert!(lent_checked > 100 && (moved > 0) == COST_TARGET, "{moved} moved");
+    assert!(lent_checked > 100 && (moved > 0) == costs.moves(), "{moved} moved");
     // The moves the M1's table makes at these lengths (both `mul` and `sqr` measured 4-42% faster).
-    if COST_TARGET {
+    if core::ptr::eq(costs, &NEON_FCMA_COSTS) {
         for (la, lb, least, fast) in [(7, 8, 15, 16), (30, 30, 60, 64), (50, 50, 100, 120), (90, 90, 180, 192), (3456, 3456, 6912, 7168)] {
             assert_eq!(least_plan(la, lb).unwrap().0, 4 * least, "{la} x {lb}");
             assert_eq!(Product::new(la, lb, &t).unwrap().transform_len(), 2 * fast, "{la} x {lb}");
         }
     }
+}
+
+// The cost table follows the production backend (`by_arch!`'s mode before any test cap): the M1's
+// on AArch64 with `fcma`, the (still empty) AVX2+FMA slot on x86-64 dispatching AVX2+FMA (or
+// AVX-512F routed to it), none elsewhere. A test's `cap_lanes` changes the kernels, not the plan.
+#[test]
+fn test_cost_table_follows_the_production_backend() {
+    let mode = production_mode();
+    assert!(core::ptr::eq(product_costs(), costs_for_mode(mode)), "mode {mode}");
+    let neon = cfg!(all(target_arch = "aarch64", target_feature = "fcma"));
+    for m in [8, 4, 3, 2, 1] {
+        let want: &ProductCosts = match m {
+            2 if neon => &NEON_FCMA_COSTS,
+            4 if cfg!(target_arch = "x86_64") => &AVX2_FMA_COSTS,
+            _ => &NO_COSTS,
+        };
+        assert!(core::ptr::eq(costs_for_mode(m), want), "mode {m}");
+    }
+    if neon {
+        assert!(mode == 2 && product_costs().moves());
+    }
+    if cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"))) {
+        assert!(mode == 4 && core::ptr::eq(product_costs(), &AVX2_FMA_COSTS));
+    }
+    // Until the x86-64 table is measured, every x86-64 plan is the least size, as before it. The
+    // chunk model is the M1's alone (calibrated there), whatever the x86-64 table holds.
+    assert!(!AVX2_FMA_COSTS.moves() && !NO_COSTS.moves() && NEON_FCMA_COSTS.moves());
+    assert!(NEON_FCMA_COSTS.chunked() && !AVX2_FMA_COSTS.chunked() && !NO_COSTS.chunked());
+    assert_eq!(ProductCostTable::chunks_active(), product_costs().chunked());
+    let t = Tuning::default();
+    let lens = [(30, 30), (90, 90), (3456, 3456)];
+    let plans = || -> Vec<usize> { lens.iter().map(|&(la, lb)| Product::new(la, lb, &t).unwrap().transform_len()).collect() };
+    let own = plans();
+    for cap in [1, 2, 3, 4, 8, usize::MAX] {
+        cap_lanes(cap);
+        assert!(core::ptr::eq(product_costs(), costs_for_mode(mode)), "cap {cap}");
+        assert_eq!(plans(), own, "cap {cap}");
+    }
+    cap_lanes(usize::MAX);
+    // `dev`'s view of the same tables, as `examples/cost_sweep.rs` uses them.
+    let (active, name) = ProductCostTable::active();
+    assert_eq!(active.0, *product_costs().table());
+    assert_eq!(name.is_some(), !core::ptr::eq(product_costs(), &NO_COSTS));
+    let planner = active.planner();
+    for (la, lb) in [(7, 8), (30, 30), (50, 50), (90, 90), (3456, 3456), (6400, 6401), (1000, 15_000), (0, 3)] {
+        assert_eq!(planner.digits(la, lb), if la == 0 { Some(0) } else { product_plan(la, lb).map(|p| p.0) }, "{la} x {lb}");
+        assert_eq!(CostPlanner::least_digits(la, lb), if la == 0 { Some(0) } else { least_plan(la, lb).map(|p| p.0) });
+    }
+    assert_eq!(planner.moves(), product_costs().moves());
+}
+
+// `ProductCostTable::to_rust` writes a table exactly as `bound.rs` holds it, and `parse` reads it
+// back, so `examples/cost_sweep.rs`'s output pastes in as it is.
+#[test]
+fn test_cost_tables_print_as_bound_rs_writes_them() {
+    let source = include_str!("bound.rs");
+    for (table, name) in [(NEON_FCMA_COST, "NEON_FCMA_COST"), (AVX2_FMA_COST, "AVX2_FMA_COST")] {
+        let text = ProductCostTable(table).to_rust(name);
+        assert!(source.contains(&text), "{text}");
+        assert_eq!(ProductCostTable::parse(&text), Ok(ProductCostTable(table)));
+    }
+    let mut odd = NEON_FCMA_COST;
+    odd[3][7] = 65_535;
+    odd[9][0] = 1;
+    let text = format!("// header\n{}// trailer\n", ProductCostTable(odd).to_rust("X"));
+    assert_eq!(ProductCostTable::parse(&text), Ok(ProductCostTable(odd)));
+    assert!(ProductCostTable::parse("").is_err());
+    assert!(ProductCostTable::parse(&text.replace("/* 45 */", "/* 43 */")).is_err());
+    assert!(ProductCostTable::parse(&text.replace("65535", "65536")).is_err());
+    assert!(ProductCostTable::parse(&text.replacen("1331, ", "", 1)).is_err());
+}
+
+// `dev::product_forced`: a plan on a chosen size, as cost sweeps time it, refuses what no plan on
+// that size takes and otherwise computes the products `Product::new`'s plan does, guaranteeing or
+// checking as a plan on that size would.
+#[test]
+fn test_forced_product_plans() {
+    use crate::dev::product_forced;
+    let t = Tuning::default();
+    let mut rng = StdRng::seed_from_u64(77);
+    let refused = |la, lb, digits| product_forced(la, lb, digits, None, &t).unwrap_err() == FftError::Imprecise { len_a: la, len_b: lb };
+    assert!(refused(30, 30, 4 * 63) && refused(30, 31, 4 * 60) && refused(30, 30, 4 * 60 + 2));
+    assert!(refused(30, 30, 0) && refused(30, 30, usize::MAX - 3) && refused(usize::MAX, 2, 4 * 64));
+    // A square past the checked range of a size that holds it.
+    assert!(refused(16_000, 16_000, 4 * 32_768));
+    assert_eq!(product_forced(0, 9, 4 * 64, None, &t).unwrap().transform_len(), 0);
+    let shapes = [(30, 30, 60), (30, 30, 64), (30, 30, 120), (7, 8, 15), (7, 8, 16), (1, 1, 9), (90, 90, 192), (4097, 4097, 9216), (5000, 5000, 10_240)];
+    for (la, lb, size) in shapes {
+        let forced = product_forced(la, lb, 4 * size, None, &t).unwrap();
+        let k = error_k(2 * size) as u128;
+        assert_eq!(forced.transform_len(), 2 * size);
+        assert_eq!(forced.guarantees(la, lb), norm_within(norm_product(la, lb), k * k, EXACT_NORM_LIMIT), "{la} x {lb} on {size}");
+        let (a, b) = (random_limbs(la, &mut rng), random_limbs(lb, &mut rng));
+        let mut out = vec![0u64; la + lb];
+        let mut scratch = vec![0u64; forced.scratch_len()];
+        forced.mul(&a, &b, &mut out, &mut scratch).unwrap();
+        assert_eq!(out, schoolbook(&a, &b), "{la} x {lb} on {size}");
+        if la == lb {
+            forced.sqr(&a, &mut out, &mut scratch).unwrap();
+            assert_eq!(out, schoolbook(&a, &a), "{la}^2 on {size}");
+        }
+    }
+}
+
+// A forced plan without chunks runs the whole product on its size, never the cost model's chunks, so
+// a cost sweep times that size: on the M1 table (forced on this thread, every target), lopsided
+// pairs a cached plan of the same digits chunks run whole forced, as `cost_sweep`'s entry pairs
+// (`len_a` a power-of-two fraction of the size) do. Forced chunks run where they are guaranteed
+// and fit, are refused at planning where they do not, and every product is the schoolbook one.
+#[test]
+fn test_forced_plans_chunk_only_when_asked() {
+    use crate::dev::product_forced;
+    use crate::product::CHUNKED_RUNS;
+    let t = Tuning::default();
+    let mut rng = StdRng::seed_from_u64(78);
+    force_product_costs(Some(&NEON_FCMA_COSTS));
+    let planner = ProductCostTable(NEON_FCMA_COST).planner();
+    let runs = || CHUNKED_RUNS.with(|r| r.get());
+    let mut shapes = vec![(100, 10_000), (256, 4096), (1, 3000), (64, 960)];
+    shapes.push(if RELEASE { (2048, 30_720) } else { (512, 7680) });
+    for (la, lb) in shapes {
+        let cached = Product::new(la, lb, &t).unwrap();
+        let digits = cached.transform_len() * 2;
+        let chunks = planner.chunks(la, lb, digits);
+        assert!(chunks.is_some(), "{la} x {lb}: the model chunks it");
+        let (a, b) = (random_limbs(la, &mut rng), random_limbs(lb, &mut rng));
+        let want = schoolbook(&a, &b);
+        let mut out = vec![0u64; la + lb];
+        let mut scratch = vec![0u64; cached.scratch_len()];
+        let before = runs();
+        cached.mul(&a, &b, &mut out, &mut scratch).unwrap();
+        assert!(runs() == before + 1 && out == want, "{la} x {lb} cached");
+        let whole = product_forced(la, lb, digits, None, &t).unwrap();
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let before = runs();
+            whole.mul(x, y, &mut out, &mut scratch).unwrap();
+            assert!(runs() == before && out == want, "{la} x {lb} forced whole");
+        }
+        let fixed = product_forced(la, lb, digits, chunks, &t).unwrap();
+        let before = runs();
+        fixed.mul(&b, &a, &mut out, &mut scratch).unwrap();
+        assert!(runs() == before + 1 && out == want, "{la} x {lb} forced chunks");
+        // A square, and a pair whose short operand the chunks do not hold, run whole.
+        let before = runs();
+        fixed.sqr(&a, &mut out[..2 * la], &mut scratch).unwrap();
+        let (chunk_digits, c) = chunks.unwrap();
+        let long_short = chunk_digits / 4 - c + 1;
+        if fixed.takes(long_short, lb) {
+            let x = random_limbs(long_short, &mut rng);
+            let mut out = vec![0u64; long_short + lb];
+            fixed.mul(&x, &b, &mut out, &mut scratch).unwrap();
+            assert_eq!(out, schoolbook(&x, &b), "{la} x {lb}: {long_short} x {lb}");
+        }
+        assert_eq!(runs(), before, "{la} x {lb}: forced chunks that do not hold ran");
+        // Chunks the pair's short operand overflows, or past the plan's scratch, or not a size.
+        let refused = |chunks| product_forced(la, lb, digits, Some(chunks), &t).unwrap_err() == FftError::Imprecise { len_a: la, len_b: lb };
+        assert!(refused((chunk_digits, chunk_digits / 4 - la + 1)) && refused((chunk_digits, 0)));
+        assert!(refused((digits, 1)) && refused((chunk_digits + 4, c)) && refused((chunk_digits - 2, 1)));
+    }
+    // `cost_sweep`'s entry pairs (where the size takes them) on sizes the M1 table would chunk
+    // them on: whole.
+    let (mut entries, mut chunkable) = (0, 0);
+    for size in [2048usize, 4096, 15_360, if RELEASE { 65_536 } else { 6144 }] {
+        for la in [size / 8, size / 16, size / 32, size / 64] {
+            let Ok(whole) = product_forced(la, size - la, 4 * size, None, &t) else { continue };
+            entries += 1;
+            chunkable += usize::from(planner.chunks(la, size - la, 4 * size).is_some());
+            let (a, b) = (random_limbs(la, &mut rng), random_limbs(size - la, &mut rng));
+            let (mut out, mut scratch) = (vec![0u64; size], vec![0u64; whole.scratch_len()]);
+            let before = runs();
+            whole.mul(&a, &b, &mut out, &mut scratch).unwrap();
+            assert_eq!(runs(), before, "{la} x {} on {size}", size - la);
+        }
+    }
+    assert!(entries >= 12 && chunkable >= 6, "{entries} entry pairs, {chunkable} the model chunks");
+    force_product_costs(None);
+}
+
+// `CostPlanner::splits` cuts each limb sum into runs of `len_a` that every table plans alike, so
+// `cost_sweep` finds every move a table makes from one pair a run. Every `len_a` of every sum to
+// 1200 limbs (300 in debug) and sampled ones past it, to `2^20`, plan as their run's last on the M1
+// table, on perturbed copies of it (each entry scaled by 0.8-1.2) and on none, least and moved.
+#[test]
+fn test_cost_plan_splits_cover_every_plan() {
+    let mut rng = StdRng::seed_from_u64(79);
+    let mut planners = vec![ProductCostTable(NEON_FCMA_COST).planner(), ProductCostTable([[0; COST_TWOS]; FFT_ODD_PARTS.len()]).planner()];
+    for _ in 0..if RELEASE { 4 } else { 1 } {
+        let mut table = NEON_FCMA_COST;
+        table.iter_mut().flatten().filter(|e| **e != 0).for_each(|e| *e = (*e as f64 * rng.gen_range(0.8..1.2)) as u16);
+        planners.push(ProductCostTable(table).planner());
+    }
+    let dense = if RELEASE { 1200 } else { 300 };
+    let mut sums: Vec<usize> = (0..=dense).collect();
+    for _ in 0..if RELEASE { 3000 } else { 200 } {
+        sums.push(rng.gen_range(dense..1 << 20));
+    }
+    let (mut runs, mut checked) = (0, 0);
+    for limbs in sums {
+        let splits = CostPlanner::splits(limbs);
+        assert_eq!(splits.is_empty(), limbs < 2, "{limbs}");
+        assert!(splits.first().is_none_or(|&s| s == 1) && splits.windows(2).all(|w| w[0] < w[1]) && splits.last().is_none_or(|&s| s <= limbs / 2));
+        runs += splits.len();
+        let half = limbs / 2;
+        let lens: Vec<usize> = if limbs <= dense { (1..=half).collect() } else { (0..40).map(|_| rng.gen_range(1..=half)).chain(splits.iter().flat_map(|&s| [s - 1, s])).filter(|&la| la >= 1).collect() };
+        for la in lens {
+            let run = splits.partition_point(|&s| s <= la);
+            let last = splits.get(run).map_or(half, |&next| next - 1);
+            assert!(splits[run - 1] <= la && la <= last, "{limbs}: {la}");
+            let plan = |la: usize| (CostPlanner::least_digits(la, limbs - la), planners.iter().map(|p| p.digits(la, limbs - la)).collect::<Vec<_>>());
+            assert_eq!(plan(la), plan(last), "{la} x {} plans as {last} x {}", limbs - la, limbs - last);
+            checked += 1;
+        }
+    }
+    assert!(runs > 2000 && checked > if RELEASE { 300_000 } else { 30_000 }, "{runs} runs, {checked} pairs");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1682,7 +1917,7 @@ fn test_checked_products_on_the_moved_size() {
         assert!(Product::is_checked(la, lb), "{what}");
         assert_eq!(least_plan(la, lb).map(|p| p.0), Some(least), "{what}");
         let plan = Product::new(la, lb, &t).unwrap();
-        let pinned = if COST_TARGET { moved } else { least };
+        let pinned = if cost_target() { moved } else { least };
         assert_eq!(plan.digits(), pinned, "{what}: re-measured `PRODUCT_COST`? update this test's sizes");
         assert_eq!(Some(plan.digits()), expected_plan(la, lb).map(|p| p.0), "{what}");
         let m = plan.digits() / 2;
@@ -1766,7 +2001,7 @@ fn test_checked_products_on_the_moved_size() {
                             late += 1;
                         }
                     }
-                    assert!(!COST_TARGET || bound < 0.93, "{what}");
+                    assert!(!cost_target() || bound < 0.93, "{what}");
                 });
             }
         }
@@ -1774,7 +2009,7 @@ fn test_checked_products_on_the_moved_size() {
     println!(
         "moved checked size: {proven} proven, {early} Unproven before the transforms, {late} after them; worst distance {worst:.4} of the bound"
     );
-    assert!(proven > 0 && (!COST_TARGET || early + late == 0));
+    assert!(proven > 0 && (!cost_target() || early + late == 0));
 }
 
 #[test]

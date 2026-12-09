@@ -2009,7 +2009,7 @@ fn want_in(a: &[u64], b: &[u64], out_len: usize) -> (Vec<u64>, u64) {
 // PERF2-M2: lopsided products a cached plan runs in chunks of the long operand are exact, equal to
 // the schoolbook product and bit for bit to the whole transform, in both operand orders, with the
 // chunk length the cost model picks and forced ones (the hook runs them on every target, whatever
-// `PRODUCT_COST` holds). `2048 x 16,384` is only checked whole; its 4096-limb chunks are guaranteed.
+// the cost table holds). `2048 x 16,384` is only checked whole; its 4096-limb chunks are guaranteed.
 #[test]
 fn test_chunked_lopsided_products_are_exact() {
     let t = Tuning::default();
@@ -2044,100 +2044,114 @@ fn test_chunked_lopsided_products_are_exact() {
     }
 }
 
-// The cost model chunks the very lopsided shapes it was measured on, and only where `PRODUCT_COST`
-// holds this target's costs; it never chunks a near-balanced pair, a small one or a square. Every
-// choice is guaranteed, fits the plan's scratch and takes at least two chunks.
+// The cost model chunks the very lopsided shapes it was measured on, and only where the table
+// `Product` plans on has its chunk model on (the backend's, and forced on this thread, the M1 table on
+// every target); it never chunks a near-balanced pair, a small one or a square. Every choice is
+// guaranteed, fits the plan's scratch and takes at least two chunks.
 #[test]
 fn test_chunk_model_choices() {
-    use crate::bound::{chunk_holds, chunk_plan, CHUNK_MIN_LIMBS, CHUNK_MIN_RATIO};
+    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, product_costs, NEON_FCMA_COSTS};
+    use crate::bound::{CHUNK_MIN_LIMBS, CHUNK_MIN_RATIO};
     use crate::size::size_parts;
-    let measured = cfg!(all(target_arch = "aarch64", target_feature = "fcma"));
     let t = Tuning::default();
-    let plan = |la: usize, lb: usize| chunk_plan(la, lb, Product::new(la, lb, &t).unwrap().digits());
-    for (la, lb) in [(100, 10_000), (256, 16_384), (1000, 15_000), (100, 800), (1, 100_000)] {
-        assert_eq!(plan(la, lb).is_some(), measured, "{la} x {lb}");
-    }
-    for (la, lb) in [(1000, 2000), (3000, 5000), (4096, 4096), (10, 100), (1, 120), (500, 1999)] {
-        assert_eq!(plan(la, lb), None, "{la} x {lb}");
-    }
-    for la in [1usize, 2, 7, 30, 64, 100, 333, 1000, 2048] {
-        for ratio in [4usize, 5, 8, 13, 40, 300] {
-            let lb = la * ratio + la / 3;
-            let Ok(p) = Product::new(la, lb, &t) else { continue };
-            let Some((chunk_digits, c)) = chunk_plan(la, lb, p.digits()) else { continue };
-            assert!(measured && la + lb >= CHUNK_MIN_LIMBS && lb >= CHUNK_MIN_RATIO * la, "{la} x {lb}");
-            let (part, twos) = size_parts(chunk_digits / 4).unwrap();
-            assert!(c < lb && chunk_digits / 4 == la + c, "{la} x {lb}: {c} limbs on {chunk_digits} digits");
-            assert!(chunk_holds(la, c, part, twos as u32, p.digits()), "{la} x {lb}: {c} on {chunk_digits}");
+    for forced in [None, Some(&NEON_FCMA_COSTS)] {
+        force_product_costs(forced);
+        let measured = product_costs().chunked();
+        assert!(measured || forced.is_none());
+        let plan = |la: usize, lb: usize| chunk_plan(la, lb, Product::new(la, lb, &t).unwrap().digits());
+        for (la, lb) in [(100, 10_000), (256, 16_384), (1000, 15_000), (100, 800), (1, 100_000)] {
+            assert_eq!(plan(la, lb).is_some(), measured, "{la} x {lb}");
+        }
+        for (la, lb) in [(1000, 2000), (3000, 5000), (4096, 4096), (10, 100), (1, 120), (500, 1999)] {
+            assert_eq!(plan(la, lb), None, "{la} x {lb}");
+        }
+        for la in [1usize, 2, 7, 30, 64, 100, 333, 1000, 2048] {
+            for ratio in [4usize, 5, 8, 13, 40, 300] {
+                let lb = la * ratio + la / 3;
+                let Ok(p) = Product::new(la, lb, &t) else { continue };
+                let Some((chunk_digits, c)) = chunk_plan(la, lb, p.digits()) else { continue };
+                assert!(measured && la + lb >= CHUNK_MIN_LIMBS && lb >= CHUNK_MIN_RATIO * la, "{la} x {lb}");
+                let (part, twos) = size_parts(chunk_digits / 4).unwrap();
+                assert!(c < lb && chunk_digits / 4 == la + c, "{la} x {lb}: {c} limbs on {chunk_digits} digits");
+                assert!(chunk_holds(la, c, part, twos as u32, p.digits()), "{la} x {lb}: {c} on {chunk_digits}");
+            }
         }
     }
+    force_product_costs(None);
 }
 
 // The search walks only the cost frontier and stops early on its floors; it must pick what a walk
 // over every measured size picks (least `cost (1 + 3 n)` below the margin, guaranteed and within the
 // scratch), except where that walk's pick is a size some larger one costs no more than (left out of
 // the frontier, which loses it only when the larger size does not hold). Shapes from 1 to 100,000
-// limbs, near-Fibonacci ratios, on their own plans and on larger plans' digits.
+// limbs, near-Fibonacci ratios, on their own plans and on larger plans' digits; on the backend's
+// table and, forced on this thread, the M1 table on every target.
 #[test]
 fn test_chunk_search_matches_a_full_walk() {
-    use crate::bound::{chunk_holds, chunk_plan, may_chunk, product_cost, CHUNK_MARGIN_PCT};
+    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, may_chunk, product_costs, NEON_FCMA_COSTS};
+    use crate::bound::CHUNK_MARGIN_PCT;
     use crate::size::{size_parts, FFT_ODD_PARTS};
     let t = Tuning::default();
-    let mut sizes: Vec<(usize, usize, u32, u128)> = (0..FFT_ODD_PARTS.len())
-        .flat_map(|part| (0..32u32).map(move |twos| (part, twos)))
-        .filter_map(|(part, twos)| {
-            let cost = product_cost(part, twos) as u128;
-            (cost != 0).then(|| (FFT_ODD_PARTS[part] << twos, part, twos, cost))
-        })
-        .collect();
-    sizes.sort();
-    let dominated = |size: usize, cost: u128| sizes.iter().any(|&(s, _, _, c)| s > size && c <= cost);
-    let full_walk = |short: usize, long: usize, digits: usize| -> Option<(usize, u128)> {
-        let (part, twos) = size_parts(digits / 4)?;
-        let whole = product_cost(part, twos as u32) as u128;
-        let mut best: Option<(usize, u128)> = None;
-        for &(size, part, twos, cost) in &sizes {
-            if size <= short || size >= short + long {
-                continue;
-            }
-            let c = size - short;
-            let total = cost * (1 + 3 * long.div_ceil(c) as u128);
-            let wins = 100 * total < 4 * whole * (100 - CHUNK_MARGIN_PCT) && best.is_none_or(|(_, b)| total < b);
-            if wins && chunk_holds(short, c, part, twos, digits) {
-                best = Some((size, total));
-            }
-        }
-        best
-    };
-    let mut lens = vec![1usize, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181, 6765];
-    lens.extend([10_946, 17_711, 28_657, 46_368, 75_025, 100_000, 64, 100, 512, 800, 1000, 2048, 10_000, 16_384]);
-    let (mut searched, mut chunked) = (0, 0);
-    for &la in &lens {
-        for &lb in lens.iter().filter(|&&lb| lb >= la) {
-            let Ok(own) = Product::new(la, lb, &t) else { continue };
-            let larger = Product::new(lb, lb, &t).map_or(own.digits(), |p| p.digits());
-            for (short, long, digits) in [(la, lb, own.digits()), (la.div_ceil(2), lb, own.digits()), (la, lb, larger)] {
-                let got = chunk_plan(short, long, digits);
-                if !may_chunk(short, long) {
-                    assert_eq!(got, None, "{short} x {long}");
+    for forced in [None, Some(&NEON_FCMA_COSTS)] {
+        force_product_costs(forced);
+        let costs = product_costs();
+        let mut sizes: Vec<(usize, usize, u32, u128)> = (0..FFT_ODD_PARTS.len())
+            .flat_map(|part| (0..32u32).map(move |twos| (part, twos)))
+            .filter_map(|(part, twos)| {
+                let cost = costs.cost(part, twos) as u128;
+                (cost != 0).then(|| (FFT_ODD_PARTS[part] << twos, part, twos, cost))
+            })
+            .collect();
+        sizes.sort();
+        let dominated = |size: usize, cost: u128| sizes.iter().any(|&(s, _, _, c)| s > size && c <= cost);
+        let full_walk = |short: usize, long: usize, digits: usize| -> Option<(usize, u128)> {
+            let (part, twos) = size_parts(digits / 4)?;
+            let whole = costs.cost(part, twos as u32) as u128;
+            let mut best: Option<(usize, u128)> = None;
+            for &(size, part, twos, cost) in &sizes {
+                if size <= short || size >= short + long {
                     continue;
                 }
-                let want = full_walk(short, long, digits);
-                searched += 1;
-                chunked += usize::from(got.is_some());
-                match (got, want) {
-                    (Some((d, c)), Some((size, _))) if d == 4 * size => assert_eq!(c, size - short),
-                    (_, Some((size, total))) => {
-                        let cost = sizes.iter().find(|e| e.0 == size).unwrap().3;
-                        assert!(dominated(size, cost), "{short} x {long} on {digits}: {got:?}, not {size} ({total})");
+                let c = size - short;
+                let total = cost * (1 + 3 * long.div_ceil(c) as u128);
+                let wins = 100 * total < 4 * whole * (100 - CHUNK_MARGIN_PCT) && best.is_none_or(|(_, b)| total < b);
+                if wins && chunk_holds(short, c, part, twos, digits) {
+                    best = Some((size, total));
+                }
+            }
+            best
+        };
+        let mut lens = vec![1usize, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181, 6765];
+        lens.extend([10_946, 17_711, 28_657, 46_368, 75_025, 100_000, 64, 100, 512, 800, 1000, 2048, 10_000, 16_384]);
+        let (mut searched, mut chunked) = (0, 0);
+        for &la in &lens {
+            for &lb in lens.iter().filter(|&&lb| lb >= la) {
+                let Ok(own) = Product::new(la, lb, &t) else { continue };
+                let larger = Product::new(lb, lb, &t).map_or(own.digits(), |p| p.digits());
+                for (short, long, digits) in [(la, lb, own.digits()), (la.div_ceil(2), lb, own.digits()), (la, lb, larger)] {
+                    let got = chunk_plan(short, long, digits);
+                    if !may_chunk(short, long, costs) {
+                        assert_eq!(got, None, "{short} x {long}");
+                        continue;
                     }
-                    (got, None) => assert_eq!(got, None, "{short} x {long} on {digits}"),
+                    let want = full_walk(short, long, digits);
+                    searched += 1;
+                    chunked += usize::from(got.is_some());
+                    match (got, want) {
+                        (Some((d, c)), Some((size, _))) if d == 4 * size => assert_eq!(c, size - short),
+                        (_, Some((size, total))) => {
+                            let cost = sizes.iter().find(|e| e.0 == size).unwrap().3;
+                            assert!(dominated(size, cost), "{short} x {long} on {digits}: {got:?}, not {size} ({total})");
+                        }
+                        (got, None) => assert_eq!(got, None, "{short} x {long} on {digits}"),
+                    }
                 }
             }
         }
+        let measured = costs.chunked();
+        assert!((searched > 500 && chunked > 100) == measured, "{chunked} of {searched} chunked");
     }
-    let measured = cfg!(all(target_arch = "aarch64", target_feature = "fcma"));
-    assert!((searched > 500 && chunked > 100) == measured, "{chunked} of {searched} chunked");
+    force_product_costs(None);
 }
 
 // Chunk seams: chunk lengths from 1 to past the long operand (one chunk), short operands of 1 to 9

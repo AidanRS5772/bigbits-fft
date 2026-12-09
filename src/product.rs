@@ -17,7 +17,7 @@ use super::bound::{
     EXACT_NORM_LIMIT, MAX_CHECKED_SQUARE_LIMBS, MAX_SQUARE_LIMBS,
 };
 #[cfg(feature = "std")]
-use super::bound::{may_chunk, search_chunk_plan};
+use super::bound::{chunk_fits_size, may_chunk, product_costs, search_chunk_plan};
 #[cfg(all(test, feature = "std"))]
 use super::bound::{chunk_scratch_words, find_product_plan_for};
 use super::Tuning;
@@ -727,6 +727,7 @@ fn product_core<const ERR: bool>(
     digits: usize,
     k_sq: u128,
     lent: Option<ProductLent<'_>>,
+    chunks: Chunks,
     scratch: &mut [u64],
     tuning: &Tuning,
 ) -> Option<(u64, f64)> {
@@ -740,10 +741,17 @@ fn product_core<const ERR: bool>(
     #[cfg(feature = "std")]
     if let (false, None, Some(b)) = (ERR, &lent, b) {
         let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-        if let Some(chunks) = chunking(short.len(), long.len(), digits) {
+        let chosen = match chunks {
+            Chunks::Whole => None,
+            Chunks::Model => chunking(short.len(), long.len(), digits),
+            Chunks::Fixed(chunk_digits, c) => chunk_fits_size(short.len(), c, chunk_digits, digits).then_some((chunk_digits, c)),
+        };
+        if let Some(chunks) = chosen {
             return Some((product_chunked(short, long, limbs, chunks, scratch, tuning), 0.0));
         }
     }
+    #[cfg(not(feature = "std"))]
+    let _ = chunks;
     let m = digits / 2;
     // `Product::run` aligned `scratch` to 64 bytes, so the points start on a line too.
     debug_assert_eq!(scratch.as_ptr() as usize % ALIGN, 0, "product scratch not on a 64-byte boundary");
@@ -795,7 +803,8 @@ fn chunking(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> 
             return chunked.then_some((chunk_digits, c));
         }
     }
-    if !may_chunk(short, long) {
+    let costs = product_costs();
+    if !may_chunk(short, long, costs) {
         return None;
     }
     // A search takes 15-130 ns on the M1 (under load; `bound::search_chunk_plan`), a few percent of
@@ -805,14 +814,15 @@ fn chunking(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> 
     LAST_CHUNKING.with(|last| match last.get() {
         (seen, found) if seen == key => found,
         _ => {
-            let found = search_chunk_plan(short, long, digits);
+            let found = search_chunk_plan(short, long, digits, costs);
             last.set((key, found));
             found
         }
     })
 }
 
-// The last `(short, long, digits)` `chunking` searched on this thread, and its answer.
+// The last `(short, long, digits)` `chunking` searched on this thread, and its answer (the table it
+// searched is the process's, fixed; tests that force another clear it, `forget_chunking`).
 #[cfg(feature = "std")]
 type ChunkMemo = ((usize, usize, usize), Option<(usize, usize)>);
 
@@ -844,6 +854,12 @@ std::thread_local! {
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn chunk_mode(mode: ChunkMode) {
     CHUNK_MODE.with(|m| m.set(mode));
+}
+
+// Test-only: forget this thread's last `chunking` answer (its cost table changed).
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn forget_chunking() {
+    LAST_CHUNKING.with(|last| last.set(((0, 0, 0), None)));
 }
 
 // `limbs = short * long` (`short <= long`, both trimmed and nonempty) in chunks of `c` limbs of
@@ -1098,9 +1114,24 @@ pub struct Product<'t> {
     tuning: Tuning,
     // `error_k(digits / 2)^2` (0 for an empty plan).
     k_sq: u128,
+    chunks: Chunks,
 }
 
-// `(digits, k_sq)` for `len_a` by `len_b` limbs. `find_product_plan` and `find_product_digits` take
+// Whether a plan's `mul` may run a lopsided pair in chunks (`bound.rs`, "Chunked lopsided products").
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Chunks {
+    // Never: lent plans (`new_in`), and forced ones (`product_forced`) without chunks.
+    Whole,
+    // As the backend's cost model picks per call: cached plans (`Product::new`).
+    #[cfg(feature = "std")]
+    Model,
+    // `(chunk_digits, c)` wherever those chunks are guaranteed for the call's pair and fit the
+    // plan's scratch, else whole: `product_forced` given chunks.
+    #[cfg(feature = "std")]
+    Fixed(usize, usize),
+}
+
+// `(digits, k_sq)` for `len_a` by `len_b` limbs. `find_product_plan_with` and `find_product_digits` take
 // only sizes whose packed transform the crate plans and whose tables and scratch fit in
 // `isize::MAX` bytes, so a pair is `TooLarge` (in its `len_a + len_b - 1` product limbs) when no
 // transform holds `len_a + len_b` limbs at all, and `Imprecise` when one does but its error bound
@@ -1121,7 +1152,7 @@ impl Product<'static> {
     #[cfg(feature = "std")]
     pub fn new(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Self, FftError> {
         let (digits, k_sq) = plan_product(len_a, len_b)?;
-        Ok(Product { digits, lens: (len_a, len_b), lent: None, tuning: *tuning, k_sq })
+        Ok(Product { digits, lens: (len_a, len_b), lent: None, tuning: *tuning, k_sq, chunks: Chunks::Model })
     }
 
     /// The `u64` words of tables [`new_in`](Product::new_in) requires for `len_a` and `len_b` limbs.
@@ -1195,7 +1226,7 @@ impl<'t> Product<'t> {
     pub fn new_in(len_a: usize, len_b: usize, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, FftError> {
         let (digits, k_sq) = plan_product(len_a, len_b)?;
         let lent = (digits > 0).then(|| ProductLent::build(digits, tables));
-        Ok(Product { digits, lens: (len_a, len_b), lent, tuning: *tuning, k_sq })
+        Ok(Product { digits, lens: (len_a, len_b), lent, tuning: *tuning, k_sq, chunks: Chunks::Whole })
     }
 
     /// Whether the plan multiplies operands of `len_a` and `len_b` limbs. Empty operands are always
@@ -1268,8 +1299,8 @@ impl<'t> Product<'t> {
     /// On a cached plan (`Product::new`), a lopsided pair may run in chunks of the longer operand on
     /// smaller transforms where the target's measured costs show that to be faster: each chunk is
     /// guaranteed exact a priori, so such a call returns `Ok` even past the plan's guaranteed range,
-    /// and the product is the same. A lent plan ([`new_in`](Product::new_in)), or a target without
-    /// measured costs, runs the whole product, so its result past that range may be `Unproven`
+    /// and the product is the same. A lent plan ([`new_in`](Product::new_in)), or a target whose
+    /// chunk costs are not measured, runs the whole product, so its result past that range may be `Unproven`
     /// where a chunked call's is `Ok`.
     ///
     /// # Errors
@@ -1320,7 +1351,7 @@ impl<'t> Product<'t> {
         let scratch = align_slice(scratch);
         let (limbs, past) = out.split_at_mut(least);
         let (top, err) = if self.digits > 0 && least > 0 {
-            let done = product_core::<ERR>(a, b, limbs, self.digits, self.k_sq, self.lent, scratch, &self.tuning);
+            let done = product_core::<ERR>(a, b, limbs, self.digits, self.k_sq, self.lent, self.chunks, scratch, &self.tuning);
             done.ok_or(FftError::Unproven { len_a: a.len(), len_b: b.unwrap_or(a).len() })?
         } else {
             (0, 0.0)
@@ -1347,6 +1378,44 @@ pub fn product_error_bound(product: &Product<'_>, len_a: usize, len_b: usize) ->
     let root = p.isqrt();
     let root = if root * root < p { root + 1 } else { root };
     error_bound(product.digits / 2, root as f64 * (1u64 << 30) as f64 * (1.0 + 1e-15))
+}
+
+/// A plan for `len_a` by `len_b` limbs on `digits` 16-bit digits (`transform_len() == digits / 2`)
+/// instead of the size `Product::new` chooses, for cost sweeps and plan A/Bs. `digits` must be a
+/// product size (`find_product_digits(digits) == Some(digits)`) holding `len_a + len_b` limbs, and
+/// the pair within its checked range, else `Imprecise`. Its `K` is the size's own, so its calls
+/// guarantee or check exactly as `Product::new`'s plans on that size do.
+///
+/// With `chunks: None` every call runs the whole product on `digits` (never the cost model's
+/// chunks, so a timing measures that size). With `Some((chunk_digits, c))` a `mul` runs in chunks
+/// of `c` limbs of the longer operand on `chunk_digits` wherever those are guaranteed for its pair
+/// and fit the plan's scratch, as a cached plan's chunked call does, else whole; the pair
+/// `(len_a, len_b)` itself must be chunked so, else `Imprecise`.
+#[cfg(feature = "std")]
+pub fn product_forced(
+    len_a: usize,
+    len_b: usize,
+    digits: usize,
+    chunks: Option<(usize, usize)>,
+    tuning: &Tuning,
+) -> Result<Product<'static>, FftError> {
+    if len_a == 0 || len_b == 0 {
+        return Product::new(len_a, len_b, tuning).map(|p| Product { chunks: Chunks::Whole, ..p });
+    }
+    let holds = len_a.checked_add(len_b).and_then(|limbs| limbs.checked_mul(4)).is_some_and(|need| need <= digits);
+    if !holds || find_product_digits(digits) != Some(digits) {
+        return Err(FftError::Imprecise { len_a, len_b });
+    }
+    let k = super::bound::error_k(digits / 2) as u128;
+    if !norm_within(norm_product(len_a, len_b), k * k, CHECKED_NORM_LIMIT) {
+        return Err(FftError::Imprecise { len_a, len_b });
+    }
+    let chunks = match chunks {
+        None => Chunks::Whole,
+        Some((chunk_digits, c)) if chunk_fits_size(len_a.min(len_b), c, chunk_digits, digits) => Chunks::Fixed(chunk_digits, c),
+        Some(_) => return Err(FftError::Imprecise { len_a, len_b }),
+    };
+    Ok(Product { digits, lens: (len_a, len_b), lent: None, tuning: *tuning, k_sq: k * k, chunks })
 }
 
 /// Run a `Product` multiply or square and also return the maximum rounding distance `max |x - round(x)|`
