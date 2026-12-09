@@ -714,9 +714,11 @@ pub(crate) fn trim(mut x: &[u64]) -> &[u64] {
 }
 
 // Top limb (+ max rounding distance when `ERR`), or `None` if per-call check cannot prove exact.
-// Everything that can finish a call without a transform runs first (trim, an all-zero operand, a
-// checked call its digit norms already reject), so twiddle tables are resolved, and cached ones
-// fetched or built, only for a transform that runs.
+// After the trim and an all-zero operand, a cached plan's chunked `mul` runs first: every chunk is
+// exact a priori, so it faces no per-call check (`bound.rs`, "Chunked lopsided products"). Only a
+// whole product then meets the early rejection a checked call's digit norms make, before any
+// transform. So twiddle tables are resolved, and cached ones fetched or built, only for transforms
+// that run.
 #[allow(clippy::too_many_arguments)]
 fn product_core<const ERR: bool>(
     a: &[u64],
@@ -796,8 +798,9 @@ fn chunking(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> 
     if !may_chunk(short, long) {
         return None;
     }
-    // The search takes 150-450 ns on the M1, a few percent of a small product, so each thread keeps
-    // its last answer: a caller repeating a shape searches once.
+    // A search takes 15-130 ns on the M1 (under load; `bound::search_chunk_plan`), a few percent of
+    // the smallest products it may chunk, so each thread keeps its last answer: a caller repeating a
+    // shape searches once.
     let key = (short, long, digits);
     LAST_CHUNKING.with(|last| match last.get() {
         (seen, found) if seen == key => found,
@@ -847,8 +850,9 @@ pub(crate) fn chunk_mode(mode: ChunkMode) {
 // `long` on cached tables of `chunk_digits` (`chunking`); returns the top limb as `product_core`
 // does. Each chunk runs `product_transform`'s ops on the pair `(chunk, short)`, which `chunking`
 // guarantees on that size (the short forward is reused, bit for bit), so every chunk's limbs are
-// exact and the overlap-add exact (`bound.rs`, "Chunked lopsided products"). `scratch` (aligned) holds the short operand's spectrum, the
-// chunk's (from a 64-byte boundary) and the overlap saved from `limbs` (`chunk_scratch_words`).
+// exact and the overlap-add exact (`bound.rs`, "Chunked lopsided products"). `scratch` (aligned)
+// holds the short operand's spectrum, the chunk's (from a 64-byte boundary) and the overlap saved
+// from `limbs` (`chunk_scratch_words`).
 #[cfg(feature = "std")]
 fn product_chunked(
     short: &[u64],
@@ -1177,6 +1181,10 @@ impl<'t> Product<'t> {
     /// [`table_len`](Product::table_len) `u64` words, which need not be zeroed). Never touches the
     /// process cache and allocates nothing.
     ///
+    /// A lent plan always runs the whole product: past the guaranteed range its
+    /// [`mul`](Product::mul) may return [`FftError::Unproven`] on operands for which a cached plan
+    /// (`Product::new`) of the same lengths returns `Ok`, by multiplying them in guaranteed chunks.
+    ///
     /// # Panics
     ///
     /// If the lengths plan and `tables` is shorter than their [`table_len`](Product::table_len).
@@ -1256,7 +1264,9 @@ impl<'t> Product<'t> {
     /// On a cached plan (`Product::new`), a lopsided pair may run in chunks of the longer operand on
     /// smaller transforms where the target's measured costs show that to be faster: each chunk is
     /// guaranteed exact a priori, so such a call returns `Ok` even past the plan's guaranteed range,
-    /// and the product is the same.
+    /// and the product is the same. A lent plan ([`new_in`](Product::new_in)), or a target without
+    /// measured costs, runs the whole product, so its result past that range may be `Unproven`
+    /// where a chunked call's is `Ok`.
     ///
     /// # Errors
     ///

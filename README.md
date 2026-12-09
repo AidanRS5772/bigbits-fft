@@ -114,9 +114,10 @@ A cached plan (`Product::new`) may instead multiply a lopsided pair in chunks of
 operand, on smaller transforms: the shorter operand is transformed once, and each chunk is one
 forward, one backward and an exact overlap-add of its limbs. Every chunk is guaranteed exact by
 the same bound, so a chunked call never returns `Unproven`, and the product is the same. It is
-chosen per call from the target's measured costs where it is faster by a margin (on AArch64 with
-`fcma`: 1.1-1.2x at `len_b = 8 len_a`, up to 1.6x at `100 x 10,000`); targets without measured
-costs, and lent plans (`new_in`), always run the whole product.
+chosen per call from the target's measured costs where it is faster by a margin (AArch64 with
+`fcma`, measured on an Apple M1: 1.1-1.2x at `len_b = 8 len_a`, up to 1.6x at `100 x 10,000`);
+targets without measured costs, and lent plans (`new_in`), always run the whole product, so past
+the guaranteed range they may return `Unproven` where a chunked call returns `Ok`.
 
 The precision suite (`src/precision_tests.rs`) checks every step against independent
 high-precision references:

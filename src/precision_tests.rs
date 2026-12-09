@@ -1228,6 +1228,85 @@ fn test_adversarial_products_at_the_boundary() {
     println!("products: worst {worst:.4} of the bound ({worst_at})");
 }
 
+// PERF2-M2: a cached plan's chunked lopsided products (`product_chunked`) with extreme balanced
+// digits at the guarantee's boundary. The boundary products above go through `product_raw`, which
+// never chunks; here each forced chunk is the longest its least size guarantees with the short
+// operand (`K^2 (4 short + 3)(4 c + 3)` within a few percent under `2^76`), over three and a half
+// chunks, and the operands are all `2^15 - 1`, all `-2^15`, alternating and random-sign digits, so
+// every chunk's coefficients peak near the bound. Both operand orders, every backend, held to the
+// schoolbook product; the model's own picks (`ChunkMode::Model`, chunked only where `PRODUCT_COST`
+// is measured) and `2048 x 16,384` in 4096-limb chunks on the same digits.
+#[test]
+fn test_chunked_products_at_the_boundary() {
+    use crate::product::{chunk_mode, ChunkMode, CHUNKED_RUNS};
+    let t = Tuning::default();
+    let mut rng = StdRng::seed_from_u64(37);
+    let sign = |b: bool| if b { MAX } else { -MAX - 1 };
+    let families = |l: usize, rng: &mut StdRng| -> Vec<Vec<i32>> {
+        let n = 4 * l;
+        let mut fams: Vec<Vec<i32>> = vec![
+            vec![MAX; n],
+            vec![-MAX - 1; n],
+            (0..n).map(|i| sign(i % 2 == 0)).collect(),
+            (0..n).map(|_| sign(rng.gen())).collect(),
+        ];
+        for d in &mut fams {
+            d[n - 1] = MAX;
+        }
+        fams
+    };
+    // The longest chunk of a `short`-limb product that the least size holding it guarantees: how
+    // `ChunkMode::Limbs` picks its size.
+    let boundary_chunk = |short: usize| {
+        let holds = |c: usize| {
+            find_product_plan_for(short + c, norm_product(short, c))
+                .is_some_and(|(_, k_sq)| norm_within(norm_product(short, c), k_sq, EXACT_NORM_LIMIT))
+        };
+        let c = max_lb(holds);
+        let (_, k_sq) = find_product_plan_for(short + c, norm_product(short, c)).unwrap();
+        assert!(holds(c) && !holds(c + 1), "{short}: {c} is not the guarantee's boundary");
+        assert!(norm_product(short, c) * k_sq >= EXACT_NORM_LIMIT / 8 * 7, "{short}: {c} not near the bound");
+        c
+    };
+    let mut cases: Vec<(usize, usize, ChunkMode)> = if RELEASE {
+        let at = |s: usize, c: usize| (s, 3 * c + c / 2 + 1, ChunkMode::Limbs(c));
+        [256, 2048, 6000].iter().map(|&s| at(s, boundary_chunk(s))).collect()
+    } else {
+        vec![(5, 141, ChunkMode::Limbs(40)), (64, 1051, ChunkMode::Limbs(300))]
+    };
+    if RELEASE {
+        cases.push((2048, 16_384, ChunkMode::Limbs(4096)));
+        cases.extend([(100, 10_000), (256, 16_384), (1000, 15_000)].map(|(s, l)| (s, l, ChunkMode::Model)));
+    } else {
+        cases.push((20, 400, ChunkMode::Model));
+    }
+    for (short, long, mode) in cases {
+        let p = Product::new(short, long, &t).unwrap();
+        let (fs, fl) = (families(short, &mut rng), families(long, &mut rng));
+        let mut pairs: Vec<(&Vec<i32>, &Vec<i32>)> = fs.iter().zip(&fl).collect();
+        pairs.push((&fs[0], &fl[1]));
+        for (k, (ds, dl)) in pairs.into_iter().enumerate() {
+            let (x, y) = (limbs_from_digits(ds), limbs_from_digits(dl));
+            let want = schoolbook(&x, &y);
+            for (a, b) in [(&x, &y), (&y, &x)] {
+                each_backend(|_, on| {
+                    let (mut out, mut scratch) = (vec![0u64; short + long], vec![0u64; p.scratch_len()]);
+                    let before = CHUNKED_RUNS.with(|r| r.get());
+                    chunk_mode(mode);
+                    let r = p.mul(a, b, &mut out, &mut scratch);
+                    chunk_mode(ChunkMode::Model);
+                    let chunked = CHUNKED_RUNS.with(|r| r.get()) > before;
+                    let what = format!("{short} x {long} family {k} under {mode:?} ({on}, {} first)", a.len());
+                    let expect_chunked = mode != ChunkMode::Model || (COST_TARGET && short + long >= 128);
+                    assert_eq!(chunked, expect_chunked, "{what}: chunked");
+                    assert_eq!(r, Ok(0), "{what}");
+                    assert!(out == want, "{what}: wrong product");
+                });
+            }
+        }
+    }
+}
+
 #[test]
 fn test_hill_climbed_products_stay_within_the_bound() {
     let l = if RELEASE { 1024 } else { 32 };

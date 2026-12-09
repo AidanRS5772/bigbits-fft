@@ -1165,6 +1165,10 @@ const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128)) -> (usi
 //   with fewer digits after trimming, has a smaller norm product. So every chunk is exact for every
 //   operand, the chunked path checks nothing and never returns `Unproven` (a pair that is only
 //   checked whole may be chunked: `Ok` where `Unproven` was allowed), and no bound constant is new.
+//   The chunked path runs before the whole product's early norm check (`product_core`), so a pair
+//   only checked whole, with operands whose digit norms that check rejects, is `Ok` on a cached plan
+//   that chunks it, and `Unproven` on a lent plan or an unmeasured target, which run it whole
+//   (documented on `Product::mul` and `new_in`): always the caller's gain, never a wrong `Ok`.
 // - **Overlap.** After the chunks below limb `at`, `out` holds `short * (long mod B^at) < B^(short + at)`;
 //   adding the next chunk's product (`< B^(short + len)`) at `at` leaves a sum below
 //   `B^(short + at + len)`, so the `u64` carry dies within the limbs that chunk wrote (or reaches the
@@ -1173,7 +1177,9 @@ const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128)) -> (usi
 //   pairs). A chunk runs one forward, the recombination, one backward and the scale: about three
 //   quarters of a `Product::mul` on its size. So `n` chunks cost `PRODUCT_COST(chunk) (4 + 3 (n - 1)) / 4`
 //   against the plan's own size's `PRODUCT_COST`, and a pair is chunked, on the least-cost chunk
-//   size, only where that is below the whole product's by `CHUNK_MARGIN_PCT` percent. On the M1 the
+//   size, only where that is below the whole product's by `CHUNK_MARGIN_PCT` percent. The costs, the
+//   three quarters and the margin were all measured on an Apple M1 (`PRODUCT_COST`'s target is any
+//   AArch64 build with `fcma`, other cores unmeasured, as for "Product plan cost"). On the M1 the
 //   model's `whole / chunked` came within 1-7% of the measured (interleaved runs under load, always
 //   on the optimistic side by at most 7%): 1.67 predicted for 1.60 measured at 100 x 10,000 (11
 //   chunks), 1.68 / 1.58 at 256 x 16,384, 1.16 / 1.12 at 1000 x 15,000, 1.14 / 1.11 at 1000 x 8000
@@ -1206,17 +1212,21 @@ pub(crate) const fn chunk_scratch_words(chunk_digits: usize, short: usize) -> us
     chunk_digits.next_multiple_of(8) + chunk_digits + short
 }
 
-// Whether chunks of `c` limbs on `FFT_ODD_PARTS[part] << twos` limbs are guaranteed by a `short`-limb
+// Whether chunks of `c` limbs on `size` limbs, of `K^2 = k_sq`, are guaranteed by a `short`-limb
 // operand, and their scratch fits a plan of `digits`.
 #[cfg(feature = "std")]
 #[inline(always)]
-pub(crate) const fn chunk_holds(short: usize, c: usize, part: usize, twos: u32, digits: usize) -> bool {
-    let size = FFT_ODD_PARTS[part] << twos;
+const fn chunk_fits(short: usize, c: usize, size: usize, k_sq: u128, digits: usize) -> bool {
     size >= short + c
         && chunk_scratch_words(4 * size, short) <= 2 * digits
-        && norm_within(norm_product(short, c), candidate_k_sq(part, twos), EXACT_NORM_LIMIT)
+        && norm_within(norm_product(short, c), k_sq, EXACT_NORM_LIMIT)
 }
 
+// `chunk_fits` on `FFT_ODD_PARTS[part] << twos` limbs (tests).
+#[cfg(all(test, feature = "std"))]
+pub(crate) const fn chunk_holds(short: usize, c: usize, part: usize, twos: u32, digits: usize) -> bool {
+    chunk_fits(short, c, FFT_ODD_PARTS[part] << twos, candidate_k_sq(part, twos), digits)
+}
 
 // Whether `short <= long` trimmed limbs may be chunked at all: a measured target, and past
 // `CHUNK_MIN_LIMBS` and `CHUNK_MIN_RATIO` (false in `const` on unmeasured targets).
@@ -1236,9 +1246,105 @@ pub(crate) const fn chunk_plan(short: usize, long: usize, digits: usize) -> Opti
     search_chunk_plan(short, long, digits)
 }
 
-// `chunk_plan`'s search, for a pair that `may_chunk`, over every chunk size with a cost that holds
-// `short + 1` limbs and fewer than `short + long`, guaranteed and within the plan's scratch: about
-// `10 log2(long / short)` sizes, 4-5 ns each on the M1 (`product.rs` keeps each thread's last answer).
+// The sizes `search_chunk_plan` walks, ascending: those with a measured cost below every larger
+// size's. A size some larger one costs no more than is never the better chunk size where that one
+// can be taken (more limbs a chunk, no more chunks, each no dearer), so leaving it out loses a pick
+// only where the larger size fails `chunk_fits` (past the guarantee or the plan's scratch) or would
+// take the long operand in one chunk; it halves the walk at small sizes, and over 96,800 shapes
+// lost none (`test_chunk_search_matches_a_full_walk`). Each holds the size, its `K^2`, its `PRODUCT_COST` entry (per limb) and
+// `floor_per_limb`, the least entry of it and every size above it: with costs ascending, no size from
+// there costs less than its own `cost + 3 long floor_per_limb` quarters.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+struct ChunkSize {
+    k_sq: u128,
+    size: u32,
+    per_limb: u16,
+    floor_per_limb: u16,
+}
+
+// Every size with a measured cost, by size: `(size, cost, per-limb entry, k_sq)`, and how many.
+#[cfg(feature = "std")]
+const MEASURED_SIZES: ([(usize, u64, u16, u128); FFT_ODD_PARTS.len() * COST_TWOS], usize) = {
+    let mut sizes = [(0usize, 0u64, 0u16, 0u128); FFT_ODD_PARTS.len() * COST_TWOS];
+    let (mut count, mut part) = (0, 0);
+    while part < FFT_ODD_PARTS.len() {
+        let mut twos = 0;
+        while twos < COST_TWOS {
+            let per_limb = PRODUCT_COST[part][twos];
+            if per_limb != 0 {
+                // Insertion by size: every size is distinct (a size is one `(part, twos)`).
+                let size = FFT_ODD_PARTS[part] << twos;
+                let mut at = count;
+                while at > 0 && sizes[at - 1].0 > size {
+                    sizes[at] = sizes[at - 1];
+                    at -= 1;
+                }
+                let cost = product_cost(part, twos as u32);
+                sizes[at] = (size, cost, per_limb, candidate_k_sq(part, twos as u32));
+                count += 1;
+            }
+            twos += 1;
+        }
+        part += 1;
+    }
+    (sizes, count)
+};
+
+// Whether `MEASURED_SIZES.0[at]` costs less than every larger size.
+#[cfg(feature = "std")]
+const fn on_frontier(at: usize) -> bool {
+    let (sizes, count) = MEASURED_SIZES;
+    let mut above = at + 1;
+    while above < count {
+        if sizes[above].1 <= sizes[at].1 {
+            return false;
+        }
+        above += 1;
+    }
+    true
+}
+
+#[cfg(feature = "std")]
+const CHUNK_SIZE_COUNT: usize = {
+    let (mut count, mut at) = (0, 0);
+    while at < MEASURED_SIZES.1 {
+        count += on_frontier(at) as usize;
+        at += 1;
+    }
+    count
+};
+
+#[cfg(feature = "std")]
+const CHUNK_SIZES: [ChunkSize; CHUNK_SIZE_COUNT] = {
+    let mut sizes = [ChunkSize { k_sq: 0, size: 0, per_limb: 0, floor_per_limb: 0 }; CHUNK_SIZE_COUNT];
+    let (mut count, mut at) = (0, 0);
+    while at < MEASURED_SIZES.1 {
+        if on_frontier(at) {
+            let (size, _, per_limb, k_sq) = MEASURED_SIZES.0[at];
+            assert!(size as u64 <= u32::MAX as u64);
+            sizes[count] = ChunkSize { k_sq, size: size as u32, per_limb, floor_per_limb: per_limb };
+            count += 1;
+        }
+        at += 1;
+    }
+    let mut at = CHUNK_SIZE_COUNT;
+    while at > 1 {
+        at -= 1;
+        if sizes[at].floor_per_limb < sizes[at - 1].floor_per_limb {
+            sizes[at - 1].floor_per_limb = sizes[at].floor_per_limb;
+        }
+    }
+    sizes
+};
+
+// `chunk_plan`'s search, for a pair that `may_chunk`: among the chunk sizes with a cost that hold
+// `short + 1` limbs and fewer than `short + long`, guaranteed and within the plan's scratch, the one
+// whose chunks cost least, if below the whole product's by `CHUNK_MARGIN_PCT`. It walks
+// `CHUNK_SIZES` up from `short + 1`, and stops once a size's floors show that no size from there can
+// win: `n = ceil(long / c)` chunks of `c <= size` limbs cost `cost (1 + 3 n) >= cost + 3 long
+// per_limb` quarters. A search takes 15-130 ns on the M1 (under load; `product.rs` keeps each
+// thread's last answer).
 #[cfg(feature = "std")]
 #[inline(never)]
 pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> {
@@ -1247,27 +1353,37 @@ pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize) 
     if whole == 0 {
         return None;
     }
-    // Costs in quarters, so `n` chunks are `cost (4 + 3 (n - 1))`; under `2^42 * 2^66`, no overflow.
+    // Costs in quarters, so `n` chunks are `cost (4 + 3 (n - 1)) = cost (1 + 3 n)`. A cost is under
+    // `2^42` and `3 long` under `2^66`, so no product below exceeds `2^109`: no overflow.
     let (mut best, mut best_cost) = ((0usize, 0usize), 4 * whole * (100 - CHUNK_MARGIN_PCT) / 100);
-    let mut part = 0;
-    while part < FFT_ODD_PARTS.len() {
-        let Some((mut size, mut twos)) = next_part_size(short + 1, FFT_ODD_PARTS[part]) else {
-            part += 1;
-            continue;
-        };
-        while size < short + long && (twos as usize) < COST_TWOS {
-            let cost = product_cost(part, twos) as u128;
-            if cost != 0 && 4 * cost < best_cost {
-                let c = size - short;
-                let total = cost * (4 + 3 * (long.div_ceil(c) as u128 - 1));
-                if total < best_cost && chunk_holds(short, c, part, twos, digits) {
-                    (best, best_cost) = ((4 * size, c), total);
-                }
-            }
-            size *= 2;
-            twos += 1;
+    let long_q = 3 * long as u128;
+    // The first size above `short` (binary search; no size on an unmeasured target).
+    let sizes = &CHUNK_SIZES;
+    let (mut at, mut hi) = (0, sizes.len());
+    while at < hi {
+        let mid = (at + hi) / 2;
+        if sizes[mid].size as usize <= short {
+            at = mid + 1;
+        } else {
+            hi = mid;
         }
-        part += 1;
+    }
+    while at < sizes.len() {
+        let e = sizes[at];
+        let size = e.size as usize;
+        let cost = e.per_limb as u128 * size as u128;
+        if size >= short + long || cost + long_q * e.floor_per_limb as u128 >= best_cost {
+            break;
+        }
+        // `n >= long / c` chunks cost at least `cost (c + 3 long) / c`: no division unless that wins.
+        let c = size - short;
+        if cost * (c as u128 + long_q) < best_cost * c as u128 {
+            let total = cost * (1 + 3 * long.div_ceil(c) as u128);
+            if total < best_cost && chunk_fits(short, c, size, e.k_sq, digits) {
+                (best, best_cost) = ((4 * size, c), total);
+            }
+        }
+        at += 1;
     }
     if best.0 != 0 { Some(best) } else { None }
 }

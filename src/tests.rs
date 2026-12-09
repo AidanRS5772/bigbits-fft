@@ -1924,6 +1924,73 @@ fn test_chunk_model_choices() {
     }
 }
 
+// The search walks only the cost frontier and stops early on its floors; it must pick what a walk
+// over every measured size picks (least `cost (1 + 3 n)` below the margin, guaranteed and within the
+// scratch), except where that walk's pick is a size some larger one costs no more than (left out of
+// the frontier, which loses it only when the larger size does not hold). Shapes from 1 to 100,000
+// limbs, near-Fibonacci ratios, on their own plans and on larger plans' digits.
+#[test]
+fn test_chunk_search_matches_a_full_walk() {
+    use crate::bound::{chunk_holds, chunk_plan, may_chunk, product_cost, CHUNK_MARGIN_PCT};
+    use crate::size::{size_parts, FFT_ODD_PARTS};
+    let t = Tuning::default();
+    let mut sizes: Vec<(usize, usize, u32, u128)> = (0..FFT_ODD_PARTS.len())
+        .flat_map(|part| (0..32u32).map(move |twos| (part, twos)))
+        .filter_map(|(part, twos)| {
+            let cost = product_cost(part, twos) as u128;
+            (cost != 0).then(|| (FFT_ODD_PARTS[part] << twos, part, twos, cost))
+        })
+        .collect();
+    sizes.sort();
+    let dominated = |size: usize, cost: u128| sizes.iter().any(|&(s, _, _, c)| s > size && c <= cost);
+    let full_walk = |short: usize, long: usize, digits: usize| -> Option<(usize, u128)> {
+        let (part, twos) = size_parts(digits / 4)?;
+        let whole = product_cost(part, twos as u32) as u128;
+        let mut best: Option<(usize, u128)> = None;
+        for &(size, part, twos, cost) in &sizes {
+            if size <= short || size >= short + long {
+                continue;
+            }
+            let c = size - short;
+            let total = cost * (1 + 3 * long.div_ceil(c) as u128);
+            let wins = 100 * total < 4 * whole * (100 - CHUNK_MARGIN_PCT) && best.is_none_or(|(_, b)| total < b);
+            if wins && chunk_holds(short, c, part, twos, digits) {
+                best = Some((size, total));
+            }
+        }
+        best
+    };
+    let mut lens = vec![1usize, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181, 6765];
+    lens.extend([10_946, 17_711, 28_657, 46_368, 75_025, 100_000, 64, 100, 512, 800, 1000, 2048, 10_000, 16_384]);
+    let (mut searched, mut chunked) = (0, 0);
+    for &la in &lens {
+        for &lb in lens.iter().filter(|&&lb| lb >= la) {
+            let Ok(own) = Product::new(la, lb, &t) else { continue };
+            let larger = Product::new(lb, lb, &t).map_or(own.digits(), |p| p.digits());
+            for (short, long, digits) in [(la, lb, own.digits()), (la.div_ceil(2), lb, own.digits()), (la, lb, larger)] {
+                let got = chunk_plan(short, long, digits);
+                if !may_chunk(short, long) {
+                    assert_eq!(got, None, "{short} x {long}");
+                    continue;
+                }
+                let want = full_walk(short, long, digits);
+                searched += 1;
+                chunked += usize::from(got.is_some());
+                match (got, want) {
+                    (Some((d, c)), Some((size, _))) if d == 4 * size => assert_eq!(c, size - short),
+                    (_, Some((size, total))) => {
+                        let cost = sizes.iter().find(|e| e.0 == size).unwrap().3;
+                        assert!(dominated(size, cost), "{short} x {long} on {digits}: {got:?}, not {size} ({total})");
+                    }
+                    (got, None) => assert_eq!(got, None, "{short} x {long} on {digits}"),
+                }
+            }
+        }
+    }
+    let measured = cfg!(all(target_arch = "aarch64", target_feature = "fcma"));
+    assert!((searched > 500 && chunked > 100) == measured, "{chunked} of {searched} chunked");
+}
+
 // Chunk seams: chunk lengths from 1 to past the long operand (one chunk), short operands of 1 to 9
 // limbs (shorter than, equal to and longer than a chunk), a partial last chunk, all-zero and
 // trailing-zero chunks, trailing zeros on either operand, and balanced-digit extremes (`0x8000`,
