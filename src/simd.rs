@@ -746,6 +746,22 @@ pub(crate) trait Lanes: Copy {
     unsafe fn store_real_as_complex(dst: *mut Complex, re: Self) {
         Self::store_complex(dst, re, Self::splat(0.0));
     }
+    // Store each lane's `z = (re, im)` as the 4-point quadrant `[z, -z, -i z, +i z]` =
+    // `[(re, im), (-re, -im), (im, -re), (-im, re)]` at `dst[4 j..4 j + 4]`, where `j` is the slot
+    // `store_complex(dst, re, im)` would give the lane (`Product` recombination's bit-reversed
+    // quadrants, `twiddles::fill_blocks_quad_on`). Copies and sign flips only, so every backend
+    // writes the scalar form's bits. The default goes through `store_complex` and the scalar form;
+    // every backend overrides it with shuffles.
+    #[inline(always)]
+    unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
+        let mut tmp = [Complex::ZERO; MAX_LANES];
+        Self::store_complex(tmp.as_mut_ptr(), re, im);
+        let mut j = 0;
+        while j < Self::N {
+            f64::store_quads(dst.add(4 * j), tmp[j].re, tmp[j].im);
+            j += 1;
+        }
+    }
     // Load `N` `i64` (memory order) converted exactly as `v as f64` (round to nearest, ties to
     // even), with a magnitude hint `h`: `h == 0` iff every lane is 0, and `h > 2^53` whenever some
     // `|v| > 2^53` (`h` may exceed `2^53` spuriously; callers then recheck lanes one by one).
@@ -1201,6 +1217,13 @@ impl Lanes for f64 {
         *dst = Complex { re, im };
     }
     #[inline(always)]
+    unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
+        *dst = Complex { re, im };
+        *dst.add(1) = Complex { re: -re, im: -im };
+        *dst.add(2) = Complex { re: im, im: -re };
+        *dst.add(3) = Complex { re: -im, im: re };
+    }
+    #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
         self + rhs
     }
@@ -1296,6 +1319,24 @@ impl Lanes for Neon {
         let p = dst as *mut f64;
         vst1q_f64(p, vtrn1q_f64(re.0, im.0));
         vst1q_f64(p.sub(2), vtrn2q_f64(re.0, im.0));
+    }
+    // Lanes are in memory order: lane `j`'s `z = (re, im)` and `-i z = (im, -re)` are `TRN`s of
+    // `re`, `im` and `-re`, each quadrant four 16-byte stores of `z`, `-z`, `-i z`, `-(-i z)`.
+    #[inline(always)]
+    unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
+        use core::arch::aarch64::*;
+        let p = dst as *mut f64;
+        let nre = vnegq_f64(re.0);
+        let (z0, z1) = (vtrn1q_f64(re.0, im.0), vtrn2q_f64(re.0, im.0));
+        let (w0, w1) = (vtrn1q_f64(im.0, nre), vtrn2q_f64(im.0, nre));
+        vst1q_f64(p, z0);
+        vst1q_f64(p.add(2), vnegq_f64(z0));
+        vst1q_f64(p.add(4), w0);
+        vst1q_f64(p.add(6), vnegq_f64(w0));
+        vst1q_f64(p.add(8), z1);
+        vst1q_f64(p.add(10), vnegq_f64(z1));
+        vst1q_f64(p.add(12), w1);
+        vst1q_f64(p.add(14), vnegq_f64(w1));
     }
     // `SCVTF` rounds to nearest-even under the default FPCR, as `v as f64` does. `vabsq_s64`
     // wraps `i64::MIN` to itself, whose `u64` view `2^63` equals `unsigned_abs`.
@@ -2347,6 +2388,23 @@ impl Lanes for Wasm {
         v128_store(p, i64x2_shuffle::<0, 2>(re.0, im.0));
         v128_store(p.sub(1), i64x2_shuffle::<1, 3>(re.0, im.0));
     }
+    // Lanes are in memory order, as on NEON: shuffles of `re`, `im` and `-re`, four stores a lane.
+    #[inline(always)]
+    unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
+        use core::arch::wasm32::*;
+        let p = dst as *mut v128;
+        let nre = f64x2_neg(re.0);
+        let (z0, z1) = (i64x2_shuffle::<0, 2>(re.0, im.0), i64x2_shuffle::<1, 3>(re.0, im.0));
+        let (w0, w1) = (i64x2_shuffle::<0, 2>(im.0, nre), i64x2_shuffle::<1, 3>(im.0, nre));
+        v128_store(p, z0);
+        v128_store(p.add(1), f64x2_neg(z0));
+        v128_store(p.add(2), w0);
+        v128_store(p.add(3), f64x2_neg(w0));
+        v128_store(p.add(4), z1);
+        v128_store(p.add(5), f64x2_neg(z1));
+        v128_store(p.add(6), w1);
+        v128_store(p.add(7), f64x2_neg(w1));
+    }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
         Wasm(core::arch::wasm32::f64x2_add(self.0, rhs.0))
@@ -2680,6 +2738,22 @@ unsafe fn avx2_odd_loop<const R: usize, const ZP: bool, const PF: bool>(
     }
 }
 
+// The quadrants `[z, -z, w, -w]` of two complex points `a` and `b` (`z = [z_a | z_b]` and
+// `w = [w_a | w_b]` by 128-bit half) at `p[0..8]` (`a`) and `p[8..16]` (`b`): one half swap of each
+// vector and sign-bit `XOR`s, then blends (no further cross-lane shuffle). `Lanes::store_quads`
+// for AVX2 and, by 256-bit quarter, AVX-512.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_store_quad_pair(p: *mut f64, z: core::arch::x86_64::__m256d, w: core::arch::x86_64::__m256d) {
+    use core::arch::x86_64::*;
+    let sign = _mm256_set1_pd(-0.0);
+    let (z_sw, w_sw) = (_mm256_permute2f128_pd::<0x01>(z, z), _mm256_permute2f128_pd::<0x01>(w, w));
+    _mm256_storeu_pd(p, _mm256_blend_pd::<0b1100>(z, _mm256_xor_pd(z_sw, sign)));
+    _mm256_storeu_pd(p.add(4), _mm256_blend_pd::<0b1100>(w, _mm256_xor_pd(w_sw, sign)));
+    _mm256_storeu_pd(p.add(8), _mm256_blend_pd::<0b1100>(z_sw, _mm256_xor_pd(z, sign)));
+    _mm256_storeu_pd(p.add(12), _mm256_blend_pd::<0b1100>(w_sw, _mm256_xor_pd(w, sign)));
+}
+
 #[cfg(target_arch = "x86_64")]
 macro_rules! impl_avx2_lanes {
     ($name:ident $(, { $($extra:tt)* })?) => {
@@ -2740,6 +2814,16 @@ macro_rules! impl_avx2_lanes {
                 let p = dst as *mut f64;
                 _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(lo, hi));
                 _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x31>(lo, hi));
+            }
+            // `store_complex`'s unpacks give points `[0 | 1]` and `[2 | 3]` by 128-bit half; the
+            // same unpacks of `im` and `-re` give their `-i z`.
+            #[inline(always)]
+            unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
+                use core::arch::x86_64::*;
+                let p = dst as *mut f64;
+                let nre = re.vneg().0;
+                avx2_store_quad_pair(p, _mm256_unpacklo_pd(re.0, im.0), _mm256_unpacklo_pd(im.0, nre));
+                avx2_store_quad_pair(p.add(16), _mm256_unpackhi_pd(re.0, im.0), _mm256_unpackhi_pd(im.0, nre));
             }
             // AVX2 has no `i64 -> f64` convert. When every lane lies in `[-2^51, 2^51)`, `v + 2^51`
             // fits the low 52 bits, OR-ing in the exponent of `2^52` makes the double
@@ -3369,6 +3453,20 @@ impl Lanes for Avx512 {
         _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x31>(alo, ahi));
         _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x20>(blo, bhi));
         _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(blo, bhi));
+    }
+    // `store_complex`'s unpacks give points `[0 | 1 | 2 | 3]` and `[4 | 5 | 6 | 7]` by 128-bit
+    // lane; each 256-bit half is written as in the AVX2 override.
+    #[inline(always)]
+    unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
+        use core::arch::x86_64::*;
+        let p = dst as *mut f64;
+        let nre = re.vneg().0;
+        let (z_lo, z_hi) = (_mm512_unpacklo_pd(re.0, im.0), _mm512_unpackhi_pd(re.0, im.0));
+        let (w_lo, w_hi) = (_mm512_unpacklo_pd(im.0, nre), _mm512_unpackhi_pd(im.0, nre));
+        avx2_store_quad_pair(p, _mm512_castpd512_pd256(z_lo), _mm512_castpd512_pd256(w_lo));
+        avx2_store_quad_pair(p.add(16), _mm512_extractf64x4_pd::<1>(z_lo), _mm512_extractf64x4_pd::<1>(w_lo));
+        avx2_store_quad_pair(p.add(32), _mm512_castpd512_pd256(z_hi), _mm512_castpd512_pd256(w_hi));
+        avx2_store_quad_pair(p.add(48), _mm512_extractf64x4_pd::<1>(z_hi), _mm512_extractf64x4_pd::<1>(w_hi));
     }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
