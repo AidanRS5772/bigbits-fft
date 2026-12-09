@@ -750,8 +750,10 @@ pub(crate) trait Lanes: Copy {
     // `[(re, im), (-re, -im), (im, -re), (-im, re)]` at `dst[4 j..4 j + 4]`, where `j` is the slot
     // `store_complex(dst, re, im)` would give the lane (`Product` recombination's bit-reversed
     // quadrants, `twiddles::fill_blocks_quad_on`). Copies and sign flips only, so every backend
-    // writes the scalar form's bits. The default goes through `store_complex` and the scalar form;
-    // every backend overrides it with shuffles.
+    // writes the scalar form's bits. The default goes through `store_complex` and the scalar form.
+    // Every shipping backend overrides it (scalar `f64` with direct writes, the SIMD backends with
+    // shuffles); the test-only `Emu8` (`twiddles/legacy.rs`) keeps the default, so
+    // `test_generators_at_eight_lanes_match_scalar` runs it.
     #[inline(always)]
     unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
         let mut tmp = [Complex::ZERO; MAX_LANES];

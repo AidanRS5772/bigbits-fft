@@ -1584,7 +1584,10 @@ fn test_simd_store_quads_match_scalar() {
                 V::store_quads(got.as_mut_ptr().add(1), re, im);
             }
             assert!(same_bits(&got[1..4 * V::N + 1], &want[1..4 * V::N + 1]), "{name} quadrants, seed {seed}");
-            assert!(got[0].re.is_nan() && got[0].im == 7.0 && got[4 * V::N + 1].re.is_nan(), "{name} wrote outside");
+            assert!(
+                got[0].re.is_nan() && got[0].im == 7.0 && got[4 * V::N + 1].re.is_nan() && got[4 * V::N + 1].im == 7.0,
+                "{name} wrote outside"
+            );
         }
         let z = Complex { re: 0.25, im: -3.0 };
         let mut quad = [Complex::ZERO; 4];
