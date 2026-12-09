@@ -1561,6 +1561,58 @@ fn test_simd_scale_and_accumulate_matches_i128() {
     }
 }
 
+// PERF-H2: every SIMD `Lanes::store_quads` writes, bit for bit, the scalar quadrants
+// `[z, -z, -i z, +i z]` of the points `store_complex` would write, signed zeros and subnormals
+// included, and nothing outside its `4 N` slots.
+#[test]
+fn test_simd_store_quads_match_scalar() {
+    use crate::simd::Lanes;
+    fn check<V: Lanes>(name: &str) {
+        for seed in 0..64 {
+            let src = awkward_vec(V::N, 900 + seed);
+            let mut want = vec![Complex::ZERO; 4 * V::N + 2];
+            let mut got = vec![Complex { re: f64::NAN, im: 7.0 }; 4 * V::N + 2];
+            want[0] = got[0];
+            want[4 * V::N + 1] = got[4 * V::N + 1];
+            for (j, z) in src.iter().enumerate() {
+                // SAFETY: `want` holds `4 N + 2` points.
+                unsafe { f64::store_quads(want.as_mut_ptr().add(1 + 4 * j), z.re, z.im) };
+            }
+            // SAFETY: `src` holds `N` points and `got` `4 N + 2`.
+            unsafe {
+                let (re, im) = V::load_complex(src.as_ptr());
+                V::store_quads(got.as_mut_ptr().add(1), re, im);
+            }
+            assert!(same_bits(&got[1..4 * V::N + 1], &want[1..4 * V::N + 1]), "{name} quadrants, seed {seed}");
+            assert!(
+                got[0].re.is_nan() && got[0].im == 7.0 && got[4 * V::N + 1].re.is_nan() && got[4 * V::N + 1].im == 7.0,
+                "{name} wrote outside"
+            );
+        }
+        let z = Complex { re: 0.25, im: -3.0 };
+        let mut quad = [Complex::ZERO; 4];
+        // SAFETY: `quad` holds 4 points.
+        unsafe { f64::store_quads(quad.as_mut_ptr(), z.re, z.im) };
+        assert!(same_bits(&quad, &[z, -z, Complex { re: z.im, im: -z.re }, Complex { re: -z.im, im: z.re }]), "{name} scalar form");
+    }
+    check::<f64>("scalar");
+    #[cfg(target_arch = "aarch64")]
+    check::<crate::simd::Neon>("NEON");
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check::<crate::simd::Wasm>("simd128");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        check::<crate::simd::Avx2NoFma>("AVX2 unfused");
+        if std::arch::is_x86_feature_detected!("fma") {
+            check::<crate::simd::Avx2>("AVX2+FMA");
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        check::<crate::simd::Avx512>("AVX-512F");
+    }
+}
+
 fn same_bits(a: &[Complex], b: &[Complex]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.re.to_bits() == y.re.to_bits() && x.im.to_bits() == y.im.to_bits())
 }

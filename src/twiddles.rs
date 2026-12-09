@@ -430,8 +430,10 @@ impl SoaBases {
         out.assume_init_ref()
     }
 
+    // `dst[i] = round(bases[i] * a)` (`i < len`), or with `QUAD` each product's quadrant
+    // `[z, -z, -i z, +i z]` at `dst[4 i..4 i + 4]` (`Lanes::store_quads`: the same bits either way).
     #[inline(always)]
-    unsafe fn round_products<V: Lanes>(
+    unsafe fn round_products<V: Lanes, const QUAD: bool>(
         &self,
         bases_hi: *const Complex,
         bases_lo: *const Complex,
@@ -453,11 +455,22 @@ impl SoaBases {
                 V::load(li.add(i)),
                 a,
             );
-            V::store_complex(dst.add(i), s.vadd(re_tail), t.vadd(im_tail));
+            if QUAD {
+                V::store_quads(dst.add(4 * i), s.vadd(re_tail), t.vadd(im_tail));
+            } else {
+                V::store_complex(dst.add(i), s.vadd(re_tail), t.vadd(im_tail));
+            }
             i += V::N;
         }
         while i < len {
-            mul_dd_lanes::<f64, false>(bases_hi.add(i), bases_lo.add(i), a, dst.add(i), dst.add(i));
+            if QUAD {
+                let mut z = Complex::ZERO;
+                let zp = &raw mut z;
+                mul_dd_lanes::<f64, false>(bases_hi.add(i), bases_lo.add(i), a, zp, zp);
+                f64::store_quads(dst.add(4 * i), z.re, z.im);
+            } else {
+                mul_dd_lanes::<f64, false>(bases_hi.add(i), bases_lo.add(i), a, dst.add(i), dst.add(i));
+            }
             i += 1;
         }
     }
@@ -509,7 +522,7 @@ unsafe fn fill_roots_on<V: Lanes>(oracle: &RootOracle, order: usize, step: usize
             if b == 0 && c == 0 {
                 core::ptr::copy_nonoverlapping(bhp, chunk.as_mut_ptr(), chunk.len());
             } else {
-                soa.round_products::<V>(bhp, blp, dd_at_ptr(ch_hi, ch_lo, c), chunk.as_mut_ptr(), chunk.len());
+                soa.round_products::<V, false>(bhp, blp, dd_at_ptr(ch_hi, ch_lo, c), chunk.as_mut_ptr(), chunk.len());
             }
         }
     }
@@ -865,21 +878,14 @@ unsafe fn fill_blocks_quad_on<V: Lanes>(
 ) {
     debug_assert!(dst.len() == 4 * groups);
     let (dp, bits) = (dst.as_mut_ptr(), core.trailing_zeros());
-    let write_quad = |out: *mut Complex, z: Complex| {
-        *out = z;
-        *out.add(1) = Complex { re: -z.re, im: -z.im };
-        *out.add(2) = Complex { re: z.im, im: -z.re };
-        *out.add(3) = Complex { re: -z.im, im: z.re };
-    };
     if groups == 1 {
-        write_quad(dp, oracle.root_of_on::<V>(turned_bits(base, bits), core).round());
+        let z = oracle.root_of_on::<V>(turned_bits(base, bits), core).round();
+        f64::store_quads(dp, z.re, z.im);
         return;
     }
     let mut ahi = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
     let mut alo = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
-    let mut tmp = [MaybeUninit::<Complex>::uninit(); ANCHOR_BLOCK];
     let (ahp, alp) = (ahi.as_mut_ptr() as *mut Complex, alo.as_mut_ptr() as *mut Complex);
-    let tp = tmp.as_mut_ptr() as *mut Complex;
     let block_groups = ANCHOR_BLOCK * ANCHOR_BLOCK;
     let (mut b, mut done) = (0, 0);
     while done < groups {
@@ -893,13 +899,7 @@ unsafe fn fill_blocks_quad_on<V: Lanes>(
         while c < chunks {
             let clen = (b_groups - c_off).min(ANCHOR_BLOCK);
             let a = if chunks == 1 { a_b } else { dd_at_ptr(ahp, alp, c) };
-            soa.round_products::<V>(bases_hi, bases_lo, a, tp, clen);
-            let out = dp.add(4 * (done + c_off));
-            let mut k = 0;
-            while k < clen {
-                write_quad(out.add(4 * k), *tp.add(k));
-                k += 1;
-            }
+            soa.round_products::<V, true>(bases_hi, bases_lo, a, dp.add(4 * (done + c_off)), clen);
             c += 1;
             c_off += clen;
         }
