@@ -116,19 +116,19 @@ impl core::fmt::Display for FftError {
         match self {
             FftError::TooLarge { coefficients } => write!(
                 f,
-                "{coefficients} coefficients need a transform past the largest planned (at most 2^36 points, a power-of-two part below 2^32, every buffer within `isize::MAX` bytes, and a limb plan's within its linear bounds)"
+                "{coefficients} coefficients need a transform past the largest planned (at most 2^36 points, a power-of-two part below 2^32, every buffer within `isize::MAX` bytes)"
             ),
             FftError::NotASize { n } => write!(
                 f,
-                "{n} points (for a limb plan, {n} limbs of 2 points each) is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len`, `SpectrumPlan::cyclic_len` or `limb::SpectrumPlan::cyclic_len` gives the least that is)"
+                "{n} points is not a supported transform size (`o * 2^k` with `o` in {{1, 3, 5, 7, 9, 15, 21, 25, 27, 45}}; `Convolution::cyclic_len` or `SpectrumPlan::cyclic_len` gives the least that is)"
             ),
             FftError::Imprecise { len_a, len_b } => write!(
                 f,
-                "a product of {len_a} and {len_b} limbs (for a limb plan: {len_a} limbs at term weight {len_b}) is past what f64 transforms provably keep exact; use an NTT"
+                "a product of {len_a} and {len_b} limbs is past what f64 transforms provably keep exact; use an NTT"
             ),
             FftError::Unproven { len_a, len_b } => write!(
                 f,
-                "a product of {len_a} and {len_b} limbs (for a limb spectrum, its heaviest term's operands) could not be proven exact for these operands; use an NTT"
+                "a product of {len_a} and {len_b} limbs could not be proven exact for these operands; use an NTT"
             ),
             FftError::UnprovenSpectrum { len } => write!(
                 f,

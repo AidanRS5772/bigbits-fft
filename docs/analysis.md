@@ -911,11 +911,11 @@ No new bug at Critical, High or Medium. Every fuzzer came back clean outside the
 
 ## Status after the analysis-fixes branch
 
-Performance items still open or newly closed at `analysis-fixes` 448443d. "Pending x86" means a candidate branch exists and merges only after the user's `scripts/x86-gate.sh` numbers on an AVX2+FMA machine.
+Performance items still open or newly closed at `analysis-fixes` 448443d. Commit hashes are on `analysis-fixes`. Branch names are the local, unpushed work branches planned for each open item; when this was written some held candidate commits and others were still in progress, so check a branch before relying on it. "Pending x86" means the item merges only after the user's `scripts/x86-gate.sh` numbers on an AVX2+FMA machine.
 
 - **PERF-H2**: power-of-two squaring chains closed, won't fix. They would change twiddle rounding, and tables must stay bit-identical on every backend (9202d04). SIMD `write_quad` has a candidate on `wave4/write-quad`.
 - **PERF2-M1**: radix-25 closed, measured slower on the M1 (fused, 1.5-2.3x slower from 12,800 points; 059e676). The AVX2 fused radix-9 (removed in 594e5ed) is pending x86 on `wave4/x86-pass9`. The AVX2+FMA `TOP_RADIX8` is pending x86 on `wave3/r1b-enable`.
-- **PERF2-H3**: radix-16 sweeps are built and off on every backend (slower on the M1; 52915e7). AVX2 sweeps are pending x86 on `wave4/x86-sweep16`.
+- **PERF2-H3**: radix-16 sweeps are built and off on every backend (slower on the M1; 52915e7). AVX2 sweeps are planned on `wave4/x86-sweep16` and then pending x86.
 - **PERF2-L2**: done on AArch64 with `fcma` (per-size cost table; 1307127). x86 still takes the least size, pending the cost harness and an x86 table (`wave4/x86-cost`).
 - **PERF-M3 / PERF-H3**: the NEON AoS hooks are done (1a3725e). The AVX2 AoS recombine and pointwise paths are pending x86 on `wave4/x86-aos`.
 - **PERF-M8**: the NEON items are done. The WASM items (complex load/store shuffles, `leaf_16_fast`, `scale_and_accumulate_4`) are on `wave4/wasm-kernels`. Dekker `two_prod` on wasm is closed, won't fix: `simd128` has no deterministic FMA, and bit-identical tables need an error-free product.
