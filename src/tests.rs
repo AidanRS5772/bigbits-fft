@@ -1483,75 +1483,98 @@ fn test_spectrum_expanded_operations_and_edge_cases() {
     assert_eq!(rep.reach(), usize::MAX);
 }
 
-// PERF-M8: every SIMD `Lanes::scale_and_accumulate_4` (NEON on AArch64; AVX2 with and without FMA on
-// x86-64 when the CPU has it) against an `i128` oracle: limbs, carry and `CHECK` distance, over
-// digits up to `|d| < 2^50` (the bound's limit), signed fractions, and exact ties (to even).
+// PERF-M8: every SIMD `Lanes::scale_and_accumulate_4` (NEON on AArch64; simd128 on wasm32; AVX2 with
+// and without FMA on x86-64 when the CPU has it) against an `i128` oracle: limbs, carry and `CHECK`
+// distance, over digits up to `|d| < 2^50` (the bound's limit), signed fractions, and exact ties (to
+// even). The power-of-two scale keeps every `fl(c / scale)` exact; the others (`1 / scale` inexact,
+// as for every transform length with an odd part) and arbitrary fractions take each digit from the
+// generic loop's own rounding, `V::fmadd(c, inv_s, ROUND_MAGIC)` (fused where `V` fuses), and the
+// distance from `fl(c inv_s)`, as the generic loop does; the coefficients start at even and odd points.
 #[test]
 fn test_simd_scale_and_accumulate_matches_i128() {
-    use crate::simd::Lanes;
+    use crate::simd::{magic_unbias_i64, Lanes, MAX_LANES, ROUND_MAGIC};
     fn check<V: Lanes>(name: &str) {
         let mut rng = StdRng::seed_from_u64(77);
-        const SCALE: f64 = 64.0;
-        for case in 0..400 {
-            let limbs = 4 * (1 + case % 6);
-            let top = match case % 4 {
-                0 => 1i64 << 50,
-                1 => 1 << 17,
-                2 => 1 << 33,
-                _ => 2,
-            };
-            let mut coefs = vec![0.0f64; 4 * limbs];
-            let mut digits = vec![0i64; 4 * limbs];
-            let mut want_dist = 0.0f64;
-            for (c, d) in coefs.iter_mut().zip(&mut digits) {
-                let n = rng.gen_range(1 - top..top);
-                // A fraction in (-1/2, 1/2), or an exact tie, which rounds to even.
-                let frac = match rng.gen_range(0..8) {
-                    0 => 0.5,
-                    1 => -0.5,
-                    2 => 0.0,
-                    _ => rng.gen_range(-31i32..=31) as f64 / 64.0,
+        // The generic loop's digit of `c`: `fmadd(c, inv_s, magic)`, unbiased.
+        let digit = |c: f64, inv_s: f64| {
+            let mut t = [0.0f64; MAX_LANES];
+            // SAFETY: `t` holds `MAX_LANES >= V::N` values.
+            unsafe { V::splat(c).fmadd(V::splat(inv_s), V::splat(ROUND_MAGIC)).store(t.as_mut_ptr()) };
+            magic_unbias_i64(t[0])
+        };
+        for scale in [64.0, 3.0, 48.0, 96.0, 640.0, 45.0 * 512.0, 1536.0, 20480.0] {
+            let inv_s = 1.0 / scale;
+            for case in 0..400 {
+                let limbs = 4 * (1 + case % 6);
+                let top = match case % 4 {
+                    0 => 1i64 << 50,
+                    1 => 1 << 17,
+                    2 => 1 << 33,
+                    _ => 2,
                 };
-                let s = n as f64 + frac;
-                if s.abs() >= (1u64 << 50) as f64 {
-                    continue;
-                }
-                *d = round_ties_even(s) as i64;
-                want_dist = want_dist.max((s - *d as f64).abs());
-                *c = s * SCALE;
-            }
-            let carry = rng.gen_range(-(1i64 << 40)..(1i64 << 40));
-            let mut want_carry = carry as i128;
-            let want: Vec<u64> = digits
-                .chunks_exact(4)
-                .map(|d| {
-                    let v = d.iter().rev().fold(0i128, |acc, &x| (acc << 16) + x as i128) + want_carry;
-                    want_carry = v >> 64;
-                    v as u64
-                })
-                .collect();
-            for check in [false, true] {
-                let mut out = vec![0u64; limbs];
-                let (mut c, mut dist) = (carry, 0.0f64);
-                // SAFETY: `coefs` holds `4 * limbs` values and `out` `limbs`.
-                let ran = unsafe {
-                    if check {
-                        V::scale_and_accumulate_4::<true>(coefs.as_ptr(), out.as_mut_ptr(), limbs, 1.0 / SCALE, &mut c, &mut dist)
-                    } else {
-                        V::scale_and_accumulate_4::<false>(coefs.as_ptr(), out.as_mut_ptr(), limbs, 1.0 / SCALE, &mut c, &mut dist)
+                // Start at point 0 or 1 of the buffer: the loads need no alignment.
+                let at = 2 * (case / 4 % 2);
+                let mut buf = vec![0.0f64; at + 4 * limbs];
+                let coefs = &mut buf[at..];
+                let mut digits = vec![0i64; 4 * limbs];
+                let mut want_dist = 0.0f64;
+                for (c, d) in coefs.iter_mut().zip(&mut digits) {
+                    let n = rng.gen_range(1 - top..top);
+                    // A fraction in (-1/2, 1/2), or an exact tie, which rounds to even; with an
+                    // inexact scale, any fraction in (-1, 1) too.
+                    let frac = match rng.gen_range(0..10) {
+                        0 => 0.5,
+                        1 => -0.5,
+                        2 => 0.0,
+                        3 | 4 if scale != 64.0 => rng.gen_range(-1.0..1.0),
+                        _ => rng.gen_range(-31i32..=31) as f64 / 64.0,
+                    };
+                    let s = n as f64 + frac;
+                    if s.abs() >= (1u64 << 50) as f64 {
+                        continue;
                     }
-                };
-                assert!(ran, "{name} has no kernel");
-                assert_eq!(out, want, "{name} limbs, case {case}, check {check}");
-                assert_eq!(c as i128, want_carry, "{name} carry, case {case}, check {check}");
-                if check {
-                    assert_eq!(dist, want_dist, "{name} distance, case {case}");
+                    *c = s * scale;
+                    *d = digit(*c, inv_s);
+                    if scale == 64.0 {
+                        assert_eq!(*d, round_ties_even(s) as i64, "{name}: generic digit of {s}");
+                    }
+                    want_dist = want_dist.max((*c * inv_s - *d as f64).abs());
+                }
+                let carry = rng.gen_range(-(1i64 << 40)..(1i64 << 40));
+                let mut want_carry = carry as i128;
+                let want: Vec<u64> = digits
+                    .chunks_exact(4)
+                    .map(|d| {
+                        let v = d.iter().rev().fold(0i128, |acc, &x| (acc << 16) + x as i128) + want_carry;
+                        want_carry = v >> 64;
+                        v as u64
+                    })
+                    .collect();
+                for check in [false, true] {
+                    let mut out = vec![0u64; limbs];
+                    let (mut c, mut dist) = (carry, 0.0f64);
+                    // SAFETY: `coefs` holds `4 * limbs` values and `out` `limbs`.
+                    let ran = unsafe {
+                        if check {
+                            V::scale_and_accumulate_4::<true>(coefs.as_ptr(), out.as_mut_ptr(), limbs, inv_s, &mut c, &mut dist)
+                        } else {
+                            V::scale_and_accumulate_4::<false>(coefs.as_ptr(), out.as_mut_ptr(), limbs, inv_s, &mut c, &mut dist)
+                        }
+                    };
+                    assert!(ran, "{name} has no kernel");
+                    assert_eq!(out, want, "{name} limbs, scale {scale}, case {case}, check {check}");
+                    assert_eq!(c as i128, want_carry, "{name} carry, scale {scale}, case {case}, check {check}");
+                    if check {
+                        assert_eq!(dist, want_dist, "{name} distance, scale {scale}, case {case}");
+                    }
                 }
             }
         }
     }
     #[cfg(target_arch = "aarch64")]
     check::<crate::simd::Neon>("NEON");
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check::<crate::simd::Wasm>("simd128");
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         check::<crate::simd::Avx2NoFma>("AVX2 unfused");
@@ -1737,11 +1760,14 @@ fn test_neon_aos_kernels_match_generic_bit_for_bit() {
     // `pass_odd_fast` for radix 3, 5 and 7, `pass_9_fast`) against the generic SoA loops they
     // replace, through whole transforms: every output bit, forward (plain and zero-padded, with NaN
     // past the cutoff so a read of the padding shows) and backward. Small leaves and every fusable
-    // radix-9 pair put each kernel at small sizes; odd inner legs leave a scalar tail. On other
-    // backends both runs take the same path.
+    // radix-9 pair put each kernel at small sizes; odd inner legs leave a scalar tail. simd128's
+    // `leaf_16_fast` is held the same way (under WASI). On other backends both runs take the same
+    // path.
     #[cfg(target_arch = "aarch64")]
     let force = crate::simd::force_neon_generic;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let force = |_: bool| {};
     let mut sizes: Vec<usize> = (2..=13).map(|log| 1usize << log).collect();
     for odd in [3usize, 5, 7, 9, 15, 21, 25, 27, 45] {
@@ -1807,6 +1833,73 @@ fn test_neon_aos_kernels_match_generic_bit_for_bit() {
     cap_lanes(usize::MAX);
 }
 
+// simd128's `leaf_16_fast` against the generic `double_layer(q = 4)` + `narrow_radix4` on leaf inputs
+// of signed zeros, small integers and infinities, where a skipped multiply by an exact `1` twiddle
+// would show: every output bit (signed zeros included; NaN only where the generic one has NaN, whose
+// sign wasm leaves open). On other backends both runs take the same path.
+#[test]
+fn test_wasm_leaf_16_keeps_signed_zeros() {
+    use crate::transform::core_2;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let force = |_: bool| {};
+    let same = |a: &[Complex], b: &[Complex]| {
+        let eq = |x: f64, y: f64| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan());
+        a.iter().zip(b).all(|(x, y)| eq(x.re, y.re) && eq(x.im, y.im))
+    };
+    let mut rng = StdRng::seed_from_u64(9650);
+    let t = Tuning::default();
+    for n in [16usize, 64, 256] {
+        let tw = dyn_fft_table(n);
+        for case in 0..200 {
+            let part = |rng: &mut StdRng| match rng.gen_range(0..if case < 150 { 6 } else { 7 }) {
+                0 | 1 => 0.0,
+                2 | 3 => -0.0,
+                4 => 1.0,
+                5 => -1.0,
+                _ => f64::INFINITY,
+            };
+            let x: Vec<Complex> = (0..n).map(|_| Complex::new(part(&mut rng), part(&mut rng))).collect();
+            for &(cap, name) in &crate::simd::backends() {
+                cap_lanes(cap);
+                let run = |generic: bool| {
+                    force(generic);
+                    let (mut fwd, mut bwd) = (x.clone(), x.clone());
+                    core_2::<FftForward>(&mut fwd, tw.top_rad2(), tw.core_even(), &t, false);
+                    core_2::<FftBackward>(&mut bwd, tw.top_rad2(), tw.core_even(), &t, false);
+                    force(false);
+                    (fwd, bwd)
+                };
+                let ((fast_f, fast_b), (gen_f, gen_b)) = (run(false), run(true));
+                assert!(same(&fast_f, &gen_f), "{name}: forward n {n}, case {case}");
+                assert!(same(&fast_b, &gen_b), "{name}: backward n {n}, case {case}");
+            }
+        }
+    }
+    cap_lanes(usize::MAX);
+}
+
+// simd128's `leaf_16_fast` multiplies by compile-time roots in place of `double_layer(q = 4)`'s
+// `core_even` rows: they must be the same bits (signed zeros too) in every table, lent or cached, for
+// any even core it is cut from.
+#[test]
+fn test_wasm_leaf16_roots_match_table() {
+    use crate::simd::WASM_LEAF16_ROOTS;
+    let bits = |z: &Complex| (z.re.to_bits(), z.im.to_bits());
+    for log in (4..=16).step_by(2) {
+        let n = 1usize << log;
+        let mut buf = vec![Complex::ZERO; crate::size::fft_table_points(n)];
+        let lent = SliceFftTwiddles::build(n, &mut buf);
+        let cached = dyn_fft_table(n);
+        for (table, kind) in [(lent.core_even(), "lent"), (cached.core_even(), "cached")] {
+            for (t, root) in WASM_LEAF16_ROOTS.iter().enumerate() {
+                assert_eq!(bits(&table[t]), bits(root), "{kind} table of {n} points, row {}, column {}", t / 4 + 1, t % 4);
+            }
+        }
+    }
+}
+
 #[test]
 fn test_neon_recombine_matches_generic_bit_for_bit() {
     use crate::product::{recombine, recombine_acc};
@@ -1817,7 +1910,9 @@ fn test_neon_recombine_matches_generic_bit_for_bit() {
     // (signed zeros, subnormals, wide exponents) at every packed size up to `2^12` (`2^9` in debug).
     #[cfg(target_arch = "aarch64")]
     let force = crate::simd::force_neon_generic;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let force = |_: bool| {};
     for m in test_sizes(if cfg!(debug_assertions) { 1 << 9 } else { 1 << 12 }, 1) {
         let mut words = vec![0u64; product_table_words(2 * m).unwrap()];
@@ -1855,7 +1950,9 @@ fn test_neon_pointwise_matches_generic_bit_for_bit() {
     // loop, through whole cyclic convolutions (odd lengths leave a scalar tail): every output bit.
     #[cfg(target_arch = "aarch64")]
     let force = crate::simd::force_neon_generic;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let force = crate::simd::force_wasm_generic;
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let force = |_: bool| {};
     let t = Tuning::default();
     for n in [2usize, 3, 4, 5, 6, 9, 12, 15, 16, 20, 45, 64, 96, 1024, 1536] {

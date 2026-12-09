@@ -2467,43 +2467,256 @@ impl Lanes for Wasm {
             _ => unreachable!(),
         }
     }
+    // `bfly4_core` on four contiguous points, one complex per register (`wasm_fwd4`/`wasm_inv4`).
     #[inline(always)]
     unsafe fn narrow_radix4(x: *mut Complex, n: usize, inv: bool) -> bool {
         use core::arch::wasm32::*;
         debug_assert!(n.is_multiple_of(4));
-        let sign = if !inv { f64x2(0.0, -0.0) } else { f64x2(-0.0, 0.0) };
+        let sign = wasm_i_sign(inv);
         let mut p = x as *mut v128;
         let end = p.add(n);
         while p < end {
-            let x0 = v128_load(p);
-            let x1 = v128_load(p.add(1));
-            let x2 = v128_load(p.add(2));
-            let x3 = v128_load(p.add(3));
-            if !inv {
-                let t0 = f64x2_add(x0, x2);
-                let t2 = f64x2_sub(x0, x2);
-                let t1 = f64x2_add(x1, x3);
-                let d = f64x2_sub(x1, x3);
-                let t3 = v128_xor(i64x2_shuffle::<1, 0>(d, d), sign);
-                v128_store(p, f64x2_add(t0, t1));
-                v128_store(p.add(1), f64x2_sub(t0, t1));
-                v128_store(p.add(2), f64x2_add(t2, t3));
-                v128_store(p.add(3), f64x2_sub(t2, t3));
-            } else {
-                let t0 = f64x2_add(x0, x1);
-                let t1 = f64x2_sub(x0, x1);
-                let t2 = f64x2_add(x2, x3);
-                let d = f64x2_sub(x2, x3);
-                let t3 = v128_xor(i64x2_shuffle::<1, 0>(d, d), sign);
-                v128_store(p, f64x2_add(t0, t2));
-                v128_store(p.add(1), f64x2_add(t1, t3));
-                v128_store(p.add(2), f64x2_sub(t0, t2));
-                v128_store(p.add(3), f64x2_sub(t1, t3));
-            }
+            let x = [v128_load(p), v128_load(p.add(1)), v128_load(p.add(2)), v128_load(p.add(3))];
+            let y = if !inv { wasm_fwd4(x, sign) } else { wasm_inv4(x, sign) };
+            wasm_store4(p, 1, y);
             p = p.add(4);
         }
         true
     }
+    // Fused radix-16 leaf, one complex `(re, im)` per register: `double_layer(q = 4)` (its twiddles
+    // the compile-time `WASM_LEAF16_ROOTS`, the `core_even` table's `q = 4` rows bit for bit) and
+    // `narrow_radix4` over each 16-point block in one sweep, with the generic loops' op graph: simd128
+    // has no FMA, so every product and sum rounds once there as here (`wasm_twiddle`), and the `j = 0`
+    // twiddles (exactly 1) are applied as the generic loop applies them, so signed zeros come out the
+    // same too, and NaN where it has NaN (`test_neon_aos_kernels_match_generic_bit_for_bit`,
+    // `test_wasm_leaf_16_keeps_signed_zeros`).
+    #[inline(always)]
+    unsafe fn leaf_16_fast(x: *mut Complex, n: usize, inv: bool) -> bool {
+        use core::arch::wasm32::*;
+        if !wasm_fast_on() {
+            return false;
+        }
+        debug_assert!(n.is_multiple_of(16));
+        let sign = wasm_i_sign(inv);
+        // Rows `k = 1..3` (`w1`, `w2`, `w3`), column `j` at `4 (k - 1) + j`: `(wr, wr)`, and
+        // `(-wi, wi)` forward or `(wi, -wi)` backward.
+        let mut wc = [f64x2_splat(0.0); 12];
+        let mut ws = [f64x2_splat(0.0); 12];
+        let mut t = 0;
+        while t < 12 {
+            let w = WASM_LEAF16_ROOTS[t];
+            wc[t] = f64x2_splat(w.re);
+            ws[t] = if !inv { f64x2(-w.im, w.im) } else { f64x2(w.im, -w.im) };
+            t += 1;
+        }
+        let mut p = x as *mut v128;
+        let end = p.add(n);
+        while p < end {
+            let mut v = [f64x2_splat(0.0); 16];
+            let mut k = 0;
+            while k < 16 {
+                v[k] = v128_load(p.add(k));
+                k += 1;
+            }
+            if !inv {
+                // `bfly4`: the core, then `y1 w2`, `y2 w1`, `y3 w3`; then `narrow_radix4`.
+                let mut j = 0;
+                while j < 4 {
+                    let y = wasm_fwd4([v[j], v[4 + j], v[8 + j], v[12 + j]], sign);
+                    v[j] = y[0];
+                    v[4 + j] = wasm_twiddle(y[1], wc[4 + j], ws[4 + j]);
+                    v[8 + j] = wasm_twiddle(y[2], wc[j], ws[j]);
+                    v[12 + j] = wasm_twiddle(y[3], wc[8 + j], ws[8 + j]);
+                    j += 1;
+                }
+                let mut a = 0;
+                while a < 16 {
+                    wasm_store4(p.add(a), 1, wasm_fwd4([v[a], v[a + 1], v[a + 2], v[a + 3]], sign));
+                    a += 4;
+                }
+            } else {
+                // `narrow_radix4`, then `bfly4`: `x1 conj(w2)`, `x2 conj(w1)`, `x3 conj(w3)`, the core.
+                let mut a = 0;
+                while a < 16 {
+                    let y = wasm_inv4([v[a], v[a + 1], v[a + 2], v[a + 3]], sign);
+                    (v[a], v[a + 1], v[a + 2], v[a + 3]) = (y[0], y[1], y[2], y[3]);
+                    a += 4;
+                }
+                let mut j = 0;
+                while j < 4 {
+                    let x1 = wasm_twiddle(v[4 + j], wc[4 + j], ws[4 + j]);
+                    let x2 = wasm_twiddle(v[8 + j], wc[j], ws[j]);
+                    let x3 = wasm_twiddle(v[12 + j], wc[8 + j], ws[8 + j]);
+                    wasm_store4(p.add(j), 4, wasm_inv4([v[j], x1, x2, x3], sign));
+                    j += 1;
+                }
+            }
+            p = p.add(16);
+        }
+        true
+    }
+    // 4 limbs per step, as NEON's: scale, magic-bias round to unsigned 52-bit digits, digit packing
+    // (lanes = limbs `k`, `k + 1`) and carry, with the `CHECK` distance kept in vectors. simd128 has no
+    // FMA, so the scale and the bias round separately, as the generic loop's `fmadd` does here.
+    #[inline(always)]
+    unsafe fn scale_and_accumulate_4<const CHECK: bool>(
+        coefs: *const f64,
+        out: *mut u64,
+        n_limbs: usize,
+        inv_s: f64,
+        carry: &mut i64,
+        dist: &mut f64,
+    ) -> bool {
+        use super::product::carry_limb;
+        use core::arch::wasm32::*;
+        debug_assert!(n_limbs.is_multiple_of(4));
+        if !wasm_fast_on() {
+            return false;
+        }
+        let inv = f64x2_splat(inv_s);
+        let magic = f64x2_splat(ROUND_MAGIC);
+        // Two limbs from 8 coefficients at `p`: `(lo, hi)` per lane, as `limb_value` of the digits.
+        #[inline(always)]
+        unsafe fn pair<const CHECK: bool>(p: *const v128, inv: v128, magic: v128, dmax: &mut Wasm) -> (v128, v128) {
+            let s = [0, 1, 2, 3].map(|i| f64x2_mul(v128_load(p.add(i)), inv));
+            let v = s.map(|s| f64x2_add(s, magic));
+            if CHECK {
+                for i in 0..4 {
+                    // `v - magic` is the rounded digit `n` exactly: `|s| < 2^51` (`ROUND_MAGIC`).
+                    let d = Wasm(f64x2_abs(f64x2_sub(s[i], f64x2_sub(v[i], magic))));
+                    *dmax = dmax.vmax(d);
+                }
+            }
+            // `u_k = d_k + 2^51` (`d_k` the signed digit); lanes: limb `k`, limb `k + 1`.
+            let mask52 = i64x2_splat((1i64 << 52) - 1);
+            let r = v.map(|v| v128_and(v, mask52));
+            let (u0, u1) = (i64x2_shuffle::<0, 2>(r[0], r[2]), i64x2_shuffle::<1, 3>(r[0], r[2]));
+            let (u2, u3) = (i64x2_shuffle::<0, 2>(r[1], r[3]), i64x2_shuffle::<1, 3>(r[1], r[3]));
+            // The bias of the packed `u_k` is `2^51 + ((1 << 3) + (1 << 19) + (1 << 35)) 2^64`.
+            let low16 = |u: v128| i64x2_shl(v128_and(u, i64x2_splat(0xFFFF)), 16);
+            let a = i64x2_add(u0, low16(u1));
+            let b = i64x2_sub(i64x2_add(i64x2_add(u2, u64x2_shr(u1, 16)), low16(u3)), i64x2_splat(1 << 19));
+            let b2 = i64x2_add(b, u64x2_shr(a, 32));
+            let lo = v128_or(v128_and(a, i64x2_splat(0xFFFF_FFFF)), i64x2_shl(b2, 32));
+            let hi = i64x2_sub(i64x2_add(u64x2_shr(u3, 16), u64x2_shr(b2, 32)), i64x2_splat((1 << 3) | (1 << 19) | (1 << 35)));
+            (lo, hi)
+        }
+        let mut c = *carry;
+        let (mut d0, mut d1) = (Wasm::splat(0.0), Wasm::splat(0.0));
+        let mut k = 0;
+        while k < n_limbs {
+            let p = coefs.add(4 * k) as *const v128;
+            let (lo0, hi0) = pair::<CHECK>(p, inv, magic, &mut d0);
+            let (lo1, hi1) = pair::<CHECK>(p.add(4), inv, magic, &mut d1);
+            let dst = out.add(k);
+            let word = |v: v128, lane: usize| if lane == 0 { u64x2_extract_lane::<0>(v) } else { u64x2_extract_lane::<1>(v) };
+            *dst = carry_limb((word(lo0, 0), word(hi0, 0) as i64), &mut c);
+            *dst.add(1) = carry_limb((word(lo0, 1), word(hi0, 1) as i64), &mut c);
+            *dst.add(2) = carry_limb((word(lo1, 0), word(hi1, 0) as i64), &mut c);
+            *dst.add(3) = carry_limb((word(lo1, 1), word(hi1, 1) as i64), &mut c);
+            k += 4;
+        }
+        *carry = c;
+        if CHECK {
+            // `vmax` propagates NaN, and so does `max_nan`.
+            let m = d0.vmax(d1).0;
+            *dist = max_nan(*dist, max_nan(f64x2_extract_lane::<0>(m), f64x2_extract_lane::<1>(m)));
+        }
+        true
+    }
+}
+
+// `x - i d` (forward) or `x + i d` (backward) is `x + (swap(d) ^ sign)` for `d = (re, im)`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn wasm_i_sign(inv: bool) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::f64x2;
+    if !inv {
+        f64x2(0.0, -0.0)
+    } else {
+        f64x2(-0.0, 0.0)
+    }
+}
+
+// Forward `bfly4_core` on one complex per register: `(x0 + x2) ± (x1 + x3)`, `(x0 - x2) ± (-i)(x1 - x3)`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn wasm_fwd4(x: [core::arch::wasm32::v128; 4], sign: core::arch::wasm32::v128) -> [core::arch::wasm32::v128; 4] {
+    use core::arch::wasm32::*;
+    let (t0, t2) = (f64x2_add(x[0], x[2]), f64x2_sub(x[0], x[2]));
+    let (t1, d) = (f64x2_add(x[1], x[3]), f64x2_sub(x[1], x[3]));
+    let t3 = v128_xor(i64x2_shuffle::<1, 0>(d, d), sign);
+    [f64x2_add(t0, t1), f64x2_sub(t0, t1), f64x2_add(t2, t3), f64x2_sub(t2, t3)]
+}
+
+// Backward `bfly4_core`: `(x0 ± x1) ± (x2 + x3)`, `(x0 - x1) ± i (x2 - x3)`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn wasm_inv4(x: [core::arch::wasm32::v128; 4], sign: core::arch::wasm32::v128) -> [core::arch::wasm32::v128; 4] {
+    use core::arch::wasm32::*;
+    let (t0, t1) = (f64x2_add(x[0], x[1]), f64x2_sub(x[0], x[1]));
+    let (t2, d) = (f64x2_add(x[2], x[3]), f64x2_sub(x[2], x[3]));
+    let t3 = v128_xor(i64x2_shuffle::<1, 0>(d, d), sign);
+    [f64x2_add(t0, t2), f64x2_add(t1, t3), f64x2_sub(t0, t2), f64x2_sub(t1, t3)]
+}
+
+// `y[k]` at `p + k s`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn wasm_store4(p: *mut core::arch::wasm32::v128, s: usize, y: [core::arch::wasm32::v128; 4]) {
+    use core::arch::wasm32::v128_store;
+    v128_store(p, y[0]);
+    v128_store(p.add(s), y[1]);
+    v128_store(p.add(2 * s), y[2]);
+    v128_store(p.add(3 * s), y[3]);
+}
+
+// `z w` with `c = (wr, wr)`, `s = (-wi, wi)` (`cmul`: `fl(zr wr) - fl(zi wi)`, `fl(zi wr) + fl(zr wi)`)
+// or `z conj(w)` with `s = (wi, -wi)` (`cmul_conj`: `fl(zr wr) + fl(zi wi)`, `fl(zi wr) - fl(zr wi)`):
+// `fl(z c) + fl(swap(z) s)`, each product and sum one rounding as in the unfused generic ops
+// (`fl(-a) = -fl(a)` in round to nearest, and the sums commute).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn wasm_twiddle(z: core::arch::wasm32::v128, c: core::arch::wasm32::v128, s: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    f64x2_add(f64x2_mul(z, c), f64x2_mul(i64x2_shuffle::<1, 0>(z, z), s))
+}
+
+// `w16^(j k)` at `4 (k - 1) + j` for rows `k = 1..3` (`w1`, `w2`, `w3`) and columns `j = 0..3`:
+// `double_layer(q = 4)`'s twiddles, `core_even[q - 4..]` (`test_wasm_leaf16_roots_match_table`).
+// `w16^m = -w16^(m - 8)` past `ROOT16`.
+#[cfg(any(all(target_arch = "wasm32", target_feature = "simd128"), all(test, feature = "std")))]
+pub(crate) const WASM_LEAF16_ROOTS: [Complex; 12] = {
+    use super::transform::ROOT16;
+    let mut out = [Complex::ZERO; 12];
+    let mut t = 0;
+    while t < 12 {
+        let m = (t / 4 + 1) * (t % 4);
+        out[t] = if m < 8 { ROOT16[m] } else { Complex::new(-ROOT16[m - 8].re, -ROOT16[m - 8].im) };
+        t += 1;
+    }
+    out
+};
+
+// Test-only: run the generic loops instead of the simd128 kernels above on this thread.
+#[cfg(all(test, feature = "std", target_arch = "wasm32", target_feature = "simd128"))]
+std::thread_local! {
+    static WASM_FAST_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "std", target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) fn force_wasm_generic(off: bool) {
+    WASM_FAST_OFF.with(|c| c.set(off));
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn wasm_fast_on() -> bool {
+    #[cfg(all(test, feature = "std"))]
+    if WASM_FAST_OFF.with(|c| c.get()) {
+        return false;
+    }
+    true
 }
 
 // --- x86-64 AVX2 backends (4 f64 lanes, lane order [0, 2, 1, 3]) ---
