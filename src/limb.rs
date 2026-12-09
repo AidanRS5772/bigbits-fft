@@ -1467,12 +1467,12 @@ mod tests {
         }
     }
 
-    // Storage of any offset is used from its first 64-byte boundary; a lent plan never touches the
-    // cache, and a cached one's spectrum fetches its tables once, in `forward`.
-    // `transform_len` counts complex points, as `Product::transform_len` does: a linear plan for
-    // `len_a + len_b - 1` limbs and one product's weight is on `Product::new(len_a, len_b)`'s size
-    // wherever `Product` takes the least size (squares, whose weight is exact, and lopsided pairs),
-    // and a cyclic plan is exactly `2 m` points.
+    // `transform_len` counts complex points, as `Product::transform_len` does. A linear plan for
+    // `len_a + len_b - 1` limbs and one product's weight is the least size `find_product_plan_for`
+    // takes for that weight, so a square's plan (whose weight is exact) is on the least size
+    // `Product`'s search finds for it, of the same tier. Wherever `Product` itself keeps that least
+    // size (its cost table may take a faster one, `bound.rs` "Product plan cost") the two plans
+    // agree. A cyclic plan is exactly `2 m` points.
     #[test]
     fn test_transform_len_counts_points_as_product_does() {
         let t = Tuning::default();
@@ -1480,21 +1480,24 @@ mod tests {
         let mut pairs: Vec<(usize, usize)> = (1..=64).flat_map(|a| (1..=a).map(move |b| (a, b))).collect();
         pairs.extend([(100, 100), (1000, 7), (4095, 4095), (4096, 4096), (4097, 4097), (8000, 8000), (15_809, 15_809)]);
         pairs.extend((0..60).map(|_| (rng.gen_range(1..20_000), rng.gen_range(1..2_000))));
-        let mut least = 0;
         for (la, lb) in pairs {
             let product = Product::new(la, lb, &t).unwrap();
-            let Ok(plan) = SpectrumPlan::new(la + lb - 1, SpectrumPlan::term_weight(la, lb), &t) else {
-                continue;
-            };
+            let terms = SpectrumPlan::term_weight(la, lb);
+            let plan = SpectrumPlan::new(la + lb - 1, terms, &t).unwrap_or_else(|e| panic!("{la} x {lb}: {e:?}"));
             assert!(plan.transform_len() >= 2 * (la + lb) && 2 * plan.transform_len() == plan.digits, "{la} x {lb}");
-            let (digits, _) = find_product_plan_for(la + lb, norm_product(la, lb)).unwrap();
-            if product.transform_len() == digits / 2 {
+            let own = find_product_plan_for(la + lb, weight_sq(terms)).unwrap().0;
+            assert_eq!(2 * plan.transform_len(), own, "{la} x {lb}");
+            let (least, _) = find_product_plan_for(la + lb, norm_product(la, lb)).unwrap();
+            if la == lb {
+                assert_eq!(2 * plan.transform_len(), least, "{la}");
+                assert_eq!(plan.guaranteed(), Product::is_guaranteed(la, lb), "{la}");
+                assert!(plan.transform_len() <= product.transform_len(), "{la}");
+            }
+            if product.transform_len() == least / 2 {
                 assert_eq!(plan.transform_len(), product.transform_len(), "{la} x {lb}");
                 assert_eq!(plan.guaranteed(), product.guarantees(la, lb), "{la} x {lb}");
-                least += 1;
             }
         }
-        assert!(least > 1000, "{least}");
         for m in [1, 2, 3, 5, 7, 9, 12, 15, 21, 25, 27, 45, 64, 90, 96, 1 << 10, 4096, 14_336] {
             let plan = SpectrumPlan::cyclic(m, SpectrumPlan::term_weight(m, m), &t).unwrap();
             assert_eq!(plan.transform_len(), 2 * m, "{m}");
@@ -1502,6 +1505,8 @@ mod tests {
         }
     }
 
+    // Storage of any offset is used from its first 64-byte boundary; a lent plan never touches the
+    // cache, and a cached one's spectrum fetches its tables once, in `forward`.
     #[test]
     fn test_storage_alignment_and_table_fetches() {
         let t = Tuning::default();
