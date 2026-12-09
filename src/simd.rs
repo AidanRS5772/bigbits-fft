@@ -643,7 +643,8 @@ pub(crate) const MAX_LANES: usize = 8;
 #[inline(always)]
 pub(crate) fn ahead<T>(ptr: *const T) {
     // SAFETY: a prefetch faults on no address and writes nothing (no register, no flag: so
-    // `preserves_flags` holds, `NZCV` and `FPSR` alike).
+    // `preserves_flags` holds, `NZCV` and `FPSR` alike). Do not copy these options to asm that
+    // writes `FPSR` (any float instruction, e.g. `FCMLA`): see the note above `neon_cmul`.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly))
@@ -1498,7 +1499,9 @@ impl Lanes for Neon {
         debug_assert!(!ZP || !inv);
         let rot = vld1q_f64(if !inv { NEON_ROT_FWD.as_ptr() } else { NEON_ROT_INV.as_ptr() });
         let (s, d, w) = (src.map(|p| p as *const f64), dst.map(|p| p as *mut f64), w.map(|p| p as *const f64));
-        // The loop body is written out: a closure does not inherit `#[target_feature]` (`by_arch!`).
+        // The loop body is written out, not a closure, to keep CLAUDE.md's `by_arch!` rule
+        // literal on every backend. AArch64's `by_arch!` has no `#[target_feature]` wrapper, so a
+        // closure here had no x86-style hazard (likewise `low16`, `leaf_16_fast`'s loads).
         let mut o = 0;
         while o < 2 * len {
             let (w1, w2, w3) = (vld1q_f64(w[0].add(o)), vld1q_f64(w[1].add(o)), vld1q_f64(w[2].add(o)));
@@ -1846,7 +1849,9 @@ impl Lanes for Neon {
 // call), and on AArch64 `preserves_flags` promises `FPSR` is restored as well as `NZCV`. Without
 // it the compiler treats both as clobbered. `pure, nomem` still hold: the result depends only on
 // the register inputs (default rounding mode, as every Rust float op assumes), no memory is read
-// or written, and a sticky `FPSR` bit is not a side effect Rust observes; `nostack`: no stack use.
+// or written, and a sticky `FPSR` bit is not a side effect Rust observes (Rust assumes the default
+// floating-point environment and never reads the exception flags); `nostack`: no stack use. Rule
+// for every asm block in this crate: one that writes `FPSR` must not claim `preserves_flags`.
 #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
 #[inline(always)]
 unsafe fn neon_cmul<const INV: bool>(
