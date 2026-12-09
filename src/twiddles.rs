@@ -187,9 +187,10 @@ fn dd_add_v<V: Lanes>((ah, al): (V, V), (bh, bl): (V, V)) -> (V, V) {
 // `DdC::mul_on` lane for lane (`x * g`).
 #[inline(always)]
 fn ddc_mul_v<V: Lanes>((re, im): DdLanes<V>, g: DdC) -> DdLanes<V> {
-    let neg = |(h, l): (V, V)| (h.vneg(), l.vneg());
+    let rr = dd_mul_v(re, g.re);
+    let (nh, nl) = dd_mul_v(im, g.im);
     (
-        dd_add_v(dd_mul_v(re, g.re), neg(dd_mul_v(im, g.im))),
+        dd_add_v(rr, (nh.vneg(), nl.vneg())),
         dd_add_v(dd_mul_v(re, g.im), dd_mul_v(im, g.re)),
     )
 }
