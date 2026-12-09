@@ -24,7 +24,9 @@ fn bench_complex_fft(c: &mut Criterion) {
     let t = Tuning::default();
     let mut planner = FftPlanner::<f64>::new();
 
-    for n in [256usize, 1024, 4096, 12_288, 20_480, 25_600, 27_648, 28_672, 36_864, 65_536, 262_144] {
+    // 4608, 9216, 27,648 and 36,864 points run the fused radix-9 pass (inner legs 512 to 4096) where
+    // a backend fuses them (x86: `AVX2_PASS9`); 12,288 = 3 * 2^12 runs radix-3 passes only.
+    for n in [256usize, 1024, 4096, 4608, 9216, 12_288, 20_480, 25_600, 27_648, 28_672, 36_864, 65_536, 262_144] {
         let input = make_complex(n);
         let tw = dyn_fft_table(n);
         let mut buf = input.clone();
@@ -116,11 +118,13 @@ fn bench_product(c: &mut Criterion) {
     let mut group = c.benchmark_group("product_limbs");
     let t = Tuning::default();
     // Up to the largest square `Product` guarantees exact (4096 limbs), then checked squares (each
-    // call proves its own product) up to 15,809 limbs; past them, use an NTT. 4097 and 6401 limbs
-    // transform 18,432 = 9 * 2^11 and 27,648 = 27 * 2^10 points (the fused radix-9 pass; on AArch64
-    // with `fcma` the plan's cost table moves 6401 to the faster 28,672 = 7 * 2^12); 128, 500,
-    // 1500 and 6000 limbs have odd-log2 power-of-two cores (512, 2048, 2048, 8192: the top radix-8 pass).
-    for n in [128usize, 256, 500, 1024, 1500, 2048, 4096, 4097, 6000, 6401, 8192, 15_809] {
+    // call proves its own product) up to 15,809 limbs; past them, use an NTT. 1025, 2049, 4097, 6401
+    // and 10,753 limbs transform 4608 = 9 * 2^9, 9216 = 9 * 2^10, 18,432 = 9 * 2^11,
+    // 27,648 = 27 * 2^10 and 46,080 = 45 * 2^10 points (the fused radix-9 pass, inner legs 512 to
+    // 3072; on AArch64 with `fcma` the plan's cost table may move them, e.g. 6401 to the faster
+    // 28,672 = 7 * 2^12); 128, 500, 1500 and 6000 limbs have odd-log2 power-of-two cores (512, 2048,
+    // 2048, 8192: the top radix-8 pass).
+    for n in [128usize, 256, 500, 1024, 1025, 1500, 2048, 2049, 4096, 4097, 6000, 6401, 8192, 10_753, 15_809] {
         let a = make_limbs(n, 1);
         let b_in = make_limbs(n, 2);
         let prod = Product::new(n, n, &t).unwrap();
