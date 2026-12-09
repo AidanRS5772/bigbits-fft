@@ -1064,7 +1064,10 @@ impl<'t> Product<'t> {
     /// real FFT: the transform holds `2 * transform_len()` digits, the `4 (len_a + len_b)` digits of
     /// every pair the plan [`takes`](Self::takes). It is `o * 2^k` with `o` among 1, 3, 5, 7, 9, 15,
     /// 21, 25, 27, 45 and `k >= 1`; a [`mul`](Self::mul) runs at most two forward transforms of it and
-    /// one backward, a [`sqr`](Self::sqr) one of each.
+    /// one backward, a [`sqr`](Self::sqr) one of each. It need not be the least size that holds the
+    /// plan's lengths: the plan may take a larger one of the same tier, within
+    /// [`TABLE_SLOPE`](Product::TABLE_SLOPE) and [`SCRATCH_SLOPE`](Product::SCRATCH_SLOPE), where
+    /// one is faster on the target, so it may [`take`](Self::takes) longer pairs too.
     pub const fn transform_len(&self) -> usize {
         self.digits / 2
     }

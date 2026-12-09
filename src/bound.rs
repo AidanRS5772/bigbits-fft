@@ -1011,6 +1011,9 @@ pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usiz
 //   every product the least size's would (it can never be guaranteed: no size within the lines is).
 // A larger size is taken only when its cost is below the least's by `COST_MARGIN_PCT` percent, so
 // measurement noise does not move a plan. Limb spectra (`find_product_plan_for`) keep the least.
+// The costs are the kernels' as they stand: a change to a kernel, a pass's choice or the default
+// `Tuning` can make entries stale (a slower move costs speed, never exactness), so re-measure the
+// table after one.
 
 // `PRODUCT_COST[part][twos]`: the measured `Product::mul` time on the size `FFT_ODD_PARTS[part] << twos`
 // limbs, in hundredths of a nanosecond per limb, for a guaranteed pair filling it (`len_a + len_b`

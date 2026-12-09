@@ -68,7 +68,9 @@ It scales with `sqrt(len_a len_b)`:
 - **Guaranteed** (worst-case bound below `1/2`): every operand's product is exact, so every call
   returns `Ok`. Squares go up to 4096 limbs per operand, and lopsided products much further
   (`64 x 160,000`, `1000 x 15,000`). When the least transform size cannot guarantee a pair, the
-  plan moves to a larger one within the same table and scratch slopes, if one can.
+  plan moves to a larger one within the same table and scratch slopes, if one can. Where a
+  target's measured costs show a larger size of the same tier, within the same slopes, to be
+  faster (AArch64 with `fcma`), the plan takes it; a pair's tier never changes.
 - **Checked** (worst-case bound below `2`): squares up to 15,809 limbs, and lopsided products to
   `1000 x 162,000` or `64 x 2,000,000`. Each call computes the bound from its operands' actual
   digit norms, exactly. At 1 or more it returns `FftError::Unproven` before any transform runs.
@@ -219,7 +221,8 @@ number of bits and signed, are made in the spectrum (`mul_assign`, `square`, `mu
 `mul_add_shifted`, `mul_add_terms`), and each result is brought back once: carried into limbs with
 a signed carry (`invert_carried`, for middle products and `B^m - 1` folds), or as `bigbits-ntt`'s
 `(lo, mid, hi)` columns (`invert`, `invert_band`), so the same accumulation code takes either.
-`SpectrumPlan::new(len, terms)` plans results of `len` limbs on `Product`'s transform for `len + 1`;
+`SpectrumPlan::new(len, terms)` plans results of `len` limbs on the least transform `Product`'s
+search considers for `len + 1` (`Product` itself may take a faster one);
 `cyclic(m, terms)` plans them modulo `B^m - 1` on exactly `4 m` digits (`cyclic_len` gives the
 sizes). A spectrum's degree is at most 2: an operand's transform multiplies once.
 
