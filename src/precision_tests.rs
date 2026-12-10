@@ -1545,11 +1545,19 @@ fn check_cost_plans(costs: &'static ProductCosts) {
             assert_eq!(Product::new(la, lb, &t).unwrap().transform_len(), 2 * fast, "{la} x {lb}");
         }
     }
+    // The moves the i7-8750H's table makes at these lengths (both `mul` and `sqr` measured 5-64%
+    // faster, in the generic and the native build alike).
+    if core::ptr::eq(costs, &AVX2_FMA_COSTS) {
+        for (la, lb, least, fast) in [(7, 8, 15, 16), (30, 30, 60, 64), (50, 50, 100, 112), (90, 90, 180, 192), (1728, 1728, 3456, 3584)] {
+            assert_eq!(least_plan(la, lb).unwrap().0, 4 * least, "{la} x {lb}");
+            assert_eq!(Product::new(la, lb, &t).unwrap().transform_len(), 2 * fast, "{la} x {lb}");
+        }
+    }
 }
 
 // The cost table follows the production backend (`by_arch!`'s mode before any test cap): the M1's
-// on AArch64 with `fcma`, the (still empty) AVX2+FMA slot on x86-64 dispatching AVX2+FMA (or
-// AVX-512F routed to it), none elsewhere. A test's `cap_lanes` changes the kernels, not the plan.
+// on AArch64 with `fcma`, the i7-8750H's on x86-64 dispatching AVX2+FMA (or AVX-512F routed to it),
+// none elsewhere. A test's `cap_lanes` changes the kernels, not the plan.
 #[test]
 fn test_cost_table_follows_the_production_backend() {
     let mode = production_mode();
@@ -1569,10 +1577,10 @@ fn test_cost_table_follows_the_production_backend() {
     if cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"))) {
         assert!(mode == 4 && core::ptr::eq(product_costs(), &AVX2_FMA_COSTS));
     }
-    // Until the x86-64 table is measured, every x86-64 plan is the least size, as before it. The
-    // chunk model is the M1's alone (calibrated there), whatever the x86-64 table holds.
-    assert!(!AVX2_FMA_COSTS.moves() && !NO_COSTS.moves() && NEON_FCMA_COSTS.moves());
-    assert!(NEON_FCMA_COSTS.chunked() && !AVX2_FMA_COSTS.chunked() && !NO_COSTS.chunked());
+    // Both measured tables move plans and chunk lopsided products (`cost_sweep chunks` held the
+    // chunk model on each); unmeasured backends do neither.
+    assert!(AVX2_FMA_COSTS.moves() && !NO_COSTS.moves() && NEON_FCMA_COSTS.moves());
+    assert!(NEON_FCMA_COSTS.chunked() && AVX2_FMA_COSTS.chunked() && !NO_COSTS.chunked());
     assert_eq!(ProductCostTable::chunks_active(), product_costs().chunked());
     let t = Tuning::default();
     let lens = [(30, 30), (90, 90), (3456, 3456)];

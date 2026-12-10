@@ -1214,29 +1214,35 @@ pub(crate) const NEON_FCMA_COST: CostTable = [
 ];
 
 // x86-64 on the AVX2+FMA kernels (dispatch mode 4: builds compiled with AVX2+FMA, and generic builds
-// on an AVX2+FMA or AVX-512F CPU, which `routed` runs on the AVX2+FMA kernels). Not yet measured:
-// until `scripts/x86-cost.sh`'s table replaces these zeros, every plan there is the least size.
+// on an AVX2+FMA or AVX-512F CPU, which `routed` runs on the AVX2+FMA kernels): an i7-8750H at a
+// fixed 2.2 GHz (turbo off), sizes from 8 to `2^20` limbs, measured by `scripts/x86-cost.sh --generic`
+// (the shipped run-time-dispatch build). Run to run the entries agree within 0.2% (median) and 5.7%
+// (worst); every move they make was confirmed at the moved lengths themselves (balanced `mul` and
+// `sqr`, both faster by 4-63%). A `target-cpu=native` build measured the same table within 1.1%
+// (median) and made the same moves but one (45 limbs moves to 50 there, to 48 or 56 here).
 pub(crate) const AVX2_FMA_COST: CostTable = [
     // twos: 0     1     2     3     4     5     6     7     8     9    10    11    12    13    14    15    16    17    18    19    20
-    /*  1 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /*  3 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /*  5 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /*  7 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /*  9 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /* 15 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /* 21 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /* 25 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /* 27 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
-    /* 45 */ [   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0],
+    /*  1 */ [   0,    0,    0, 4331, 3075, 2428, 2280, 2243, 2360, 2688, 3021, 3243, 3586, 3970, 4518, 4718, 5344, 5916, 7132, 7680, 8738],
+    /*  3 */ [   0,    0, 6043, 3205, 3093, 2559, 2618, 2678, 3041, 3242, 3663, 3938, 4352, 4716, 5316, 5830, 6923, 7515, 8628,    0,    0],
+    /*  5 */ [   0, 5239, 4707, 2785, 2850, 2527, 2677, 2831, 3142, 3344, 3804, 4129, 4454, 4813, 5568, 6112, 7352, 7580,    0,    0,    0],
+    /*  7 */ [   0, 4373, 4136, 2603, 2749, 2528, 2719, 2980, 3263, 3542, 3916, 4255, 4538, 4964, 5864, 6415, 7397, 7846,    0,    0,    0],
+    /*  9 */ [9119, 4091, 4112, 2632, 2875, 2686, 2973, 3287, 3604, 3872, 4401, 4722, 5029, 5539, 6671, 7394, 8570,    0,    0,    0,    0],
+    /* 15 */ [8977, 3398, 3670, 2586, 2903, 2791, 3109, 3402, 3737, 4110, 4543, 4819, 5179, 6002, 7277, 7690, 8516,    0,    0,    0,    0],
+    /* 21 */ [8805, 3061, 3503, 2553, 2912, 2876, 3184, 3521, 3913, 4260, 4639, 4937, 5481, 6508, 7288, 7768,    0,    0,    0,    0,    0],
+    /* 25 */ [7770, 2975, 3484, 2601, 2983, 2952, 3277, 3637, 3982, 4306, 4669, 4903, 5662, 6372, 7497, 7747,    0,    0,    0,    0,    0],
+    /* 27 */ [7030, 3056, 3554, 2687, 3068, 3174, 3598, 3910, 4344, 4769, 5159, 5434, 6162, 7143, 8257, 8844,    0,    0,    0,    0,    0],
+    /* 45 */ [7252, 2878, 3526, 2762, 3236, 3310, 3681, 4063, 4609, 4883, 5225, 5754, 6574, 7617, 8574,    0,    0,    0,    0,    0,    0],
 ];
 
 // The backends' tables, each with its `may_move` mask and chunk frontier built at compile time. The
 // chunk model ("Chunked lopsided products": a chunk costs three quarters of a `mul` on its size,
-// `CHUNK_MARGIN_PCT`, `CHUNK_MIN_LIMBS`, `CHUNK_MIN_RATIO`) was calibrated on the M1 only, so it is
-// on for `NEON_FCMA_COST` alone; `AVX2_FMA_COST` keeps it off until `cost_sweep chunks` (run by
-// `scripts/x86-cost.sh`) shows the model holds on x86-64 too.
+// `CHUNK_MARGIN_PCT`, `CHUNK_MIN_LIMBS`, `CHUNK_MIN_RATIO`) was calibrated on the M1 and holds on
+// both tables: `cost_sweep chunks` (run by `scripts/x86-cost.sh`) measured its predicted whole /
+// chunked ratios on the i7-8750H within +7.7% (generic build) and +5.3% (native) of the measured
+// ones, inside `CHUNK_MARGIN_PCT`; every chunked shape there measured 1.19-3.2x faster than whole
+// (generic build).
 pub(crate) static NEON_FCMA_COSTS: ProductCosts = ProductCosts::new(NEON_FCMA_COST, true);
-pub(crate) static AVX2_FMA_COSTS: ProductCosts = ProductCosts::new(AVX2_FMA_COST, false);
+pub(crate) static AVX2_FMA_COSTS: ProductCosts = ProductCosts::new(AVX2_FMA_COST, true);
 // Unmeasured backends: every plan is the least size, and nothing is chunked. The `const` tier
 // queries plan on it.
 pub(crate) static NO_COSTS: ProductCosts = ProductCosts::new([[0; COST_TWOS]; FFT_ODD_PARTS.len()], false);
