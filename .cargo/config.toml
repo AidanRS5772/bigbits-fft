@@ -1,0 +1,8 @@
+# Unoptimized, the x86-64 `by_arch!` wrappers (every kernel `#[inline(always)]` into one
+# `#[target_feature]` function) take 2-6.5 MB stack frames (`transform_with_tables::avx2_fma` alone
+# takes 3.3 MB), past the 2 MiB a test thread gets by default, so debug test runs give their threads
+# 16 MiB. A crate that runs this one unoptimized on x86-64 needs the same room on any thread that
+# reaches a transform (or `opt-level = 1` for `bigbits-fft`, which shrinks every frame to a few KiB).
+# An explicit RUST_MIN_STACK in the environment wins.
+[env]
+RUST_MIN_STACK = "16777216"
