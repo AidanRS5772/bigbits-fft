@@ -108,7 +108,7 @@ Only cached plans (`Product::new`) are chunked.
 - **x86-only kernels** rejected by the x86 run: `x86/pass9`, `x86/sweep16`, `x86/sweep16-skew`, `x86/aos`
   and `x86/aos-recombine` (below).
 
-P4 (`x86/p4`), `x86/u9b`, `x86/r1b` and the AVX2+FMA cost table are merged on `x86-integrate`.
+P4, u9b, r1b and the AVX2+FMA cost table are merged on `master`.
 
 ## x86-64 (i7-8750H, AVX2+FMA)
 
@@ -127,19 +127,19 @@ u9b's seven reported gains failed that check.
 
 | candidate | base | verdict | held up (every run) |
 |---|---|---|---|
-| `x86/r1b` (`8c1eb05`): AVX2+FMA `TOP_RADIX8` on | `18b572f` | **merged** | `limb/product_middle/4096` −3.4%, `product_limbs/{mul,sqr}/6000` −3.2%/−3.1%, `product_lopsided/mul/1000x2000` −2.6%, `product_limbs/mul/128` −2.2%; 38 neutral, no regressions |
-| `x86/u9b` (`63efa4d`): AVX2 odd kernels, const `INV`, loads before stores | `18b572f` | **merged** (simpler code; speed neutral) | `complex_fwd_bwd/28672` −2.4%; its 1025/4096/4097-limb product gains (−4.5% to −8.6%) were the placement artifact above |
-| `x86/p4` (`ca34d9b`, `7732a59`): data skewed half a page from tables | `x86/p4-base` (`13f9184`) | **merged** | `product_lent/{mul,sqr}` 256–15809 −8.5% to −13.6%; `spectrum_lent/e2e_i64` −16.3%/−16.7%, `conv_linear` −13%, `fwd_i64` −10.6%/−10.8%, `conv_cyclic` −3.6%. Cost: cached products from about 8K limbs +2.1–2.4% (`product_limbs/{mul,sqr}/15809`, `product_lopsided/mul/{1000x8000,1000x15000,3000x5000}`) |
-| `x86/debb` (`debb278`): AVX2 carry chain from stores (already on `analysis-fixes`) | `34de8c6` | **kept** | 15 neutral; `product_limbs/{mul,sqr}/256` −2.2%/−2.1% within the threshold |
+| r1b (`8c1eb05`, merged as `7c0bcb2`): AVX2+FMA `TOP_RADIX8` on | `18b572f` | **merged** | `limb/product_middle/4096` −3.4%, `product_limbs/{mul,sqr}/6000` −3.2%/−3.1%, `product_lopsided/mul/1000x2000` −2.6%, `product_limbs/mul/128` −2.2%; 38 neutral, no regressions |
+| u9b (`63efa4d`, merged as `b785d8b`): AVX2 odd kernels, const `INV`, loads before stores | `18b572f` | **merged** (simpler code; speed neutral) | `complex_fwd_bwd/28672` −2.4%; its 1025/4096/4097-limb product gains (−4.5% to −8.6%) were the placement artifact above |
+| P4 (`ca34d9b`, `7732a59`, merged as `a716adf`, `a0252b1`): data skewed half a page from tables | p4-base (`13f9184`, merged as `eea62df`) | **merged** | `product_lent/{mul,sqr}` 256–15809 −8.5% to −13.6%; `spectrum_lent/e2e_i64` −16.3%/−16.7%, `conv_linear` −13%, `fwd_i64` −10.6%/−10.8%, `conv_cyclic` −3.6%. Cost: cached products from about 8K limbs +2.1–2.4% (`product_limbs/{mul,sqr}/15809`, `product_lopsided/mul/{1000x8000,1000x15000,3000x5000}`) |
+| `debb278`: AVX2 carry chain from stores (already merged) | `34de8c6` | **kept** | 15 neutral; `product_limbs/{mul,sqr}/256` −2.2%/−2.1% within the threshold |
 | `x86/pass9` (`d6d4bd3`): AVX2 fused radix-9 on | `18b572f` | rejected (`AVX2_PASS9` stays off) | products `{mul,sqr}/6401` −3.8%, `/10753` −2.4%/−2.8%; but `complex_fwd_bwd/9216` +11.5%, `/27648` +7.2% |
 | `x86/sweep16` (`b355af5`): AVX2 radix-16 sweeps on | `18b572f` | rejected | 12 regressions: `complex_fwd_bwd/262144` +15.1%, `/65536` +9.0%, `complex_convolution/16384` +9.7%, products 4096–8192 +4.7–5.6%, lopsided 3000x5000/1000x15000 +5.6–5.8% |
 | `x86/sweep16-skew` (`c7ec9be`): sweep rows padded a line | `x86/sweep16` | rejected | 38 neutral (padding changes nothing); against `18b572f` still 11 regressions, up to +13.2% |
 | `x86/aos` (`087da45`): AVX2+FMA `Convolution` pointwise | `18b572f` | rejected | 27 neutral (best −1.75%) |
 | `x86/aos-recombine` (`c7b0564`): AVX2+FMA product recombination | `x86/aos` | rejected | `product_limbs/mul/128` +3.0%, `/256` +2.4%; other products consistently 1–2.7% slower |
 
-**Cost table.** `scripts/x86-cost.sh --generic` was re-run on `x86-integrate` once the kernels were merged
-(`a0252b1`), and that table is now `AVX2_FMA_COST`. Its two sweeps agree within 0.2% (median) and 5.7% (worst),
-and all 35 moves were confirmed at the moved lengths: `mul` and `sqr` both 4–63% faster. The chunk model
-holds, with worst optimism +7.7% against `CHUNK_MARGIN_PCT` 8%, and chunking measured 1.19–3.2× faster than
-whole. So it is now on for x86-64 too. The native build's table matches within 1.1% (median) and makes the
-same moves but one, so the generic build needs no separate table.
+**Cost table.** `scripts/x86-cost.sh --generic` was re-run once the kernels were merged (at `a0252b1`), and
+that table is now `AVX2_FMA_COST`. Its two sweeps agree within 0.2% (median) and 5.7% (worst), and all 35
+moves were confirmed at the moved lengths: `mul` and `sqr` both 4–63% faster. The chunk model holds, with
+worst optimism +7.7% against `CHUNK_MARGIN_PCT` 8%, and chunking measured 1.19–3.2× faster than whole. So it
+is now on for x86-64 too. The native build's table matches within 1.1% (median) and makes the same moves but
+one, so the generic build needs no separate table.
