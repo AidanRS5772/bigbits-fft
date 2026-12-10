@@ -137,6 +137,9 @@ u9b's seven reported gains failed that check.
 | `x86/aos` (`087da45`): AVX2+FMA `Convolution` pointwise | `18b572f` | rejected | 27 neutral (best −1.75%) |
 | `x86/aos-recombine` (`c7b0564`): AVX2+FMA product recombination | `x86/aos` | rejected | `product_limbs/mul/128` +3.0%, `/256` +2.4%; other products consistently 1–2.7% slower |
 
+The rejected candidates' branches were deleted once these results were in, so their hashes name the commits measured,
+not anything still on a branch.
+
 **Cost table.** `scripts/x86-cost.sh --generic` was re-run once the kernels were merged (at `a0252b1`), and
 that table is now `AVX2_FMA_COST`. Its two sweeps agree within 0.2% (median) and 5.7% (worst), and all 35
 moves were confirmed at the moved lengths: `mul` and `sqr` both 4–63% faster. The chunk model holds, with
