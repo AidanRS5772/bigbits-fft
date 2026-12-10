@@ -102,9 +102,10 @@ Only cached plans (`Product::new`) are chunked.
 
 ## Units held back
 
-- **PERF2-L1**, fusing the digit split into the first NEON pass: parked on `wave4/l1-fusion` (`db55a40`). It
-  is bit-identical and gate-clean, but gains only 1–2.6% at 1500–4096 limbs and under 1% elsewhere, for
-  +29 KB of AArch64 code.
+- **PERF2-L1**, fusing the digit split into the first NEON pass: built and measured at `db55a40`, not merged.
+  It is bit-identical and gate-clean, but gains only 1–2.6% at 1500–4096 limbs and under 1% elsewhere, for
+  +29 KB of AArch64 code. Its branch is deleted, so the hash names the commit measured; the notes are in
+  `docs/analysis.md` under PERF2-L1.
 - **x86-only kernels** rejected by the x86 run: `x86/pass9`, `x86/sweep16`, `x86/sweep16-skew`, `x86/aos`
   and `x86/aos-recombine` (below).
 
