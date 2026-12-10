@@ -1458,14 +1458,15 @@ fn test_plans_stop_at_the_proven_boundary() {
 // lines, so every answer on lengths (`is_guaranteed`, `is_checked`, `Imprecise`, `TooLarge`) is the
 // least size's, as before the table; `Product::new`, `new_in` and `table_len` plan the same size;
 // and on a table without costs every plan is the least. Held for the backend's own table and, on
-// every target (x86-64 under Rosetta included), for the M1's table and none, forced on this thread.
+// every target (x86-64 under Rosetta included), for the M1's, the i7-8750H's and none, forced on
+// this thread.
 // Dense: every pair to 400 limbs (120 in debug), near-squares and skewed pairs to 20,000, lopsided
 // pairs to `2^23`.
 #[test]
 fn test_cost_plans_keep_every_public_answer() {
     let own = product_costs();
     check_cost_plans(own);
-    for costs in [&NEON_FCMA_COSTS, &NO_COSTS] {
+    for costs in [&NEON_FCMA_COSTS, &AVX2_FMA_COSTS, &NO_COSTS] {
         if !core::ptr::eq(costs, own) {
             force_product_costs(Some(costs));
             check_cost_plans(costs);

@@ -1123,6 +1123,7 @@ impl Spectrum<'_> {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+    use crate::bound::{force_product_costs, NO_COSTS};
     use crate::tests::schoolbook;
     use crate::twiddles::CACHE_FETCHES;
     use crate::Product;
@@ -1193,45 +1194,55 @@ mod tests {
         lens.extend([1023, 2047, 4095, 4096, 4097, 8192, 15_809].iter().filter(|&&n| n <= far));
         let mut parts = [false; FFT_ODD_PARTS.len()];
         let mut lent_tables = Vec::new();
-        for (i, &n) in lens.iter().enumerate() {
-            let mut shapes = vec![(n, n)];
-            if n > 1 {
-                shapes.push((n, 1 + n / 5));
+        // On the backend's cost table first. A table may move every size of an odd part out of these
+        // lengths (x86-64's moves all of 27's in debug), so the least sizes (`NO_COSTS`, the plans
+        // without a table) then cover the parts left.
+        for forced in [None, Some(&NO_COSTS)] {
+            if forced.is_some() && parts.iter().all(|&p| p) {
+                break;
             }
-            for (la, lb) in shapes {
-                let prod = Product::new(la, lb, &t).unwrap();
-                let digits = prod.digits();
-                parts[size_parts(digits / 2).unwrap().0] = true;
-                let weight = SpectrumPlan::term_weight(la, lb);
-                let plan = SpectrumPlan::new(la + lb - 1, weight, &t).unwrap().with_digits(digits);
-                let mut scratch = vec![0u64; prod.scratch_len()];
-                for kind in 0..3 {
-                    let (a, b) = (operand(&mut rng, la, kind), operand(&mut rng, lb, kind));
-                    let mut want = vec![0u64; la + lb];
-                    let product = prod.mul(&a, &b, &mut want, &mut scratch).map(|_| (want.clone(), 0));
-                    let what = format!("{la} x {lb} (kind {kind}, {digits} digits)");
-                    assert!(kind > 0 || product.is_ok(), "{what}: a random product is unproven");
-                    assert_eq!(limb_product(&plan, &a, Some(&b), false), product, "{what}: mul_assign");
-                    assert_eq!(limb_product(&plan, &a, Some(&b), true), product, "{what}: mul_add");
-                    if la == lb {
-                        let square = prod.sqr(&a, &mut want, &mut scratch).map(|_| (want.clone(), 0));
-                        assert_eq!(limb_product(&plan, &a, None, false), square, "{what}: square");
-                        assert_eq!(limb_product(&plan, &a, None, true), square, "{what}: mul_add(x, x)");
-                    }
-                    // A lent plan of its own size is bit-identical to the cached one.
-                    if kind == 0 && i % 13 == 0 {
-                        let cached = SpectrumPlan::new(la + lb - 1, weight, &t).unwrap();
-                        lent_tables.resize(SpectrumPlan::table_len(la + lb - 1, weight).unwrap(), 0);
-                        let lent = SpectrumPlan::new_in(la + lb - 1, weight, &mut lent_tables, &t).unwrap();
-                        assert_eq!(
-                            limb_product(&lent, &a, Some(&b), false),
-                            limb_product(&cached, &a, Some(&b), false),
-                            "{what}: lent"
-                        );
+            force_product_costs(forced);
+            for (i, &n) in lens.iter().enumerate() {
+                let mut shapes = vec![(n, n)];
+                if n > 1 {
+                    shapes.push((n, 1 + n / 5));
+                }
+                for (la, lb) in shapes {
+                    let prod = Product::new(la, lb, &t).unwrap();
+                    let digits = prod.digits();
+                    parts[size_parts(digits / 2).unwrap().0] = true;
+                    let weight = SpectrumPlan::term_weight(la, lb);
+                    let plan = SpectrumPlan::new(la + lb - 1, weight, &t).unwrap().with_digits(digits);
+                    let mut scratch = vec![0u64; prod.scratch_len()];
+                    for kind in 0..3 {
+                        let (a, b) = (operand(&mut rng, la, kind), operand(&mut rng, lb, kind));
+                        let mut want = vec![0u64; la + lb];
+                        let product = prod.mul(&a, &b, &mut want, &mut scratch).map(|_| (want.clone(), 0));
+                        let what = format!("{la} x {lb} (kind {kind}, {digits} digits)");
+                        assert!(kind > 0 || product.is_ok(), "{what}: a random product is unproven");
+                        assert_eq!(limb_product(&plan, &a, Some(&b), false), product, "{what}: mul_assign");
+                        assert_eq!(limb_product(&plan, &a, Some(&b), true), product, "{what}: mul_add");
+                        if la == lb {
+                            let square = prod.sqr(&a, &mut want, &mut scratch).map(|_| (want.clone(), 0));
+                            assert_eq!(limb_product(&plan, &a, None, false), square, "{what}: square");
+                            assert_eq!(limb_product(&plan, &a, None, true), square, "{what}: mul_add(x, x)");
+                        }
+                        // A lent plan of its own size is bit-identical to the cached one.
+                        if kind == 0 && i % 13 == 0 {
+                            let cached = SpectrumPlan::new(la + lb - 1, weight, &t).unwrap();
+                            lent_tables.resize(SpectrumPlan::table_len(la + lb - 1, weight).unwrap(), 0);
+                            let lent = SpectrumPlan::new_in(la + lb - 1, weight, &mut lent_tables, &t).unwrap();
+                            assert_eq!(
+                                limb_product(&lent, &a, Some(&b), false),
+                                limb_product(&cached, &a, Some(&b), false),
+                                "{what}: lent"
+                            );
+                        }
                     }
                 }
             }
         }
+        force_product_costs(None);
         assert!(parts.iter().all(|&p| p), "odd parts never planned: {parts:?}");
     }
 

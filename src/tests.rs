@@ -1704,7 +1704,9 @@ fn test_simd_scale_and_accumulate_matches_i128() {
                 let carry = rng.gen_range(-(1i64 << 40)..(1i64 << 40));
                 let mut want_carry = carry as i128;
                 let want: Vec<u64> = digits
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|d| {
                         let v = d.iter().rev().fold(0i128, |acc, &x| (acc << 16) + x as i128) + want_carry;
                         want_carry = v >> 64;
@@ -2259,16 +2261,16 @@ fn test_chunked_products_skew_with_their_plans() {
 }
 
 // The cost model chunks the very lopsided shapes it was measured on, and only where the table
-// `Product` plans on has its chunk model on (the backend's, and forced on this thread, the M1 table on
-// every target); it never chunks a near-balanced pair, a small one or a square. Every choice is
-// guaranteed, fits the plan's scratch and takes at least two chunks.
+// `Product` plans on has its chunk model on (the backend's, and forced on this thread, the M1's and
+// the i7-8750H's tables on every target); it never chunks a near-balanced pair, a small one or a
+// square. Every choice is guaranteed, fits the plan's scratch and takes at least two chunks.
 #[test]
 fn test_chunk_model_choices() {
-    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, product_costs, NEON_FCMA_COSTS};
+    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, product_costs, AVX2_FMA_COSTS, NEON_FCMA_COSTS};
     use crate::bound::{CHUNK_MIN_LIMBS, CHUNK_MIN_RATIO};
     use crate::size::size_parts;
     let t = Tuning::default();
-    for forced in [None, Some(&NEON_FCMA_COSTS)] {
+    for forced in [None, Some(&NEON_FCMA_COSTS), Some(&AVX2_FMA_COSTS)] {
         force_product_costs(forced);
         let measured = product_costs().chunked();
         assert!(measured || forced.is_none());
