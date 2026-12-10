@@ -834,7 +834,9 @@ pub(crate) trait Lanes: Copy {
     // Off on every backend: on the M1 (NEON) the sweeps measured 1-10% slower than the separate
     // passes from `2^16` to `2^20` points, as a pass above a 4,096-point leaf costs only about 1.4x
     // one in L1d there and a sweep's 16 rows, a power-of-two stride apart, share one set of the
-    // 8-way L1d, so its writes miss again. Unmeasured on x86-64 (its L2-bound passes cost more).
+    // 8-way L1d, so its writes miss again. On the i7-8750H (AVX2+FMA) they measured 2-15% slower
+    // too (complex transforms of `2^16` and `2^18` points, products of 4096-15809 limbs), with or
+    // without rows padded off one L1d set.
     const SWEEP_16: bool = false;
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -3401,12 +3403,13 @@ impl_avx2_lanes!(Avx2, {
     // ends at the same kind of cache boundary (its L2). From `q = 16` (128 points): at 32 the
     // halves' top radix-4 layer is inside `leaf_16_fast`'s one sweep, so fusing saves no sweep and
     // would trade `leaf_16_fast` for `narrow_tail`. AVX2 without FMA keeps the default: the generic
-    // SoA `top_pass_8` spills on 16 ymm and is unmeasured.
+    // SoA `top_pass_8` spills on 16 ymm and is unmeasured. On the i7-8750H the fused pass measured
+    // 2-3.4% faster on products of 128 and 6000 limbs and on limb middle products, neutral elsewhere.
     const TOP_RADIX8: bool = true;
     const TOP_RADIX8_REACH: u32 = 2;
     const TOP_RADIX8_MIN_Q: usize = 16;
-    // Fused radix-9 (`pass_9_fast`): a candidate for the x86 measurement of PERF2-M1, in production
-    // only while `AVX2_PASS9` is set (below). Its limits
+    // Fused radix-9 (`pass_9_fast`): measured on x86 for PERF2-M1 and left off; in production only
+    // while `AVX2_PASS9` is set (below). Its limits
     // come from the cache geometry (an i7-8750H: 32 KiB 8-way L1d of 64 sets of 64 B, so a 4 KiB set
     // period; 256 KiB L2; 9 MiB L3) and NEON's measurements, each on the side of fusing less:
     // - `PASS9_MIN_H` 512: fusing saves one sweep of the data, which pays only once the 9 legs
@@ -3796,8 +3799,9 @@ impl_avx2_lanes!(Avx2, {
 
 // Whether AVX2+FMA fuses radix-9 pairs in production (`Avx2::PASS9_MIN_H`). Off, no inner leg is
 // within its limits, but `pass_9_fast` stays built and audited, and `PairsMode::Always` (which
-// ignores the limits) still runs it in the bit-identity tests. On only with x86 numbers (PERF2-M1):
-// off until `scripts/x86-gate.sh` measures it (on in b8094ee, the candidate).
+// ignores the limits) still runs it in the bit-identity tests. Measured on the i7-8750H (PERF2-M1,
+// `scripts/x86-gate.sh`) and left off: products of 6401 and 10753 limbs ran 2-4% faster, but
+// complex transforms of 9216 and 27648 points 11.5% and 7.2% slower.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const AVX2_PASS9: bool = false;
 
