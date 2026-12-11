@@ -910,9 +910,14 @@ pub(crate) const fn error_k_mu(m: usize, mu: u64) -> u64 {
     error_k_parts_mu(part, twos, mu)
 }
 
-// `P * K^2 < 2^76` guarantees exact; `< 2^80` enters checked range.
+// `P * K^2 < 2^76` guarantees exact; `< 2^80` enters formal checked range.
 pub(crate) const EXACT_NORM_LIMIT: u128 = 1u128 << 76;
 pub(crate) const CHECKED_NORM_LIMIT: u128 = 1u128 << 80;
+
+// Maximum shorter-operand length whose worst-case balanced-digit convolution coefficient stays
+// safely below `2^50`: `|c_k| <= (4 * min_len + 2) * 2^30 <= (2^20 - 2) * 2^30 = 2^50 - 2^31`,
+// leaving `2^31` headroom for FFT + scaling error (proven `< 2^30` by `candidate_within` below).
+pub(crate) const MAX_CANDIDATE_MIN_LIMBS: usize = (1 << 18) - 1; // 262_143
 
 // Exact integer test for `p <= (limit - 1) / k_sq` (`k_sq >= 1`), without `u128` division.
 #[inline(always)]
@@ -921,6 +926,45 @@ pub(crate) const fn norm_within(p: u128, k_sq: u128, limit: u128) -> bool {
         Some(v) => v < limit,
         None => false,
     }
+}
+
+#[cold]
+#[inline(never)]
+const fn candidate_within_slow(p: u128, k_sq: u128) -> bool {
+    let root = p.isqrt();
+    let root = if root * root < p { root + 1 } else { root };
+    let k = k_sq.isqrt();
+    match k.checked_mul(root) {
+        Some(v) => v < (1u128 << 69),
+        None => false,
+    }
+}
+
+// Whether every scaled coefficient `s_k = c_k + e_k` of `(len_a, len_b)` on a transform with
+// `K^2 = k_sq` stays strictly below `2^50` (inside `ROUND_MAGIC` and `limb_value` / SIMD carry):
+// - `min(len_a, len_b) <= 262_143` guarantees `|c_k| <= 2^50 - 2^31`;
+// - `K * ceil(sqrt(P)) < 2^69` guarantees `|e_k| <= K * 2^-39 * sqrt(P) < 2^30`.
+// Combined: `|s_k| < 2^50 - 2^30 < 2^50`.
+#[inline(always)]
+pub(crate) const fn candidate_within(len_a: usize, len_b: usize, k_sq: u128) -> bool {
+    let min = if len_a < len_b { len_a } else { len_b };
+    if min > MAX_CANDIDATE_MIN_LIMBS {
+        return false;
+    }
+    let p = norm_product(len_a, len_b);
+    // `p >= 9` and `p * k_sq < 2^128` imply `k < 2^64` and `k * ceil(sqrt(p)) < 2^65 < 2^69`.
+    if (p | k_sq) <= u64::MAX as u128 || p.checked_mul(k_sq).is_some() {
+        return true;
+    }
+    candidate_within_slow(p, k_sq)
+}
+
+// The tier a planned `Product` of `(len_a, len_b)` limbs falls in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProductTier {
+    Guaranteed,
+    Checked,
+    Verifiable,
 }
 
 // Max `P = (4 len_a + 3)(4 len_b + 3)` for guaranteed (`EXACT`) or checked (`CHECKED`) range.
@@ -934,13 +978,13 @@ pub(crate) const fn max_checked_norm_product(digits: usize) -> u128 {
     (CHECKED_NORM_LIMIT - 1) / (k * k)
 }
 
-// `Product`'s plan for `len_a` by `len_b` limbs under `costs`: `find_product_plan_for`'s least size
-// of the pair's tier, or the size of that tier `fastest_product_plan` measured faster.
+// `Product`'s plan for `len_a` by `len_b` limbs under `costs`: `find_product_plan_extended`'s least
+// size of the pair's tier, or the size of that tier `fastest_product_plan` measured faster.
 pub(crate) const fn find_product_plan_with(len_a: usize, len_b: usize, costs: &ProductCosts) -> Option<(usize, u128)> {
     let Some(limbs) = len_a.checked_add(len_b) else { return None };
     let p = norm_product(len_a, len_b);
-    match find_product_plan_for(limbs, p) {
-        Some(least) => Some(fastest_product_plan(limbs, p, least, costs)),
+    match find_product_plan_extended(len_a, len_b, limbs, p) {
+        Some(least) => Some(fastest_product_plan(len_a, len_b, limbs, p, least, costs)),
         None => None,
     }
 }
@@ -1003,6 +1047,101 @@ pub(crate) const fn find_product_plan_for(limbs: usize, p: u128) -> Option<(usiz
         part += 1;
     }
     let best = if best_exact.0 != usize::MAX { best_exact } else { best_checked };
+    if best.0 != usize::MAX { Some(best) } else { None }
+}
+
+#[inline(always)]
+const fn has_product_size_part<const PART: usize>(limbs: usize) -> bool {
+    if let Some((size, _)) = next_part_size(limbs, FFT_ODD_PARTS[PART]) {
+        if let Some(digits) = size.checked_mul(4) {
+            if within_lines(limbs, digits) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether any supported product transform holds `limbs` limbs within `product_caps(limbs)`
+// (distinguishes `TooLarge` from `Imprecise` in `plan_product`).
+pub(crate) const fn has_product_size(limbs: usize) -> bool {
+    const { assert!(FFT_ODD_PARTS.len() == 10) };
+    has_product_size_part::<0>(limbs)
+        || has_product_size_part::<1>(limbs)
+        || has_product_size_part::<2>(limbs)
+        || has_product_size_part::<3>(limbs)
+        || has_product_size_part::<4>(limbs)
+        || has_product_size_part::<5>(limbs)
+        || has_product_size_part::<6>(limbs)
+        || has_product_size_part::<7>(limbs)
+        || has_product_size_part::<8>(limbs)
+        || has_product_size_part::<9>(limbs)
+}
+
+#[inline(always)]
+const fn step_extended_part<const PART: usize>(
+    limbs: usize,
+    p: u128,
+    can_verify: bool,
+    best_exact: &mut (usize, u128),
+    best_checked: &mut (usize, u128),
+    best_verifiable: &mut (usize, u128),
+) {
+    let Some((size, twos)) = next_part_size(limbs, FFT_ODD_PARTS[PART]) else {
+        return;
+    };
+    let Some(digits) = size.checked_mul(4) else {
+        return;
+    };
+    if digits >= best_exact.0 {
+        return;
+    }
+    if within_lines(limbs, digits) {
+        let k_sq = candidate_k_sq(PART, twos);
+        let prod = p.checked_mul(k_sq);
+        if matches!(prod, Some(v) if v < EXACT_NORM_LIMIT) {
+            *best_exact = (digits, k_sq);
+        } else if best_exact.0 == usize::MAX {
+            if digits < best_checked.0 && matches!(prod, Some(v) if v < CHECKED_NORM_LIMIT) {
+                *best_checked = (digits, k_sq);
+            } else if can_verify
+                && best_checked.0 == usize::MAX
+                && digits < best_verifiable.0
+                && (prod.is_some() || candidate_within_slow(p, k_sq))
+            {
+                *best_verifiable = (digits, k_sq);
+            }
+        }
+    }
+}
+
+// Least `(digits, k_sq)` for `Product` of `(len_a, len_b)` limbs (`limbs = len_a + len_b`,
+// `p = norm_product(len_a, len_b)`): prefers guaranteed, then formally checked, then verifiable
+// (`candidate_within`, safe `2^50` coefficient range), all within `product_caps(limbs)`.
+// Pairs in the guaranteed or checked tiers get the exact same size as `find_product_plan_for`.
+const fn find_product_plan_extended(len_a: usize, len_b: usize, limbs: usize, p: u128) -> Option<(usize, u128)> {
+    const { assert!(FFT_ODD_PARTS.len() == 10) };
+    let can_verify = (if len_a < len_b { len_a } else { len_b }) <= MAX_CANDIDATE_MIN_LIMBS;
+    let mut best_exact = (usize::MAX, 0u128);
+    let mut best_checked = (usize::MAX, 0u128);
+    let mut best_verifiable = (usize::MAX, 0u128);
+    step_extended_part::<0>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<1>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<2>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<3>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<4>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<5>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<6>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<7>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<8>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    step_extended_part::<9>(limbs, p, can_verify, &mut best_exact, &mut best_checked, &mut best_verifiable);
+    let best = if best_exact.0 != usize::MAX {
+        best_exact
+    } else if best_checked.0 != usize::MAX {
+        best_checked
+    } else {
+        best_verifiable
+    };
     if best.0 != usize::MAX { Some(best) } else { None }
 }
 
@@ -1442,6 +1581,11 @@ impl CostPlanner {
                 splits.push(hi);
             }
         }
+        // Verifiable -> Imprecise transition at `min(len_a, len_b) == MAX_CANDIDATE_MIN_LIMBS + 1`.
+        let cand_edge = MAX_CANDIDATE_MIN_LIMBS + 1;
+        if cand_edge <= half {
+            splits.push(cand_edge);
+        }
         splits.sort_unstable();
         splits.dedup();
         splits
@@ -1455,24 +1599,39 @@ const fn beats(cost: u64, least_cost: u64) -> bool {
     cost != 0 && cost * 100 < least_cost * (100 - COST_MARGIN_PCT)
 }
 
-// Among the sizes `find_product_plan_for(limbs, p)` chose `least` from, those of its tier (above),
+// Among the sizes `find_product_plan_extended` chose `least` from, those of its tier,
 // the one of least cost in `costs` if it `beats` `least`'s; else `least`.
 #[inline(always)]
-const fn fastest_product_plan(limbs: usize, p: u128, least: (usize, u128), costs: &ProductCosts) -> (usize, u128) {
+const fn fastest_product_plan(
+    len_a: usize,
+    len_b: usize,
+    limbs: usize,
+    p: u128,
+    least: (usize, u128),
+    costs: &ProductCosts,
+) -> (usize, u128) {
     let size = least.0 / 4;
     let twos = size.trailing_zeros();
     if twos >= COST_TWOS as u32 || costs.may_move[(size >> twos) / 2] & (1 << twos) == 0 {
         return least;
     }
-    search_faster_plan(limbs, p, least, costs)
+    search_faster_plan(len_a, len_b, limbs, p, least, costs)
 }
 
 // `fastest_product_plan`'s search, for a `least` some size may beat.
 #[inline(never)]
-const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128), costs: &ProductCosts) -> (usize, u128) {
+const fn search_faster_plan(
+    len_a: usize,
+    len_b: usize,
+    limbs: usize,
+    p: u128,
+    least: (usize, u128),
+    costs: &ProductCosts,
+) -> (usize, u128) {
     let Some((part, twos)) = size_parts(least.0 / 4) else { return least };
     let least_cost = costs.cost(part, twos as u32);
     let guaranteed = norm_within(p, least.1, EXACT_NORM_LIMIT);
+    let checked = !guaranteed && norm_within(p, least.1, CHECKED_NORM_LIMIT);
     let (mut best, mut best_cost) = (least, least_cost);
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
@@ -1481,7 +1640,13 @@ const fn search_faster_plan(limbs: usize, p: u128, least: (usize, u128), costs: 
             // A size with a cost is under `2^21` limbs, so `4 * size` cannot overflow.
             if beats(cost, least_cost) && (best.0 == least.0 || cost < best_cost) && within_lines(limbs, 4 * size) {
                 let k_sq = candidate_k_sq(part, twos);
-                let same_tier = if guaranteed { norm_within(p, k_sq, EXACT_NORM_LIMIT) } else { k_sq <= least.1 };
+                let same_tier = if guaranteed {
+                    norm_within(p, k_sq, EXACT_NORM_LIMIT)
+                } else if checked {
+                    k_sq <= least.1
+                } else {
+                    candidate_within(len_a, len_b, k_sq)
+                };
                 if same_tier {
                     (best, best_cost) = ((4 * size, k_sq), cost);
                 }
@@ -1695,16 +1860,26 @@ pub(crate) fn product_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> 
     product_plan_with(len_a, len_b, product_costs())
 }
 
-// The tier of the plan `product_plan` makes: `Some(true)` guaranteed (an empty operand included),
-// `Some(false)` checked per call, `None` refused. A cost table moves a plan only within its tier
-// ("Product plan cost"), so every backend's plan has the least size's tier and these `const`
-// queries plan on `NO_COSTS` (`test_cost_plans_keep_every_public_answer` holds every table to it).
-pub(crate) const fn product_reach(len_a: usize, len_b: usize) -> Option<bool> {
+// The tier of the plan `product_plan` makes: `Guaranteed` (an empty operand included), `Checked`
+// per call, `Verifiable` (past formal check, within the `2^50` safe candidate range), or `None`
+// refused. A cost table moves a plan only within its tier ("Product plan cost"), so every backend's
+// plan has the least size's tier and these `const` queries plan on `NO_COSTS`
+// (`test_cost_plans_keep_every_public_answer` holds every table to it).
+pub(crate) const fn product_reach(len_a: usize, len_b: usize) -> Option<ProductTier> {
     if len_a == 0 || len_b == 0 {
-        return Some(true);
+        return Some(ProductTier::Guaranteed);
     }
     match product_plan_with(len_a, len_b, &NO_COSTS) {
-        Some((_, k_sq)) => Some(norm_within(norm_product(len_a, len_b), k_sq, EXACT_NORM_LIMIT)),
+        Some((_, k_sq)) => {
+            let p = norm_product(len_a, len_b);
+            if norm_within(p, k_sq, EXACT_NORM_LIMIT) {
+                Some(ProductTier::Guaranteed)
+            } else if norm_within(p, k_sq, CHECKED_NORM_LIMIT) {
+                Some(ProductTier::Checked)
+            } else {
+                Some(ProductTier::Verifiable)
+            }
+        }
         None => None,
     }
 }
@@ -1795,21 +1970,25 @@ const _: () = assert!(LIMB_K_ACC > 1 << 18, "the adds' count bound needs LIMB_K_
 pub(crate) const LIMB_EXACT_S: u128 = 1 << 68;
 pub(crate) const LIMB_CHECKED_S: u128 = 1 << 69;
 
-// `Product::MAX_SQUARE_LIMBS` and `Product::MAX_CHECKED_SQUARE_LIMBS` (public contracts): the
-// longest guaranteed and the longest checked square, tied to the plan search below. The plan of
-// every square up to them is searched in `src/precision_tests.rs`
-// `test_plans_stop_at_the_proven_boundary` (all 15,809 in release), and the public tiers of the
-// squares around them in `tests/product_api.rs` `test_square_limits_bound_the_tiers`.
+// `Product::MAX_SQUARE_LIMBS`, `MAX_CHECKED_SQUARE_LIMBS` and `MAX_VERIFIABLE_SQUARE_LIMBS`
+// (public contracts): the longest guaranteed, formally checked, and verifiable squares, tied to
+// the plan search above.
 pub(crate) const MAX_SQUARE_LIMBS: usize = 4096;
 pub(crate) const MAX_CHECKED_SQUARE_LIMBS: usize = 15_809;
+pub(crate) const MAX_VERIFIABLE_SQUARE_LIMBS: usize = MAX_CANDIDATE_MIN_LIMBS;
 
 const _: () = {
-    let (g, c) = (MAX_SQUARE_LIMBS, MAX_CHECKED_SQUARE_LIMBS);
-    assert!(matches!(product_reach(g, g), Some(true)) && matches!(product_reach(g + 1, g + 1), Some(false)));
-    assert!(matches!(product_reach(c, c), Some(false)) && product_reach(c + 1, c + 1).is_none());
+    let (g, c, v) = (MAX_SQUARE_LIMBS, MAX_CHECKED_SQUARE_LIMBS, MAX_VERIFIABLE_SQUARE_LIMBS);
+    assert!(matches!(product_reach(g, g), Some(ProductTier::Guaranteed)));
+    assert!(matches!(product_reach(g + 1, g + 1), Some(ProductTier::Checked)));
+    assert!(matches!(product_reach(c, c), Some(ProductTier::Checked)));
+    assert!(matches!(product_reach(c + 1, c + 1), Some(ProductTier::Verifiable)));
+    assert!(matches!(product_reach(v, v), Some(ProductTier::Verifiable)));
+    assert!(product_reach(v + 1, v + 1).is_none());
 };
 
-// Compile-time proofs over all sizes: `L <= 2^-21`, `K > 16u` (keeps checked `|c| < 2^50`), no overflow.
+// Compile-time proofs over all sizes: `L <= 2^-21`, `K > 16u` (keeps checked `|c| < 2^50`),
+// candidate headroom `< 2^30` for all plannable sizes, no overflow.
 const _: () = {
     let mut part = 0;
     while part < FFT_ODD_PARTS.len() {
@@ -1826,6 +2005,12 @@ const _: () = {
                 assert!(error_k_mu(m, LIMB_MU_ODD) <= (1u64 << (53 - 21 + UNIT_BITS)) && error_k_mu(m, LIMB_MU_EVEN) >= k);
                 assert!(max_norm_product(2 * m) >= 1 && max_checked_norm_product(2 * m) < 1 << 40);
                 assert!(max_checked_norm_product(2 * m) >= max_norm_product(2 * m));
+                // Every plannable transform keeps `|e_k| < 2^30` even at the widest lopsided candidate.
+                if product_table_words(2 * m).is_some() {
+                    let k_sq = (k as u128) * (k as u128);
+                    assert!(candidate_within(MAX_CANDIDATE_MIN_LIMBS, m / 2, k_sq));
+                    assert!(!candidate_within(MAX_CANDIDATE_MIN_LIMBS + 1, MAX_CANDIDATE_MIN_LIMBS + 1, k_sq));
+                }
             }
             twos += 1;
         }

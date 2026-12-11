@@ -1527,8 +1527,9 @@ mod tests {
     // limbs (one does, within the size ceilings) needs a spectrum past the plan's public line
     // (`SPECTRUM_SLOPE`), and that, not precision, is why it is refused: the transform guarantees a
     // light budget there. So it is `TooLarge`, whatever `terms`, and one limb less plans (`Ok` light,
-    // `Imprecise` heavy). `Product` calls the same lengths `Imprecise`, rightly: no pair holding more
-    // than `2^27` limbs is within any transform's checked bound (`size.rs`, `PRODUCT_REACH`).
+    // `Imprecise` heavy). `Product` aligns here too: `1 x edge` fits the `2^50` candidate ceiling
+    // (`min = 1 <= 262,143`) and stops for the same linear buffer line (`TooLarge`), while
+    // `1 x (edge - 1)` plans as `is_verifiable`.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn test_linear_plans_past_their_lines_are_too_large() {
@@ -1548,8 +1549,9 @@ mod tests {
         let (tables, line) = (SpectrumPlan::table_len(edge - 1, 7).unwrap(), lines(edge - 1).0);
         assert!(tables as u128 <= line);
         assert_eq!(SpectrumPlan::table_len(edge - 1, u64::MAX), Err(imprecise(edge - 1, u64::MAX)));
-        assert_eq!(Product::table_len(1, edge, &t), Err(FftError::Imprecise { len_a: 1, len_b: edge }));
-        assert!(!Product::is_checked(1, edge) && !Product::is_guaranteed(1, edge));
+        assert_eq!(Product::table_len(1, edge, &t), Err(too_large));
+        assert!(Product::is_verifiable(1, edge - 1));
+        assert!(!Product::is_checked(1, edge) && !Product::is_guaranteed(1, edge) && !Product::is_verifiable(1, edge));
     }
 
     // Storage of any offset is used from its first 64-byte boundary; a lent plan never touches the

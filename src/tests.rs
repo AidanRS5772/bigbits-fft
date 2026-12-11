@@ -1653,7 +1653,7 @@ fn test_spectrum_expanded_operations_and_edge_cases() {
 // distance from `fl(c inv_s)`, as the generic loop does; the coefficients start at even and odd points.
 #[test]
 fn test_simd_scale_and_accumulate_matches_i128() {
-    use crate::simd::{magic_unbias_i64, Lanes, MAX_LANES, ROUND_MAGIC};
+    use crate::simd::{magic_unbias_i64, Lanes, MAX_LANES, ROUND_MAGIC, SCALE_DIST, SCALE_GUARD, SCALE_PLAIN};
     fn check<V: Lanes>(name: &str) {
         let mut rng = StdRng::seed_from_u64(77);
         // The generic loop's digit of `c`: `fmadd(c, inv_s, magic)`, unbiased.
@@ -1679,6 +1679,7 @@ fn test_simd_scale_and_accumulate_matches_i128() {
                 let coefs = &mut buf[at..];
                 let mut digits = vec![0i64; 4 * limbs];
                 let mut want_dist = 0.0f64;
+                let mut want_max_raw = 0.0f64;
                 for (c, d) in coefs.iter_mut().zip(&mut digits) {
                     let n = rng.gen_range(1 - top..top);
                     // A fraction in (-1/2, 1/2), or an exact tie, which rounds to even; with an
@@ -1700,6 +1701,7 @@ fn test_simd_scale_and_accumulate_matches_i128() {
                         assert_eq!(*d, round_ties_even(s) as i64, "{name}: generic digit of {s}");
                     }
                     want_dist = want_dist.max((*c * inv_s - *d as f64).abs());
+                    want_max_raw = want_max_raw.max(c.abs());
                 }
                 let carry = rng.gen_range(-(1i64 << 40)..(1i64 << 40));
                 let mut want_carry = carry as i128;
@@ -1713,25 +1715,36 @@ fn test_simd_scale_and_accumulate_matches_i128() {
                         v as u64
                     })
                     .collect();
-                for check in [false, true] {
+                for mode in [SCALE_PLAIN, SCALE_DIST, SCALE_GUARD] {
                     let mut out = vec![0u64; limbs];
-                    let (mut c, mut dist) = (carry, 0.0f64);
+                    let (mut c, mut metric) = (carry, 0.0f64);
                     // SAFETY: `coefs` holds `4 * limbs` values and `out` `limbs`.
                     let ran = unsafe {
-                        if check {
-                            V::scale_and_accumulate_4::<true>(coefs.as_ptr(), out.as_mut_ptr(), limbs, inv_s, &mut c, &mut dist)
-                        } else {
-                            V::scale_and_accumulate_4::<false>(coefs.as_ptr(), out.as_mut_ptr(), limbs, inv_s, &mut c, &mut dist)
+                        match mode {
+                            SCALE_PLAIN => V::scale_and_accumulate_4::<SCALE_PLAIN>(coefs.as_ptr(), out.as_mut_ptr(), limbs, inv_s, &mut c, &mut metric),
+                            SCALE_DIST => V::scale_and_accumulate_4::<SCALE_DIST>(coefs.as_ptr(), out.as_mut_ptr(), limbs, inv_s, &mut c, &mut metric),
+                            _ => V::scale_and_accumulate_4::<SCALE_GUARD>(coefs.as_ptr(), out.as_mut_ptr(), limbs, inv_s, &mut c, &mut metric),
                         }
                     };
                     assert!(ran, "{name} has no kernel");
-                    assert_eq!(out, want, "{name} limbs, scale {scale}, case {case}, check {check}");
-                    assert_eq!(c as i128, want_carry, "{name} carry, scale {scale}, case {case}, check {check}");
-                    if check {
-                        assert_eq!(dist, want_dist, "{name} distance, scale {scale}, case {case}");
+                    assert_eq!(out, want, "{name} limbs, scale {scale}, case {case}, mode {mode}");
+                    assert_eq!(c as i128, want_carry, "{name} carry, scale {scale}, case {case}, mode {mode}");
+                    if mode == SCALE_DIST {
+                        assert_eq!(metric, want_dist, "{name} distance, scale {scale}, case {case}");
+                    } else if mode == SCALE_GUARD {
+                        assert_eq!(metric, want_max_raw, "{name} max_raw, scale {scale}, case {case}");
                     }
                 }
             }
+        }
+        // `SCALE_GUARD` propagates NaN from every single coefficient slot in a 4-limb (16-coef) block.
+        for bad in 0..16 {
+            let mut coefs = [1.0f64; 16];
+            coefs[bad] = f64::NAN;
+            let mut out = [0u64; 4];
+            let (mut c, mut metric) = (0i64, 0.0f64);
+            let ran = unsafe { V::scale_and_accumulate_4::<SCALE_GUARD>(coefs.as_ptr(), out.as_mut_ptr(), 4, 1.0 / 64.0, &mut c, &mut metric) };
+            assert!(ran && metric.is_nan(), "{name}: SCALE_GUARD dropped NaN at lane {bad}");
         }
     }
     #[cfg(target_arch = "aarch64")]

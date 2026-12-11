@@ -11,7 +11,7 @@
 
 use bigbits_fft::{
     Complex, Convolution, FftError, Product, Shape, Sign, Spectrum, SpectrumPlan, SpectrumStorage,
-    Tuning,
+    Tuning, Verification,
 };
 
 fn main() -> Result<(), FftError> {
@@ -429,23 +429,32 @@ fn refusals() {
     assert_eq!(Convolution::new(Shape::Cyclic { n: 11 }, &t).unwrap_err(), FftError::NotASize { n: 11 });
     let past = Product::new(usize::MAX / 2, usize::MAX / 2, &t).unwrap_err();
     println!("Refusal example: {past}");
-    // Past the checked range (squares above 15,809 limbs): multiply these with an NTT.
-    let inexact = Product::new(16_384, 16_384, &t).unwrap_err();
-    assert_eq!(inexact, FftError::Imprecise { len_a: 16_384, len_b: 16_384 });
+    // Past the 2^50 verifiable arithmetic range (squares above 262,143 limbs): multiply with an NTT.
+    let inexact = Product::new(262_144, 262_144, &t).unwrap_err();
+    assert_eq!(inexact, FftError::Imprecise { len_a: 262_144, len_b: 262_144 });
     assert!(Product::new(4096, 4096, &t).is_ok() && Product::new(15_809, 15_809, &t).is_ok());
+    assert!(Product::new(16_384, 16_384, &t).is_ok() && Product::new(262_143, 262_143, &t).is_ok());
     assert!(Product::new(64, 2_000_000, &t).is_ok());
-    // The same tiers without planning: guaranteed, checked per call, or refused.
+    // The same tiers without planning: guaranteed, checked, verifiable, or refused.
     const MAX_SQ: usize = Product::MAX_SQUARE_LIMBS;
     const MAX_CHECKED_SQ: usize = Product::MAX_CHECKED_SQUARE_LIMBS;
-    const _: () = assert!(Product::is_guaranteed(MAX_SQ, MAX_SQ) && Product::is_checked(MAX_SQ + 1, MAX_SQ + 1));
+    const MAX_VERIFIABLE_SQ: usize = Product::MAX_VERIFIABLE_SQUARE_LIMBS;
+    const _: () = assert!(
+        Product::is_guaranteed(MAX_SQ, MAX_SQ)
+            && Product::is_checked(MAX_SQ + 1, MAX_SQ + 1)
+            && Product::is_verifiable(MAX_CHECKED_SQ + 1, MAX_CHECKED_SQ + 1)
+    );
     assert!(Product::is_checked(MAX_CHECKED_SQ, MAX_CHECKED_SQ) && Product::is_checked(64, 2_000_000));
-    assert!(!Product::is_guaranteed(16_384, 16_384) && !Product::is_checked(16_384, 16_384));
-    // A plan guarantees its own lengths, yet `takes` longer pairs that it only checks.
+    assert!(Product::is_verifiable(MAX_VERIFIABLE_SQ, MAX_VERIFIABLE_SQ));
+    assert!(!Product::is_verifiable(MAX_VERIFIABLE_SQ + 1, MAX_VERIFIABLE_SQ + 1));
+    // A plan guarantees its own lengths, yet `takes` longer pairs that it checks or verifies.
     let lopsided = Product::new(1000, 15_000, &t).unwrap();
     assert!(lopsided.guarantees(1000, 15_000) && lopsided.takes(8192, 8192) && !lopsided.guarantees(8192, 8192));
     println!("Refusal example: {inexact}");
     // Past the guarantee (squares above 4096 limbs) each call proves its own product. Random
-    // operands pass; every 16-bit digit at 0x7FFF is past what the check can prove.
+    // operands pass; every 16-bit digit at 0x7FFF is past what the formal check can prove, so
+    // `Verification::Exact` returns `Unproven`, while opting into `Verification::Bits120` runs
+    // probabilistic prime residue verification.
     let n = 10_000;
     let plan = Product::new(n, n, &t).unwrap();
     let (mut out, mut scratch) = (vec![0u64; 2 * n], vec![0u64; plan.scratch_len()]);
@@ -454,9 +463,17 @@ fn refusals() {
     let mut by_mul = vec![0u64; 2 * n];
     plan.mul(&x, &x, &mut by_mul, &mut scratch).unwrap();
     assert_eq!(out, by_mul);
-    let unproven = plan.sqr(&[0x7FFF_7FFF_7FFF_7FFF; 10_000], &mut out, &mut scratch).unwrap_err();
+    let worst = [0x7FFF_7FFF_7FFF_7FFF; 10_000];
+    let unproven = plan.sqr(&worst, &mut out, &mut scratch).unwrap_err();
     assert_eq!(unproven, FftError::Unproven { len_a: n, len_b: n });
     println!("Refusal example: {unproven}");
+    let prob = plan.with_verification(Verification::Bits120);
+    assert_eq!(prob.sqr(&worst, &mut out, &mut scratch), Ok(0));
+    println!(
+        "Probabilistic verification: {n}^2 worst-digit square verified with {:?} ({} primes)",
+        prob.verification(),
+        Verification::Bits120.prime_count(n, n).unwrap()
+    );
 }
 
 fn limbs(len: usize, seed: u64) -> Vec<u64> {

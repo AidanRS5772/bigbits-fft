@@ -4,18 +4,18 @@
 //! boundary.
 
 use crate::bound::{
-    core_constant, costs_for_mode, error_bound, error_k, find_product_plan_for, force_product_costs,
-    max_checked_norm_product, max_norm_product, norm_product, norm_within, operand_bound, product_costs, product_plan,
-    CostPlanner, ProductCostTable, ProductCosts, AVX2_FMA_COST, AVX2_FMA_COSTS, COST_MARGIN_PCT, COST_TWOS, EXACT_NORM_LIMIT,
-    NEON_FCMA_COST, NEON_FCMA_COSTS, NO_COSTS,
-    transform_rhos, BETA, BETA_W, CMADD_ACC, CMADD_TERM, CSQR_GAMMA, GAMMA, MAX_CHECKED_SQUARE_LIMBS,
-    MAX_SQUARE_LIMBS, MU, MUL_SHIFT_ACC_TERM, MUL_SHIFT_FRESH, PLAIN_MUL_GEN_ACC, PLAIN_MUL_GEN_FRESH,
-    PLAIN_SQR_GEN_ACC, PLAIN_SQR_GEN_FRESH, SHIFT_ACC_TERM, SHIFT_FRESH, SQR_SHIFT_ACC_TERM, SQR_SHIFT_FRESH,
-    U_F64 as U,
+    candidate_within, core_constant, costs_for_mode, error_bound, error_k, find_product_plan_for, force_product_costs,
+    has_product_size, max_checked_norm_product, max_norm_product, norm_product, norm_within, operand_bound,
+    product_costs, product_plan, product_plan_with, CostPlanner, ProductCostTable, ProductCosts, AVX2_FMA_COST,
+    AVX2_FMA_COSTS, CHECKED_NORM_LIMIT, COST_MARGIN_PCT, COST_TWOS, EXACT_NORM_LIMIT, NEON_FCMA_COST, NEON_FCMA_COSTS,
+    NO_COSTS, transform_rhos, BETA, BETA_W, CMADD_ACC, CMADD_TERM, CSQR_GAMMA, GAMMA, MAX_CHECKED_SQUARE_LIMBS,
+    MAX_SQUARE_LIMBS, MAX_VERIFIABLE_SQUARE_LIMBS, MU, MUL_SHIFT_ACC_TERM, MUL_SHIFT_FRESH, PLAIN_MUL_GEN_ACC,
+    PLAIN_MUL_GEN_FRESH, PLAIN_SQR_GEN_ACC, PLAIN_SQR_GEN_FRESH, SHIFT_ACC_TERM, SHIFT_FRESH, SQR_SHIFT_ACC_TERM,
+    SQR_SHIFT_FRESH, U_F64 as U,
 };
 use crate::bound::{SpectrumError, SpectrumErrorOf, Ub, CHAIN_DEPTH, CHAIN_FLOOR, CHAIN_SLACK, CHAIN_UNDERFLOWS};
 use crate::dev::{fft_natural_order, fft_transform_order, product_raw, transform};
-use crate::product::{digit_norm_sq, recombine};
+use crate::product::{digit_norm_sq, inject_fault, recombine};
 use crate::simd::{backends, cadd, cap_lanes, csub, production_mode, is_exact_pow2, root_dd, sin_cos_dd_on, Complex, Dd, DdC, Lanes};
 use crate::size::{
     fft_table_points, find_product_digits, next_part_size, product_digit_words, product_scratch_words, product_table_words,
@@ -29,7 +29,7 @@ use crate::transform::{
     ROOT4, ROOT8, SIN_PI_8, SQRT1_2,
 };
 use crate::twiddles::{exact_roots, stages, FftBackward, FftDir, FftForward, ProductLent, SliceFftTwiddles, Tables};
-use crate::{FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
+use crate::{FftError, Product, Shape, Sign, SpectrumPlan, Tuning, Verification};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::cell::RefCell;
@@ -1151,16 +1151,15 @@ fn cost_target() -> bool {
     product_costs().moves()
 }
 
-// The least size of `(len_a, len_b)`'s tier: the plan `Product` made before the cost table, and
-// still makes off `cost_target()`.
+// The least size of `(len_a, len_b)`'s tier: the plan `Product` makes without cost moves.
 fn least_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
-    find_product_plan_for(len_a.checked_add(len_b)?, norm_product(len_a, len_b))
+    product_plan_with(len_a, len_b, &NO_COSTS)
 }
 
 // The plan `Product` makes for `(len_a, len_b)`, re-derived from the rule: the least size of the
 // pair's tier, or where `product_costs` knows it, the cheapest size within the lines of the same
-// tier (one that guarantees the pair; for a checked pair, one whose `K` is no larger) that costs
-// under `100 - COST_MARGIN_PCT` percent of it.
+// tier (guaranteed -> guaranteed; checked -> `K` no larger; verifiable -> `candidate_within`) that
+// costs under `100 - COST_MARGIN_PCT` percent of it.
 fn expected_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     let least = least_plan(len_a, len_b)?;
     let (limbs, p) = (len_a + len_b, norm_product(len_a, len_b));
@@ -1170,6 +1169,7 @@ fn expected_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
     };
     let k_sq = |d: usize| (error_k(d / 2) as u128).pow(2);
     let guaranteed = p <= max_norm_product(least.0);
+    let checked = !guaranteed && p <= max_checked_norm_product(least.0);
     let table_cap = PRODUCT_TABLE_LINE.0 as u128 * limbs as u128 + PRODUCT_TABLE_LINE.1 as u128;
     let scratch_cap = PRODUCT_DIGIT_LINE.0 as u128 * limbs as u128 + PRODUCT_DIGIT_LINE.1 as u128;
     let fastest = FFT_ODD_PARTS
@@ -1179,7 +1179,15 @@ fn expected_plan(len_a: usize, len_b: usize) -> Option<(usize, u128)> {
             product_table_words(d).is_some_and(|w| w as u128 <= table_cap)
                 && product_digit_words(d).is_some_and(|s| s as u128 <= scratch_cap)
         })
-        .filter(|&d| if guaranteed { p <= max_norm_product(d) } else { k_sq(d) <= least.1 })
+        .filter(|&d| {
+            if guaranteed {
+                p <= max_norm_product(d)
+            } else if checked {
+                k_sq(d) <= least.1
+            } else {
+                candidate_within(len_a, len_b, k_sq(d))
+            }
+        })
         .filter(|&d| cost(d) > 0 && cost(least.0) > 0 && 100 * cost(d) < (100 - COST_MARGIN_PCT) * cost(least.0))
         .min_by_key(|&d| (cost(d), d));
     Some(fastest.map_or(least, |d| (d, k_sq(d))))
@@ -1387,6 +1395,7 @@ fn test_plans_stop_at_the_proven_boundary() {
     let t = Tuning::default();
     assert!(find_product_digits_within(MAX_SQUARE_LIMBS, MAX_SQUARE_LIMBS, false).is_some());
     let max = MAX_CHECKED_SQUARE_LIMBS;
+    let max_v = MAX_VERIFIABLE_SQUARE_LIMBS;
     for l in MAX_SQUARE_LIMBS + 1..=if RELEASE { max } else { MAX_SQUARE_LIMBS + 64 } {
         assert_eq!(find_product_digits_within(l, l, false), None, "square of {l} guaranteed");
         assert_eq!(least_plan(l, l).map(|p| p.0), find_product_digits_within(l, l, true), "square of {l}");
@@ -1395,7 +1404,14 @@ fn test_plans_stop_at_the_proven_boundary() {
     assert!(Product::new(max, max, &t).is_ok());
     let mut tables = vec![0u64; Product::table_len(max, max, &t).unwrap()];
     assert!(Product::new_in(max, max, &mut tables, &t).is_ok());
-    for l in max + 1..=if RELEASE { 4 * max } else { max + 64 } {
+    // Squares past `MAX_CHECKED_SQUARE_LIMBS` through `MAX_VERIFIABLE_SQUARE_LIMBS` now plan in
+    // the verifiable tier instead of refusing with `Imprecise`.
+    for l in [max + 1, 16_384, 32_768, 65_536, 131_072, max_v] {
+        assert!(Product::is_verifiable(l, l), "square of {l}");
+        assert_eq!(Some(Product::new(l, l, &t).unwrap().digits()), expected_plan(l, l).map(|p| p.0), "square of {l}");
+    }
+    // Past `MAX_VERIFIABLE_SQUARE_LIMBS` (262,143), squares exceed the `2^50` arithmetic ceiling.
+    for l in max_v + 1..=if RELEASE { max_v + 1024 } else { max_v + 64 } {
         let want = Err(FftError::Imprecise { len_a: l, len_b: l });
         assert_eq!(Product::new(l, l, &t).map(|_| ()), want, "square of {l}");
         assert_eq!(Product::table_len(l, l, &t).map(|_| ()), want, "table_len of {l}");
@@ -1403,7 +1419,8 @@ fn test_plans_stop_at_the_proven_boundary() {
     }
     let plan = Product::new(max, max, &t).unwrap();
     assert_eq!(plan.digits(), 131_072);
-    assert!(plan.takes(max, max) && plan.takes(1, 32_767) && !plan.takes(max + 1, max + 1) && !plan.takes(16_384, 16_384));
+    // `131_072 / 4 = 32_768` limbs fit; squares through `16_384` fit and stay within `2^50`.
+    assert!(plan.takes(max, max) && plan.takes(1, 32_767) && plan.takes(16_384, 16_384) && !plan.takes(16_385, 16_385));
     // The least size guaranteeing a square of 3823 limbs is 30,720 digits (`15 * 2^9` limbs), of
     // 3824 limbs 32,768; the plan may take a faster size of the tier (`cost_target()`).
     assert_eq!(least_plan(3823, 3823).map(|p| p.0), Some(30_720));
@@ -1420,16 +1437,16 @@ fn test_plans_stop_at_the_proven_boundary() {
 
     let reach = |la, lb| find_product_digits_within(la, lb, false).is_some();
     assert!(max_lb(|lb| reach(64, lb)) > 150_000 && reach(1000, 15_000) && reach(100, 120_000));
-    assert!(max_lb(|lb| Product::new(64, lb, &t).is_ok()) > 2_000_000 && Product::new(1000, 160_000, &t).is_ok());
+    assert!(max_lb(|lb| Product::is_guaranteed(64, lb) || Product::is_checked(64, lb)) > 2_000_000 && Product::is_checked(1000, 160_000));
 
     let mut rng = StdRng::seed_from_u64(37);
     for _ in 0..if RELEASE { 20_000 } else { 500 } {
-        let top = if rng.gen() { 20_000 } else { 2_000_000 };
-        let (la, lb) = (rng.gen_range(1..20_000), rng.gen_range(1..top));
+        let top = if rng.gen() { 300_000 } else { 2_000_000 };
+        let (la, lb) = (rng.gen_range(1..300_000), rng.gen_range(1..top));
         let least = find_product_digits(4 * (la + lb)).unwrap();
         let p = norm_product(la, lb);
         let guaranteed = find_product_digits_within(la, lb, false);
-        // The least size of the pair's tier, as the plan search made it before the cost table.
+        let checked = find_product_digits_within(la, lb, true);
         let tier_least = least_plan(la, lb).map(|p| p.0);
         match Product::new(la, lb, &t) {
             Ok(_) if p <= max_norm_product(least) => assert_eq!(tier_least, Some(least)),
@@ -1437,21 +1454,26 @@ fn test_plans_stop_at_the_proven_boundary() {
                 let d = tier_least.unwrap();
                 assert!(Some(d) == guaranteed && d > least && p <= max_norm_product(d))
             }
+            Ok(_) if checked.is_some() => {
+                let d = tier_least.unwrap();
+                assert!(Some(d) == checked && d >= least && p <= max_checked_norm_product(d));
+            }
             Ok(_) => {
                 let d = tier_least.unwrap();
-                assert!(d >= least && p <= max_checked_norm_product(d));
-                assert!(d == least || p > max_checked_norm_product(least));
+                assert!(d == least && la.min(lb) <= max_v && Product::is_verifiable(la, lb));
             }
-            Err(e) => assert!(e == FftError::Imprecise { len_a: la, len_b: lb } && p > max_checked_norm_product(least)),
+            Err(e) => assert!(e == FftError::Imprecise { len_a: la, len_b: lb } && la.min(lb) > max_v),
         }
         let plan = Product::new(la, lb, &t).ok().map(|plan| plan.digits());
         assert_eq!(plan, expected_plan(la, lb).map(|p| p.0), "{la} x {lb}");
         assert!(plan.is_none() || Product::is_guaranteed(la, lb) == (p <= max_norm_product(plan.unwrap())));
     }
-    let e = FftError::Imprecise { len_a: 15_810, len_b: 15_810 };
-    assert!(e.to_string().contains("15810") && e.to_string().contains("NTT"));
+    let e = FftError::Imprecise { len_a: max_v + 1, len_b: max_v + 1 };
+    assert!(e.to_string().contains("262144") && e.to_string().contains("NTT"));
     let e = FftError::Unproven { len_a: 9000, len_b: 8000 };
     assert!(e.to_string().contains("9000") && e.to_string().contains("8000") && e.to_string().contains("NTT"));
+    let e = FftError::VerificationFailed { len_a: 16_384, len_b: 16_384 };
+    assert!(e.to_string().contains("16384") && e.to_string().contains("NTT"));
 }
 
 // PERF2-L2: a cost table moves a plan only to a size of its pair's own tier within the public
@@ -1491,13 +1513,34 @@ fn check_cost_plans(costs: &'static ProductCosts) {
         }
     }
     let huge = usize::MAX / 8;
-    pairs.extend([(0, 5), (7, 0), (15_810, 15_810), (1, huge), (huge, huge), (1, usize::MAX - 1), (usize::MAX, 2)]);
+    pairs.extend([
+        (0, 5),
+        (7, 0),
+        (15_810, 15_810),
+        (65_536, 65_536),
+        (262_143, 262_143),
+        (262_144, 262_144),
+        (1, huge),
+        (huge, huge),
+        (1, usize::MAX - 1),
+        (usize::MAX, 2),
+    ]);
     let (mut moved, mut lent_checked) = (0, 0);
     let mut tables = Vec::new();
     for (i, &(la, lb)) in pairs.iter().enumerate() {
         let what = format!("{la} x {lb}");
         let p = norm_product(la, lb);
-        let tier = |found: Option<(usize, u128)>| found.map(|(_, k_sq)| norm_within(p, k_sq, EXACT_NORM_LIMIT));
+        let tier = |found: Option<(usize, u128)>| {
+            found.map(|(_, k_sq)| {
+                if norm_within(p, k_sq, EXACT_NORM_LIMIT) {
+                    0u8
+                } else if norm_within(p, k_sq, CHECKED_NORM_LIMIT) {
+                    1u8
+                } else {
+                    2u8
+                }
+            })
+        };
         if la == 0 || lb == 0 {
             assert!(Product::is_guaranteed(la, lb) && Product::new(la, lb, &t).unwrap().transform_len() == 0);
             continue;
@@ -1505,11 +1548,11 @@ fn check_cost_plans(costs: &'static ProductCosts) {
         let (least, plan) = (least_plan(la, lb), product_plan(la, lb));
         assert_eq!(plan, expected_plan(la, lb), "{what}");
         assert_eq!(tier(plan), tier(least), "{what}");
-        let want = (tier(least) == Some(true), tier(least) == Some(false));
-        assert_eq!((Product::is_guaranteed(la, lb), Product::is_checked(la, lb)), want, "{what}");
+        let want = (tier(least) == Some(0), tier(least) == Some(1), tier(least) == Some(2));
+        assert_eq!((Product::is_guaranteed(la, lb), Product::is_checked(la, lb), Product::is_verifiable(la, lb)), want, "{what}");
         let (Some(plan), Some(least)) = (plan, least) else {
-            // Refused: `TooLarge` when no transform holds the limbs, else `Imprecise`, as before.
-            let fits = la.checked_add(lb).and_then(|l| l.checked_mul(4)).and_then(find_product_digits).is_some();
+            // Refused: `TooLarge` when no transform holds the limbs within lines, else `Imprecise`.
+            let fits = la.checked_add(lb).is_some_and(has_product_size);
             let want = if fits {
                 FftError::Imprecise { len_a: la, len_b: lb }
             } else {
@@ -1520,7 +1563,7 @@ fn check_cost_plans(costs: &'static ProductCosts) {
             continue;
         };
         let limbs = (la + lb) as u128;
-        assert!(plan.0 >= least.0 && (tier(Some(least)) == Some(true) || plan.1 <= least.1), "{what}");
+        assert!(plan.0 >= least.0 && (tier(Some(least)) != Some(1) || plan.1 <= least.1), "{what}");
         assert!(costs.moves() || plan == least, "{what}");
         let words = product_table_words(plan.0).unwrap() as u128;
         let scratch = product_scratch_words(plan.0).unwrap() as u128;
@@ -1637,8 +1680,10 @@ fn test_forced_product_plans() {
     let refused = |la, lb, digits| product_forced(la, lb, digits, None, &t).unwrap_err() == FftError::Imprecise { len_a: la, len_b: lb };
     assert!(refused(30, 30, 4 * 63) && refused(30, 31, 4 * 60) && refused(30, 30, 4 * 60 + 2));
     assert!(refused(30, 30, 0) && refused(30, 30, usize::MAX - 3) && refused(usize::MAX, 2, 4 * 64));
-    // A square past the checked range of a size that holds it.
-    assert!(refused(16_000, 16_000, 4 * 32_768));
+    // A square past the `2^50` verifiable range of a size that holds it.
+    assert!(refused(MAX_VERIFIABLE_SQUARE_LIMBS + 1, MAX_VERIFIABLE_SQUARE_LIMBS + 1, 4 * (1 << 20)));
+    // Squares past `MAX_CHECKED_SQUARE_LIMBS` within `2^50` are now accepted.
+    assert!(product_forced(16_000, 16_000, 4 * 32_768, None, &t).is_ok());
     assert_eq!(product_forced(0, 9, 4 * 64, None, &t).unwrap().transform_len(), 0);
     let shapes = [(30, 30, 60), (30, 30, 64), (30, 30, 120), (7, 8, 15), (7, 8, 16), (1, 1, 9), (90, 90, 192), (4097, 4097, 9216), (5000, 5000, 10_240)];
     for (la, lb, size) in shapes {
@@ -1719,6 +1764,7 @@ fn test_forced_plans_chunk_only_when_asked() {
     for size in [2048usize, 4096, 15_360, if RELEASE { 65_536 } else { 6144 }] {
         for la in [size / 8, size / 16, size / 32, size / 64] {
             let Ok(whole) = product_forced(la, size - la, 4 * size, None, &t) else { continue };
+            let whole = whole.with_verification(Verification::Bits40);
             entries += 1;
             chunkable += usize::from(planner.chunks(la, size - la, 4 * size).is_some());
             let (a, b) = (random_limbs(la, &mut rng), random_limbs(size - la, &mut rng));
@@ -1774,8 +1820,8 @@ fn test_cost_plan_splits_cover_every_plan() {
 #[test]
 #[should_panic(expected = "does not take")]
 fn test_products_past_the_bound_panic() {
-    let plan = Product::new(MAX_CHECKED_SQUARE_LIMBS, MAX_CHECKED_SQUARE_LIMBS, &Tuning::default()).unwrap();
-    let l = MAX_CHECKED_SQUARE_LIMBS + 1;
+    let plan = Product::new(MAX_VERIFIABLE_SQUARE_LIMBS, MAX_VERIFIABLE_SQUARE_LIMBS, &Tuning::default()).unwrap();
+    let l = MAX_VERIFIABLE_SQUARE_LIMBS + 1;
     let a = vec![u64::MAX; l];
     let mut out = vec![0u64; 2 * l];
     let mut scratch = vec![0u64; plan.scratch_len()];
@@ -1798,7 +1844,7 @@ fn test_checked_products_of_random_operands() {
         vec![(4097, 4097)]
     };
     if RELEASE {
-        shapes.extend([1000, 4096, 8192].iter().map(|&la| (la, max_lb(|lb| Product::new(la, lb, &t).is_ok()))));
+        shapes.extend([1000, 4096, 8192].iter().map(|&la| (la, max_lb(|lb| Product::is_guaranteed(la, lb) || Product::is_checked(la, lb)))));
     }
     for (la, lb) in shapes {
         let plan = Product::new(la, lb, &t).unwrap();
@@ -1879,12 +1925,128 @@ fn test_checked_products_of_large_digits() {
                 proven += 1;
             } else {
                 assert_eq!(got, unproven, "{what}");
+                // Late formal post-check failure falls back to probabilistic verification when opted in.
+                let mut vout = vec![0u64; 2 * l];
+                assert_eq!(plan.with_verification(Verification::Bits120).sqr(&a, &mut vout, &mut scratch), Ok(0), "{what} prob");
+                check(&vout, &format!("{what} prob"));
                 false_negatives += 1;
             }
         });
     }
     println!("checked range: {proven} proven by rounding, {false_negatives} false negatives");
     assert!(proven > 0 && false_negatives > 0, "both outcomes of the check are exercised");
+}
+
+// End-to-end probabilistic product extension past `MAX_CHECKED_SQUARE_LIMBS` (`16,384` limbs in
+// debug and release; `65,536` limbs in release, matching `docs/fft_product_accuracy.md`):
+// pseudorandom + 6 structured families across `Bits40..Bits200`, lopsided extended pairs, and
+// fault injection across low/mid/high/top limbs confirming `VerificationFailed` and `out[least..]`
+// preservation.
+#[test]
+fn test_probabilistic_products_past_checked_boundary() {
+    let t = Tuning::default();
+    let mut rng = StdRng::seed_from_u64(99);
+    let sizes: &[usize] = if RELEASE { &[16_384, 65_536] } else { &[16_384] };
+    let tiers = [
+        Verification::Bits40,
+        Verification::Bits80,
+        Verification::Bits120,
+        Verification::Bits160,
+        Verification::Bits200,
+    ];
+    for &n in sizes {
+        let exact = Product::new(n, n, &t).unwrap();
+        assert!(Product::is_verifiable(n, n));
+        let mut scratch = vec![0u64; exact.scratch_len()];
+        let mut out = vec![0u64; 2 * n];
+
+        // 1 pseudorandom pair + 6 structured families (matching `docs/fft_product_accuracy.md`).
+        let rand_a = random_limbs(n, &mut rng);
+        let rand_b = random_limbs(n, &mut rng);
+        let all_ones = vec![u64::MAX; n];
+        let all_7fff = vec![0x7FFF_7FFF_7FFF_7FFFu64; n];
+        let alt_balanced: Vec<u64> = (0..n).map(|i| if i % 2 == 0 { 0x7FFF_7FFF_7FFF_7FFF } else { 0x8000_8000_8000_8000 }).collect();
+        let mut sparse = vec![0u64; n];
+        for i in (0..n).step_by(257) {
+            sparse[i] = 0xDEAD_BEEF_CAFE_BABEu64.rotate_left((i & 63) as u32);
+        }
+        sparse[n - 1] = 1;
+        let mut pow2_like = vec![0u64; n];
+        pow2_like[0] = 1;
+        pow2_like[n / 2] = 1 << 32;
+        pow2_like[n - 1] = 1 << 63;
+        let ramp: Vec<u64> = (0..n).map(|i| (i as u64 + 1).wrapping_mul(0x0001_0001_0001_0001)).collect();
+
+        let cases: [(&str, &[u64], &[u64]); 7] = [
+            ("pseudorandom", &rand_a, &rand_b),
+            ("all_ones", &all_ones, &all_ones),
+            ("all_7fff", &all_7fff, &all_7fff),
+            ("alt_balanced", &alt_balanced, &alt_balanced),
+            ("sparse", &sparse, &rand_b),
+            ("pow2_like", &pow2_like, &all_ones),
+            ("ramp", &ramp, &rand_a),
+        ];
+
+        for (ci, (name, a, b)) in cases.iter().enumerate() {
+            let tier = tiers[ci % tiers.len()];
+            let prob = exact.with_verification(tier);
+            out.fill(0);
+            let res = if core::ptr::eq(*a, *b) {
+                prob.sqr(a, &mut out, &mut scratch)
+            } else {
+                prob.mul(a, b, &mut out, &mut scratch)
+            };
+            assert_eq!(res, Ok(0), "{n} {name} ({tier:?})");
+            check_mod_m61(a, b, &out, &format!("{n} {name} ({tier:?})"));
+            // All-ones square has exact closed form: `B^(2n) - 2 B^n + 1`.
+            if *name == "all_ones" {
+                assert_eq!(out[0], 1);
+                assert!(out[1..n].iter().all(|&w| w == 0));
+                assert_eq!(out[n], u64::MAX - 1);
+                assert!(out[n + 1..].iter().all(|&w| w == u64::MAX));
+            }
+            // Minimum-length `out` returns `top` separately, and must match full `out`.
+            if ci == 0 || *name == "all_7fff" {
+                let mut short = vec![0u64; 2 * n - 1];
+                let top = prob.mul(a, b, &mut short, &mut scratch).unwrap();
+                assert_eq!(&short[..], &out[..2 * n - 1]);
+                assert_eq!(top, out[2 * n - 1]);
+            }
+        }
+
+        // Under `Verification::Exact`, worst-digit `all_7fff` is rejected before any transform
+        // with `out` untouched; under `Bits120` it runs and succeeds.
+        out.fill(0x55AA_55AA_55AA_55AA);
+        assert_eq!(exact.sqr(&all_7fff, &mut out, &mut scratch), Err(FftError::Unproven { len_a: n, len_b: n }));
+        assert!(out.iter().all(|&w| w == 0x55AA_55AA_55AA_55AA), "early Exact Unproven wrote out");
+    }
+
+    // Fault injection: corrupting any limb (low, mid, high, or separate `top` limb) must return
+    // `VerificationFailed` and leave `out[least..]` untouched.
+    let n = 16_384;
+    let prob = Product::new(n, n, &t).unwrap().with_verification(Verification::Bits120);
+    let a = vec![0x7FFF_7FFF_7FFF_7FFFu64; n];
+    let least = 2 * n - 1;
+    let mut scratch = vec![0u64; prob.scratch_len()];
+    let mut out = vec![0xA5A5_A5A5_A5A5_A5A5u64; least + 5];
+    for target in [0, 31, 32, n, least - 1, least] {
+        out[least..].fill(0xA5A5_A5A5_A5A5_A5A5);
+        inject_fault(Some((target, 1u64 << 19)));
+        let res = prob.sqr(&a, &mut out, &mut scratch);
+        inject_fault(None);
+        assert_eq!(res, Err(FftError::VerificationFailed { len_a: n, len_b: n }), "fault at {target}");
+        assert!(out[least..].iter().all(|&w| w == 0xA5A5_A5A5_A5A5_A5A5), "fault at {target} touched past least");
+    }
+
+    // Lopsided verifiable product on a lent plan (runs whole, no chunking).
+    let (la, lb) = if RELEASE { (2000, 100_000) } else { (1000, 20_000) };
+    let mut tables = vec![0u64; Product::table_len(la, lb, &t).unwrap()];
+    let lent = Product::new_in(la, lb, &mut tables, &t).unwrap().with_verification(Verification::Bits80);
+    let (a, b) = (vec![0x7FFF_7FFF_7FFF_7FFFu64; la], vec![0x7FFF_7FFF_7FFF_7FFFu64; lb]);
+    let mut out = vec![0u64; la + lb];
+    let mut scratch = vec![0u64; lent.scratch_len()];
+    assert_eq!(lent.mul(&a, &b, &mut out, &mut scratch), Ok(0));
+    check_mod_m61(&a, &b, &out, "lent lopsided verifiable");
 }
 
 // PERF2-L2's one checked-tier move on `COST_TARGET`: pairs whose least size is 13,824 limbs

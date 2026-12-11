@@ -246,6 +246,14 @@ pub(crate) fn round_ties_even_soft(x: f64) -> f64 {
 pub(crate) const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
 pub(crate) const ROUND_MAGIC_BITS: i64 = ROUND_MAGIC.to_bits() as i64;
 
+// Mode selector for `scale_and_accumulate_4` / `scale_limbs`:
+// - `SCALE_PLAIN`: no extra tracking (guaranteed or `bound < 0.5`).
+// - `SCALE_DIST`: raises `*metric` to `max |fl(x * inv_s) - round(x * inv_s)|` (formal check).
+// - `SCALE_GUARD`: raises `*metric` to `max |x|` (NaN-propagating) for the `|s| < 2^50` range guard.
+pub(crate) const SCALE_PLAIN: u8 = 0;
+pub(crate) const SCALE_DIST: u8 = 1;
+pub(crate) const SCALE_GUARD: u8 = 2;
+
 #[inline(always)]
 pub(crate) fn magic_unbias_i64(biased: f64) -> i64 {
     (biased.to_bits() as i64).wrapping_sub(ROUND_MAGIC_BITS)
@@ -890,13 +898,13 @@ pub(crate) trait Lanes: Copy {
         false
     }
     #[inline(always)]
-    unsafe fn scale_and_accumulate_4<const CHECK: bool>(
+    unsafe fn scale_and_accumulate_4<const MODE: u8>(
         _coefs: *const f64,
         _out: *mut u64,
         _n_limbs: usize,
         _inv: f64,
         _carry: &mut i64,
-        _dist: &mut f64,
+        _metric: &mut f64,
     ) -> bool {
         false
     }
@@ -1463,15 +1471,15 @@ impl Lanes for Neon {
         true
     }
     // 4 limbs per step: the AVX2 kernel's scale, magic-bias round to unsigned 52-bit digits, digit
-    // packing (lanes = limbs `k`, `k + 1`) and carry, with the `CHECK` distance kept in vectors.
+    // packing (lanes = limbs `k`, `k + 1`) and carry, with `SCALE_DIST` / `SCALE_GUARD` kept in vectors.
     #[inline(always)]
-    unsafe fn scale_and_accumulate_4<const CHECK: bool>(
+    unsafe fn scale_and_accumulate_4<const MODE: u8>(
         coefs: *const f64,
         out: *mut u64,
         n_limbs: usize,
         inv_s: f64,
         carry: &mut i64,
-        dist: &mut f64,
+        metric: &mut f64,
     ) -> bool {
         use super::product::carry_limb;
         use core::arch::aarch64::*;
@@ -1480,7 +1488,7 @@ impl Lanes for Neon {
         let magic = vdupq_n_f64(ROUND_MAGIC);
         // Two limbs from 8 coefficients at `p`: `(lo, hi)` per lane, as `limb_value` of the digits.
         #[inline(always)]
-        unsafe fn pair<const CHECK: bool>(
+        unsafe fn pair<const MODE: u8>(
             p: *const f64,
             inv: float64x2_t,
             magic: float64x2_t,
@@ -1488,10 +1496,14 @@ impl Lanes for Neon {
         ) -> (uint64x2_t, uint64x2_t) {
             let x = [vld1q_f64(p), vld1q_f64(p.add(2)), vld1q_f64(p.add(4)), vld1q_f64(p.add(6))];
             let v = [vfmaq_f64(magic, x[0], inv), vfmaq_f64(magic, x[1], inv), vfmaq_f64(magic, x[2], inv), vfmaq_f64(magic, x[3], inv)];
-            if CHECK {
+            if MODE == SCALE_DIST {
                 for i in 0..4 {
                     let d = vabsq_f64(vsubq_f64(vmulq_f64(x[i], inv), vsubq_f64(v[i], magic)));
                     *dmax = vmaxq_f64(*dmax, d);
+                }
+            } else if MODE == SCALE_GUARD {
+                for xi in x {
+                    *dmax = vmaxq_f64(*dmax, vabsq_f64(xi));
                 }
             }
             // `u_k = d_k + 2^51` (`d_k` the signed digit); lanes: limb `k`, limb `k + 1`.
@@ -1521,8 +1533,8 @@ impl Lanes for Neon {
         let mut k = 0;
         while k < n_limbs {
             let p = coefs.add(4 * k);
-            let (lo0, hi0) = pair::<CHECK>(p, inv, magic, &mut d0);
-            let (lo1, hi1) = pair::<CHECK>(p.add(8), inv, magic, &mut d1);
+            let (lo0, hi0) = pair::<MODE>(p, inv, magic, &mut d0);
+            let (lo1, hi1) = pair::<MODE>(p.add(8), inv, magic, &mut d1);
             let dst = out.add(k);
             *dst = carry_limb((vgetq_lane_u64::<0>(lo0), vgetq_lane_u64::<0>(hi0) as i64), &mut c);
             *dst.add(1) = carry_limb((vgetq_lane_u64::<1>(lo0), vgetq_lane_u64::<1>(hi0) as i64), &mut c);
@@ -1531,10 +1543,10 @@ impl Lanes for Neon {
             k += 4;
         }
         *carry = c;
-        if CHECK {
+        if MODE != SCALE_PLAIN {
             // `FMAX` propagates NaN, and so does `max_nan`.
             let m = vmaxq_f64(d0, d1);
-            *dist = max_nan(*dist, max_nan(vgetq_lane_f64::<0>(m), vgetq_lane_f64::<1>(m)));
+            *metric = max_nan(*metric, max_nan(vgetq_lane_f64::<0>(m), vgetq_lane_f64::<1>(m)));
         }
         true
     }
@@ -2569,16 +2581,16 @@ impl Lanes for Wasm {
         true
     }
     // 4 limbs per step, as NEON's: scale, magic-bias round to unsigned 52-bit digits, digit packing
-    // (lanes = limbs `k`, `k + 1`) and carry, with the `CHECK` distance kept in vectors. simd128 has no
-    // FMA, so the scale and the bias round separately, as the generic loop's `fmadd` does here.
+    // (lanes = limbs `k`, `k + 1`) and carry, with `SCALE_DIST` / `SCALE_GUARD` kept in vectors.
+    // simd128 has no FMA, so the scale and the bias round separately, as the generic loop's `fmadd` does here.
     #[inline(always)]
-    unsafe fn scale_and_accumulate_4<const CHECK: bool>(
+    unsafe fn scale_and_accumulate_4<const MODE: u8>(
         coefs: *const f64,
         out: *mut u64,
         n_limbs: usize,
         inv_s: f64,
         carry: &mut i64,
-        dist: &mut f64,
+        metric: &mut f64,
     ) -> bool {
         use super::product::carry_limb;
         use core::arch::wasm32::*;
@@ -2590,14 +2602,19 @@ impl Lanes for Wasm {
         let magic = f64x2_splat(ROUND_MAGIC);
         // Two limbs from 8 coefficients at `p`: `(lo, hi)` per lane, as `limb_value` of the digits.
         #[inline(always)]
-        unsafe fn pair<const CHECK: bool>(p: *const v128, inv: v128, magic: v128, dmax: &mut Wasm) -> (v128, v128) {
-            let s = [0, 1, 2, 3].map(|i| f64x2_mul(v128_load(p.add(i)), inv));
+        unsafe fn pair<const MODE: u8>(p: *const v128, inv: v128, magic: v128, dmax: &mut Wasm) -> (v128, v128) {
+            let raw = [0, 1, 2, 3].map(|i| v128_load(p.add(i)));
+            let s = raw.map(|r| f64x2_mul(r, inv));
             let v = s.map(|s| f64x2_add(s, magic));
-            if CHECK {
+            if MODE == SCALE_DIST {
                 for i in 0..4 {
                     // `v - magic` is the rounded digit `n` exactly: `|s| < 2^51` (`ROUND_MAGIC`).
                     let d = Wasm(f64x2_abs(f64x2_sub(s[i], f64x2_sub(v[i], magic))));
                     *dmax = dmax.vmax(d);
+                }
+            } else if MODE == SCALE_GUARD {
+                for r in raw {
+                    *dmax = dmax.vmax(Wasm(f64x2_abs(r)));
                 }
             }
             // `u_k = d_k + 2^51` (`d_k` the signed digit); lanes: limb `k`, limb `k + 1`.
@@ -2619,8 +2636,8 @@ impl Lanes for Wasm {
         let mut k = 0;
         while k < n_limbs {
             let p = coefs.add(4 * k) as *const v128;
-            let (lo0, hi0) = pair::<CHECK>(p, inv, magic, &mut d0);
-            let (lo1, hi1) = pair::<CHECK>(p.add(4), inv, magic, &mut d1);
+            let (lo0, hi0) = pair::<MODE>(p, inv, magic, &mut d0);
+            let (lo1, hi1) = pair::<MODE>(p.add(4), inv, magic, &mut d1);
             let dst = out.add(k);
             let word = |v: v128, lane: usize| if lane == 0 { u64x2_extract_lane::<0>(v) } else { u64x2_extract_lane::<1>(v) };
             *dst = carry_limb((word(lo0, 0), word(hi0, 0) as i64), &mut c);
@@ -2630,10 +2647,10 @@ impl Lanes for Wasm {
             k += 4;
         }
         *carry = c;
-        if CHECK {
+        if MODE != SCALE_PLAIN {
             // `vmax` propagates NaN, and so does `max_nan`.
             let m = d0.vmax(d1).0;
-            *dist = max_nan(*dist, max_nan(f64x2_extract_lane::<0>(m), f64x2_extract_lane::<1>(m)));
+            *metric = max_nan(*metric, max_nan(f64x2_extract_lane::<0>(m), f64x2_extract_lane::<1>(m)));
         }
         true
     }
@@ -3295,13 +3312,13 @@ macro_rules! impl_avx2_lanes {
             }
             // 4-limb SIMD scale, magic-bias round to unsigned 52-bit digits, 4x4 transpose, and carry.
             #[inline(always)]
-            unsafe fn scale_and_accumulate_4<const CHECK: bool>(
+            unsafe fn scale_and_accumulate_4<const MODE: u8>(
                 coefs: *const f64,
                 out: *mut u64,
                 n_limbs: usize,
                 inv_s: f64,
                 carry: &mut i64,
-                dist: &mut f64,
+                metric: &mut f64,
             ) -> bool {
                 use core::arch::x86_64::*;
                 use super::product::carry_limb;
@@ -3326,13 +3343,18 @@ macro_rules! impl_avx2_lanes {
                     let p = coefs.add(4 * k);
                     let (x0, x1, x2, x3) = (Self::load(p), Self::load(p.add(4)), Self::load(p.add(8)), Self::load(p.add(12)));
                     let (v0, v1, v2, v3) = (x0.fmadd(inv, magic), x1.fmadd(inv, magic), x2.fmadd(inv, magic), x3.fmadd(inv, magic));
-                    if CHECK {
+                    if MODE == SCALE_DIST {
                         // `|x inv - (v - magic)|` per lane, written out: no closure on a `by_arch!` path.
                         let d0 = _mm256_andnot_pd(sign, x0.vmul(inv).vsub(v0.vsub(magic)).0);
                         let d1 = _mm256_andnot_pd(sign, x1.vmul(inv).vsub(v1.vsub(magic)).0);
                         let d2 = _mm256_andnot_pd(sign, x2.vmul(inv).vsub(v2.vsub(magic)).0);
                         let d3 = _mm256_andnot_pd(sign, x3.vmul(inv).vsub(v3.vsub(magic)).0);
                         dmax = _mm256_max_pd(_mm256_max_pd(dmax, _mm256_max_pd(d0, d1)), _mm256_max_pd(d2, d3));
+                    } else if MODE == SCALE_GUARD {
+                        // NaN-propagating `max |x|` across all 16 lanes, written out with no closures.
+                        let m01 = x0.vabs().vmax(x1.vabs());
+                        let m23 = x2.vabs().vmax(x3.vabs());
+                        dmax = Self(dmax).vmax(m01.vmax(m23)).0;
                     }
                     let r0 = _mm256_and_si256(_mm256_castpd_si256(v0.0), mask52);
                     let r1 = _mm256_and_si256(_mm256_castpd_si256(v1.0), mask52);
@@ -3379,10 +3401,14 @@ macro_rules! impl_avx2_lanes {
                     k += 4;
                 }
                 *carry = c;
-                if CHECK {
+                if MODE == SCALE_DIST {
                     let mut lanes = [0.0f64; 4];
                     _mm256_storeu_pd(lanes.as_mut_ptr(), dmax);
-                    *dist = lanes.iter().fold(*dist, |m, &x| m.max(x));
+                    *metric = lanes.iter().fold(*metric, |m, &x| m.max(x));
+                } else if MODE == SCALE_GUARD {
+                    let mut lanes = [0.0f64; 4];
+                    _mm256_storeu_pd(lanes.as_mut_ptr(), dmax);
+                    *metric = max_nan(*metric, max_nan(max_nan(lanes[0], lanes[1]), max_nan(lanes[2], lanes[3])));
                 }
                 true
             }
@@ -4039,8 +4065,8 @@ macro_rules! by_arch {
             }
         }
     };
-    ($(#[$attr:meta])* $vis:vis fn $name:ident<$(const $c:ident: bool),+>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $kernel:ident) => {
-        $crate::simd::by_arch!(@emit $(#[$attr])* $vis fn $name [$(const $c: bool),+] [$($c),+] ($($arg: $ty),*) $(-> $ret)? => $kernel);
+    ($(#[$attr:meta])* $vis:vis fn $name:ident<$(const $c:ident: $cty:ty),+>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $kernel:ident) => {
+        $crate::simd::by_arch!(@emit $(#[$attr])* $vis fn $name [$(const $c: $cty),+] [$($c),+] ($($arg: $ty),*) $(-> $ret)? => $kernel);
     };
     ($(#[$attr:meta])* $vis:vis fn $name:ident<$($g:ident: $bound:path),*>($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $kernel:ident) => {
         $crate::simd::by_arch!(@emit $(#[$attr])* $vis fn $name [$($g: $bound),*] [$($g),*] ($($arg: $ty),*) $(-> $ret)? => $kernel);

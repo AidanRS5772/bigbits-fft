@@ -29,6 +29,7 @@ mod size;
 mod spectrum;
 mod transform;
 mod twiddles;
+mod verify;
 
 #[cfg(all(test, feature = "std"))]
 mod tests;
@@ -40,12 +41,13 @@ mod precision_tests;
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
-// The public API: 10 names, with `Tuning` below, and the `limb` module.
+// The public API: 11 names, with `Tuning` below, and the `limb` module.
 pub use convolution::Convolution;
 pub use product::Product;
 pub use simd::Complex;
 pub use size::{FftError, Shape};
 pub use spectrum::{Sign, Spectrum, SpectrumPlan, SpectrumStorage};
+pub use verify::Verification;
 
 // Not API: low-level transforms, reorderings, tables and diagnostics for benches, examples and tests.
 #[doc(hidden)]
@@ -62,6 +64,7 @@ pub mod dev {
     pub use crate::twiddles::{FftBackward, FftDir, FftForward, FftTwiddles, SliceFftTwiddles};
     #[cfg(feature = "std")]
     pub use crate::twiddles::{dyn_fft_table, DynFftTwiddles};
+    pub use crate::verify::verify_product_raw;
 }
 
 const fn within(v: usize, least: usize, most: usize) -> usize {

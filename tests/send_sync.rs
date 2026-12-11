@@ -3,7 +3,7 @@
 //! the build of this test. Public API only, so it runs against the `std` and the `no_std` crate
 //! alike.
 
-use bigbits_fft::{limb, Complex, Convolution, FftError, Product, Shape, Sign, Spectrum, SpectrumPlan, SpectrumStorage, Tuning};
+use bigbits_fft::{limb, Complex, Convolution, FftError, Product, Shape, Sign, Spectrum, SpectrumPlan, SpectrumStorage, Tuning, Verification};
 
 const fn send_sync<T: Send + Sync>() {}
 
@@ -34,6 +34,7 @@ const _: () = {
     send_sync::<Sign>();
     send_sync::<FftError>();
     send_sync::<Tuning>();
+    send_sync::<Verification>();
 };
 
 #[test]

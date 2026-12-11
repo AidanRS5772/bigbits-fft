@@ -1,8 +1,8 @@
 //! Benchmarks comparing `bigbits-fft` against `rustfft` on complex transforms, complex
 //! convolutions, big-integer products & squares, and limb spectra.
 
-use bigbits_fft::dev::{dyn_fft_table, transform, FftBackward, FftForward};
-use bigbits_fft::{limb, Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning};
+use bigbits_fft::dev::{dyn_fft_table, transform, verify_product_raw, FftBackward, FftForward};
+use bigbits_fft::{limb, Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning, Verification};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -462,6 +462,58 @@ fn bench_mt_cached_product(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_product_verify(c: &mut Criterion) {
+    let mut group = c.benchmark_group("product_verify");
+    let t = Tuning::default();
+    let tiers = [
+        ("bits40", Verification::Bits40),
+        ("bits80", Verification::Bits80),
+        ("bits120", Verification::Bits120),
+        ("bits160", Verification::Bits160),
+        ("bits200", Verification::Bits200),
+    ];
+    for n in [16_384usize, 32_768, 65_536] {
+        let a = make_limbs(n, 31);
+        let b_in = make_limbs(n, 37);
+        let prod = Product::new(n, n, &t).unwrap().with_verification(Verification::Bits120);
+        let mut out = vec![0u64; 2 * n];
+        let mut sq_out = vec![0u64; 2 * n];
+        let mut scr = vec![0u64; prod.scratch_len()];
+        prod.mul(&a, &b_in, &mut out, &mut scr).unwrap();
+        prod.sqr(&a, &mut sq_out, &mut scr).unwrap();
+        let (limbs, top) = (&out[..2 * n - 1], out[2 * n - 1]);
+        let (sq_limbs, sq_top) = (&sq_out[..2 * n - 1], sq_out[2 * n - 1]);
+        // Isolated multi-prime residue verification throughput (mul and sqr).
+        for &(label, tier) in &tiers {
+            group.bench_with_input(BenchmarkId::new(format!("raw_mul_{label}"), n), &n, |b, _| {
+                b.iter(|| {
+                    assert!(verify_product_raw(black_box(&a), Some(black_box(&b_in)), black_box(limbs), black_box(top), tier));
+                });
+            });
+            group.bench_with_input(BenchmarkId::new(format!("raw_sqr_{label}"), n), &n, |b, _| {
+                b.iter(|| {
+                    assert!(verify_product_raw(black_box(&a), None, black_box(sq_limbs), black_box(sq_top), tier));
+                });
+            });
+        }
+        // End-to-end extended Product::mul / sqr across tiers.
+        for &(label, tier) in &[("bits40", Verification::Bits40), ("bits120", Verification::Bits120), ("bits200", Verification::Bits200)] {
+            let p = prod.with_verification(tier);
+            group.bench_with_input(BenchmarkId::new(format!("e2e_mul_{label}"), n), &n, |b, _| {
+                b.iter(|| {
+                    p.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut scr).unwrap();
+                });
+            });
+            group.bench_with_input(BenchmarkId::new(format!("e2e_sqr_{label}"), n), &n, |b, _| {
+                b.iter(|| {
+                    p.sqr(black_box(&a), black_box(&mut out), &mut scr).unwrap();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_complex_fft,
@@ -470,6 +522,7 @@ criterion_group!(
     bench_product_lopsided,
     bench_product_tables,
     bench_product_lent,
+    bench_product_verify,
     bench_spectrum,
     bench_spectrum_lent,
     bench_limb,

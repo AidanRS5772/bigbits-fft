@@ -19,10 +19,10 @@ every length its transforms hold (`takes`).
 | 2 | `SpectrumPlan` | `Complex` operands kept as spectra in stages' order, shifted/scaled signed sums made there, inverted once |
 | 2 | `limb::SpectrumPlan` | big integers' `u64` limbs kept as spectra on `Product`'s transforms (`bigbits-ntt`'s `SpectrumPlan`), shifted signed sums of products made there, each proven exact and inverted once into limbs or `bigbits-ntt`'s columns |
 
-The entire public API is 10 names: `Complex`, `Product`, `Convolution`, `Shape`, `SpectrumPlan`,
-`Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, and `Tuning`, and the `limb` module, whose
-`SpectrumPlan`, `Spectrum`, `SpectrumStorage` and `Sign` are `bigbits-ntt`'s names (so BigBits
-switches with `use bigbits_fft::limb as fft`). `cargo run --example api_tour`
+The entire public API is 11 names: `Complex`, `Product`, `Verification`, `Convolution`, `Shape`,
+`SpectrumPlan`, `Spectrum`, `SpectrumStorage`, `Sign`, `FftError`, and `Tuning`, and the `limb`
+module, whose `SpectrumPlan`, `Spectrum`, `SpectrumStorage` and `Sign` are `bigbits-ntt`'s names
+(so BigBits switches with `use bigbits_fft::limb as fft`). `cargo run --example api_tour`
 exercises every name and checks every result.
 
 ### A product
@@ -73,34 +73,50 @@ It scales with `sqrt(len_a len_b)`:
   faster (AArch64 with `fcma`), the plan takes it; a pair's tier never changes.
 - **Checked** (worst-case bound below `2`): squares up to 15,809 limbs, and lopsided products to
   `1000 x 162,000` or `64 x 2,000,000`. Each call computes the bound from its operands' actual
-  digit norms, exactly. At 1 or more it returns `FftError::Unproven` before any transform runs.
-  Below `1/2` the product is exact. In between, the scale step measures every coefficient's
-  distance `d` from the integer it rounds to, and `bound + d < 1` proves every coefficient
-  exact. This costs a few percent. In testing, random operands have always passed, with at least
-  a third of the margin to spare, because their digit norms sit about 3x below the worst case. Operands with long runs of near-`±2^15` balanced digits (`0x7FFF..`,
-  `0x8000..`) can fail; send those to `bigbits-ntt`.
-- **Refused**: `Product::new` and its siblings return `FftError::Imprecise` (or `FftError::TooLarge`
-  once no transform the crate plans holds the limbs at all); multiply with `bigbits-ntt`.
+  digit norms, exactly. Below `1/2` the product is exact. In `[1/2, 1)`, the scale step measures
+  every coefficient's distance `d` from the integer it rounds to, and `bound + d < 1` proves every
+  coefficient exact. In testing, random operands have always passed, with at least a third of the
+  margin to spare, because their digit norms sit about 3x below the worst case. Operands with long
+  runs of near-`±2^15` balanced digits (`0x7FFF..`, `0x8000..`) can fail formal checking: under
+  the default `Verification::Exact` they return `FftError::Unproven` (send to `bigbits-ntt`), or
+  with `with_verification(Verification::Bits*)` they fall back to probabilistic prime verification.
+- **Verifiable** (past the formal checked range, within the safe `2^50` coefficient-magnitude
+  carry ceiling): squares up to `Product::MAX_VERIFIABLE_SQUARE_LIMBS` (262,143 limbs) and lopsided
+  products with `min(len_a, len_b) <= 262,143`. The formal rounding certificate still runs first
+  (certifying sparse/small-digit operands at zero extra cost); otherwise `Verification::Exact`
+  returns `FftError::Unproven` before any transform, while an opted-in probabilistic tier
+  (`Bits40`, `Bits80`, `Bits120`, `Bits160`, `Bits200`, bounding worst-case false-accept
+  probability by `2^-b` via random 63-bit primes from `[2^62, 2^63)`) runs the FFT with a `2^50`
+  coefficient-range guard and checks the complete carried candidate, returning
+  `FftError::VerificationFailed` on any mismatch so the caller can retry with `bigbits-ntt`.
+- **Refused**: past the `2^50` arithmetic ceiling `Product::new` and its siblings return
+  `FftError::Imprecise` (or `FftError::TooLarge` once no transform within the crate's linear
+  buffer bounds holds the limbs at all); multiply with `bigbits-ntt`.
 
-`takes` applies the same test to every other pair of lengths.
+`takes` applies the `2^50` arithmetic check to every pair of lengths the transform holds.
 
 The tiers are public and decided by the plan's own search, from lengths alone, in `const` context
 too. A dispatcher can ask before planning:
 
 ```rust
-use bigbits_fft::{Product, Tuning};
+use bigbits_fft::{Product, Tuning, Verification};
 
 const SQ: usize = Product::MAX_SQUARE_LIMBS; // 4096: the longest guaranteed square
 const _: () = assert!(Product::is_guaranteed(SQ, SQ) && Product::is_checked(SQ + 1, SQ + 1));
 
 fn main() -> Result<(), bigbits_fft::FftError> {
-    assert_eq!(Product::MAX_CHECKED_SQUARE_LIMBS, 15_809); // the longest square planned at all
-    assert!(!Product::is_guaranteed(16_384, 16_384) && !Product::is_checked(16_384, 16_384)); // refused
+    assert_eq!(Product::MAX_CHECKED_SQUARE_LIMBS, 15_809); // formal checked tier ceiling
+    assert_eq!(Product::MAX_VERIFIABLE_SQUARE_LIMBS, 262_143); // safe 2^50 candidate ceiling
+    assert!(Product::is_verifiable(65_536, 65_536));
+    assert!(!Product::is_verifiable(300_000, 300_000)); // refused (Imprecise)
 
-    // A plan guarantees the lengths it was made for, yet `takes` longer pairs that it only checks.
+    // A plan guarantees the lengths it was made for, yet `takes` longer pairs that it checks or verifies.
     let plan = Product::new(1000, 15_000, &Tuning::default())?;
     assert!(Product::is_guaranteed(1000, 15_000) && plan.guarantees(1000, 15_000));
     assert!(plan.takes(8192, 8192) && !plan.guarantees(8192, 8192));
+    // Opt into probabilistic prime verification (e.g., <= 2^-120 false-accept bound).
+    let prob = plan.with_verification(Verification::Bits120);
+    assert_eq!(prob.verification(), Verification::Bits120);
     // Its transform, to price it: 32,768 complex points of two 16-bit digits each.
     assert_eq!(plan.transform_len(), 32_768);
     Ok(())

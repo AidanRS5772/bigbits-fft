@@ -45,10 +45,10 @@ const fn fits(n: usize, twos: usize) -> bool {
 pub const FFT_ODD_PARTS: [usize; 10] = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45];
 
 /// Why a plan cannot be made ([`TooLarge`](Self::TooLarge), [`NotASize`](Self::NotASize),
-/// [`Imprecise`](Self::Imprecise)), or why a call could not prove its result exact
-/// ([`Unproven`](Self::Unproven), [`UnprovenSpectrum`](Self::UnprovenSpectrum)). Every other
-/// mistake (a buffer of the wrong length, operands a plan does not take, spectra of different
-/// plans) is the caller's and panics.
+/// [`Imprecise`](Self::Imprecise)), or why a call could not certify its result
+/// ([`Unproven`](Self::Unproven), [`VerificationFailed`](Self::VerificationFailed),
+/// [`UnprovenSpectrum`](Self::UnprovenSpectrum)). Every other mistake (a buffer of the wrong
+/// length, operands a plan does not take, spectra of different plans) is the caller's and panics.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum FftError {
@@ -56,8 +56,10 @@ pub enum FftError {
     /// plans. A transform has at most `2^36` points, a power-of-two part below `2^32`, and every
     /// buffer its plan asks for (tables, scratch, a spectrum) within `isize::MAX` bytes. Every
     /// plan constructor, `table_len` and `cyclic_len` returns this rather than a size it cannot
-    /// build tables for. A `Product` is `TooLarge` when no such transform holds its limbs, and
-    /// [`Imprecise`](Self::Imprecise) when one does but the error bound refuses it. A linear
+    /// build tables for. A `Product` is `TooLarge` when no such transform within its linear buffer
+    /// bounds ([`TABLE_SLOPE`](crate::Product::TABLE_SLOPE),
+    /// [`SCRATCH_SLOPE`](crate::Product::SCRATCH_SLOPE)) holds its limbs, and
+    /// [`Imprecise`](Self::Imprecise) when one does but the arithmetic limit refuses it. A linear
     /// [`limb::SpectrumPlan`](crate::limb::SpectrumPlan) is also `TooLarge`, whatever its weight
     /// budget, when every such transform that holds its limbs needs tables or a spectrum past the
     /// plan's linear bounds ([`TABLE_SLOPE`](crate::limb::SpectrumPlan::TABLE_SLOPE),
@@ -80,9 +82,9 @@ pub enum FftError {
     /// ([`limb::SpectrumPlan::cyclic_len`](crate::limb::SpectrumPlan::cyclic_len) gives the least
     /// `m` that is).
     NotASize { n: usize },
-    /// A product of `len_a` and `len_b` limbs: past what `f64` transforms can keep exact even
-    /// with a per-call check (`Product`'s worst-case error bound reaches 2). Multiply these with an
-    /// NTT instead.
+    /// A product of `len_a` and `len_b` limbs: past what `f64` 16-bit-digit transforms can safely
+    /// carry without exceeding the `2^50` coefficient-magnitude limit (`min(len_a, len_b) > 262,143`
+    /// or worst-case error past headroom). Multiply these with an NTT instead.
     ///
     /// From a [`limb::SpectrumPlan`](crate::limb::SpectrumPlan), `len_b` is not a length: the plan
     /// of `len_a` limbs (`min_len`, or `m` for a cyclic plan) has a weight budget `len_b` (its
@@ -90,10 +92,12 @@ pub enum FftError {
     /// transform it could take (`K^2 terms^2` reaches `2^80`).
     Imprecise { len_a: usize, len_b: usize },
     /// A product of `len_a` and `len_b` limbs past `Product`'s a-priori guarantee whose operands
-    /// the per-call check could not prove exact: their digits are too large. The output holds no
-    /// product: its first `len_a + len_b - 1` limbs are untouched when the check fails before the
-    /// transforms (from the digit norms) and unspecified when it fails after them (from the
-    /// rounding distance). Multiply these operands with an NTT instead.
+    /// the formal per-call check could not prove exact under
+    /// [`Verification::Exact`](crate::Verification::Exact). The output holds no product: its first
+    /// `len_a + len_b - 1` limbs are untouched when the check fails before the transforms (from
+    /// the digit norms) and unspecified when it fails after them (from the rounding distance).
+    /// Multiply these operands with an NTT, or opt into probabilistic
+    /// [`Verification`](crate::Verification).
     ///
     /// From a [`limb::SpectrumPlan`](crate::limb::SpectrumPlan) inversion (`invert`,
     /// `invert_band`, `invert_carried`), `len_a` and `len_b` are the operand lengths of the
@@ -102,6 +106,12 @@ pub enum FftError {
     /// is untouched when the bound alone refuses it, before any transform, and unspecified when
     /// the check fails after the backward transform.
     Unproven { len_a: usize, len_b: usize },
+    /// A product of `len_a` and `len_b` limbs under a probabilistic
+    /// [`Verification`](crate::Verification) tier whose FFT candidate failed verification (either
+    /// a scaled coefficient exceeded the safe `2^50` carry limit or left a nonzero top carry, or a
+    /// random prime residue check detected a mismatch). The first `len_a + len_b - 1` limbs of
+    /// `out` are unspecified; limbs past them are untouched. Multiply these operands with an NTT.
+    VerificationFailed { len_a: usize, len_b: usize },
     /// An exact spectrum inversion of `len` coefficients could not be proven exact: its error
     /// bound (with any measured rounding distance) reached 1, an integer value exceeded exact
     /// `f64` integer precision, or a non-integer, non-real (for `invert_i64`), or non-finite
@@ -124,11 +134,15 @@ impl core::fmt::Display for FftError {
             ),
             FftError::Imprecise { len_a, len_b } => write!(
                 f,
-                "a product of {len_a} and {len_b} limbs is past what f64 transforms provably keep exact; use an NTT"
+                "a product of {len_a} and {len_b} limbs is past what f64 transforms safely represent; use an NTT"
             ),
             FftError::Unproven { len_a, len_b } => write!(
                 f,
                 "a product of {len_a} and {len_b} limbs could not be proven exact for these operands; use an NTT"
+            ),
+            FftError::VerificationFailed { len_a, len_b } => write!(
+                f,
+                "a product of {len_a} and {len_b} limbs failed probabilistic verification; retry with an NTT"
             ),
             FftError::UnprovenSpectrum { len } => write!(
                 f,

@@ -73,6 +73,8 @@ fn too_large_reads_as_coefficients() {
     assert!(msg.contains("12345 coefficients"), "{msg}");
     let msg = FftError::UnprovenSpectrum { len: 7 }.to_string();
     assert!(msg.contains("non-integer") && msg.contains("non-finite"), "{msg}");
+    let msg = FftError::VerificationFailed { len_a: 16_384, len_b: 16_384 }.to_string();
+    assert!(msg.contains("16384") && msg.contains("NTT"), "{msg}");
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -131,9 +133,14 @@ mod wide {
         product_refused(1, 1 << 35);
         product_refused(1, 1 << 40);
         product_refused(1 << 20, 1 << 40);
-        // Within the transform limits, a lopsided product's error bound refuses it first.
+        // Past the linear buffer lines (`15 * 2^30` limbs) is `TooLarge` too.
+        product_refused(1, 15 << 30);
+        // Within the transform limits, pairs past the `2^50` arithmetic ceiling (`min > 262,143`)
+        // are refused with `Imprecise`, while lopsided pairs with `min <= 262,143` plan.
         let t = Tuning::default();
-        assert_eq!(Product::table_len(1, 1 << 30, &t), Err(FftError::Imprecise { len_a: 1, len_b: 1 << 30 }));
+        assert_eq!(Product::table_len(262_144, 262_144, &t), Err(FftError::Imprecise { len_a: 262_144, len_b: 262_144 }));
+        assert_eq!(Product::table_len(300_000, 1 << 20, &t), Err(FftError::Imprecise { len_a: 300_000, len_b: 1 << 20 }));
+        assert!(Product::table_len(1, 1 << 30, &t).is_ok());
         assert!(Product::table_len(1, 1 << 20, &t).is_ok());
     }
 }

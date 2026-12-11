@@ -2,7 +2,7 @@
 //! every plan on caller-lent tables, held to the build with `std` by an exact digest of every
 //! integer limb written and tight ground-truth checks on complex outputs.
 
-use bigbits_fft::{limb, Complex, Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning};
+use bigbits_fft::{limb, Complex, Convolution, FftError, Product, Shape, Sign, SpectrumPlan, Tuning, Verification};
 
 const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
 
@@ -334,6 +334,29 @@ fn errors_and_tuning_work_without_std() {
     assert!(matches!(SpectrumPlan::new_in(Shape::Cyclic { n: 11 }, &mut tables, &t), Err(FftError::NotASize { n: 11 })));
     let sp_err = FftError::UnprovenSpectrum { len: 16 };
     assert!(!sp_err.to_string().is_empty());
+    let vf_err = FftError::VerificationFailed { len_a: 16_384, len_b: 16_384 };
+    assert!(!vf_err.to_string().is_empty());
     assert_eq!(format!("{:?}", Tuning::preset(1)), "Tuning::preset(1)");
     assert_eq!(format!("{:?}", Tuning::preset(1).with_line(256)), "Tuning::preset(1).with_line(256)");
+
+    // Probabilistic verification works in pure `no_std` (both auto-seeded PRNG and caller RNG).
+    let n = 8192;
+    let worst = vec![0x7FFF_7FFF_7FFF_7FFFu64; n];
+    let mut p_tables = vec![DIRTY; Product::table_len(n, n, &t).unwrap()];
+    let exact = Product::new_in(n, n, &mut p_tables, &t).unwrap();
+    let mut scratch = vec![DIRTY; exact.scratch_len()];
+    let (mut out1, mut out2) = (vec![DIRTY; 2 * n], vec![DIRTY; 2 * n]);
+    assert_eq!(exact.sqr(&worst, &mut out1, &mut scratch), Err(FftError::Unproven { len_a: n, len_b: n }));
+    let prob = exact.with_verification(Verification::Bits80);
+    assert_eq!(prob.sqr(&worst, &mut out1, &mut scratch), Ok(0));
+    let mut s = 0xfeed_face_0123_4567u64;
+    assert_eq!(
+        prob.mul_with_rng(&worst, &worst, &mut out2, &mut scratch, || {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z ^ (z >> 31)
+        }),
+        Ok(0)
+    );
+    assert_eq!(out1, out2);
 }

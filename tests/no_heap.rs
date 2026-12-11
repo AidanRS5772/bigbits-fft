@@ -3,7 +3,7 @@
 //! allocator.
 #![cfg(feature = "std")]
 
-use bigbits_fft::{Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning};
+use bigbits_fft::{Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning, Verification};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -111,6 +111,28 @@ fn products_on_lent_tables_take_no_heap() {
         assert_eq!(got, want);
         assert_eq!((got_sq, got_top), (want_sq, want_top));
     }
+
+    // Probabilistic verification on a lent plan (worst-digit operands past the formal bound)
+    // allocates nothing either — both with the default PRNG and with caller-supplied RNG.
+    let n = 8192;
+    let worst = vec![0x7FFF_7FFF_7FFF_7FFFu64; n];
+    let mut tables = vec![DIRTY; Product::table_len(n, n, &t).unwrap()];
+    let prod = Product::new_in(n, n, &mut tables, &t).unwrap().with_verification(Verification::Bits120);
+    let mut scratch = vec![DIRTY; prod.scratch_len()];
+    let (mut out1, mut out2) = (vec![DIRTY; 2 * n], vec![DIRTY; 2 * n]);
+    // Warm OnceLock process seed? No — even the very first `default_rng` init must not allocate!
+    let made = allocations(|| {
+        prod.sqr(&worst, &mut out1, &mut scratch).unwrap();
+        let mut s = 0x1234_5678_9abc_def0u64;
+        prod.mul_with_rng(&worst, &worst, &mut out2, &mut scratch, || {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z ^ (z >> 31)
+        })
+        .unwrap();
+    });
+    assert_eq!(made, 0, "probabilistic verification on lent tables allocated");
+    assert_eq!(out1, out2);
 }
 
 #[test]
