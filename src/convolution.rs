@@ -1,11 +1,12 @@
 //! Complex linear and cyclic convolutions over `Complex` sequences.
 
+use super::par::{self, PAR_SLAB_ALIGN};
 use super::simd::{by_arch, cmul, csqr, Complex, Lanes};
 use super::size::{
     complex_scratch_points, fft_table_points, find_fft_size, place_data, plan_shape, FftError, Shape, COMPLEX_SCRATCH_LINE,
     COMPLEX_TABLE_LINE,
 };
-use super::transform::{core_2, pow2_zp_cutoff, transform, transform_with_tables, StageTables};
+use super::transform::{core_2_forward_oop_par, core_2_par, pow2_zp_cutoff, transform_par, transform_with_tables_par, StageTables};
 use super::twiddles::{table_anchor, with_tables, FftBackward, FftForward, FftTwiddles, SliceFftTwiddles};
 use super::Tuning;
 
@@ -39,13 +40,30 @@ unsafe fn pointwise_on<V: Lanes, const SQR: bool>(a: &mut [Complex], b: &[Comple
 
 by_arch!(fn pointwise_run<const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64) => pointwise_on);
 
+fn pointwise_run_par<const SQR: bool>(a: &mut [Complex], b: &[Complex], scale: f64, tuning: &Tuning, budget: usize) {
+    let workers = par::linear_workers(a.len(), budget, tuning);
+    par::for_each_slab_mut(a, PAR_SLAB_ALIGN, workers, |start, a_sub| {
+        let b_sub = if SQR { &[] } else { &b[start..start + a_sub.len()] };
+        pointwise_run::<SQR>(a_sub, b_sub, scale);
+    });
+}
+
 // Copy `src` into `dst` and zero `dst[src.len()..zero_to]` (the points a zero-padded forward
 // transform still reads; it reads none at or past its cutoff).
-#[inline(always)]
-fn load_complex_padded(src: &[Complex], dst: &mut [Complex], zero_to: usize) {
+fn load_complex_padded_par(src: &[Complex], dst: &mut [Complex], zero_to: usize, tuning: &Tuning, budget: usize) {
     debug_assert!(src.len() <= zero_to && zero_to <= dst.len());
-    dst[..src.len()].copy_from_slice(src);
-    dst[src.len()..zero_to].fill(Complex::ZERO);
+    let workers = par::linear_workers(zero_to, budget, tuning);
+    let src_len = src.len();
+    par::for_each_slab_mut(&mut dst[..zero_to], PAR_SLAB_ALIGN, workers, |start, out| {
+        let copy_end = (start + out.len()).min(src_len);
+        if start < copy_end {
+            let n_copy = copy_end - start;
+            out[..n_copy].copy_from_slice(&src[start..copy_end]);
+            out[n_copy..].fill(Complex::ZERO);
+        } else {
+            out.fill(Complex::ZERO);
+        }
+    });
 }
 
 /// Low-level cyclic complex convolution of `a` and `b` at `res.len()` points (for `dev`).
@@ -57,29 +75,42 @@ pub fn fft_convolution(
     scratch: &mut [Complex],
     tuning: &Tuning,
 ) {
-    convolve_raw(a, Some(b), res, tw, scratch, tuning);
+    convolve_raw_into(a, Some(b), res, tw, scratch, None, tuning);
 }
 
 /// Low-level cyclic complex self-convolution (square) of `a` at `res.len()` points (for `dev`).
 pub fn fft_sqr_convolution(a: &[Complex], res: &mut [Complex], tw: &impl FftTwiddles, tuning: &Tuning) {
-    convolve_raw(a, None, res, tw, &mut [], tuning);
+    convolve_raw_into(a, None, res, tw, &mut [], None, tuning);
+}
+
+fn copy_complex_par(src: &[Complex], dst: &mut [Complex], tuning: &Tuning, budget: usize) {
+    debug_assert_eq!(src.len(), dst.len());
+    let workers = par::linear_workers(src.len(), budget, tuning);
+    par::for_each_slab_mut(dst, PAR_SLAB_ALIGN, workers, |start, out| {
+        out.copy_from_slice(&src[start..start + out.len()]);
+    });
 }
 
 // Cyclic convolution at `res.len()` points. An operand no longer than the forward transform's
 // zero-padding cutoff runs the zero-padded top pass (as `Product` and `SpectrumPlan` do), so only
 // `cutoff` points are loaded or zeroed and the top pass reads none of the known zeros past them.
-fn convolve_raw(
+// On power-of-two parallel transforms whose operand matches `n` or `cutoff`, Stage 0 reads directly
+// from `src` into `dst` (skipping `load_complex_padded_par`'s full-buffer copy and barrier).
+// When `linear_out` is `Some(dst)`, copies `&res[..dst.len()]` into `dst` inside the same `par::enter`.
+fn convolve_raw_into(
     a: &[Complex],
     b: Option<&[Complex]>,
     res: &mut [Complex],
     tw: &impl FftTwiddles,
     scratch: &mut [Complex],
+    linear_out: Option<&mut [Complex]>,
     tuning: &Tuning,
 ) {
     let n = res.len();
     if n == 0 {
         return;
     }
+    let budget = par::effective_threads(tuning);
     // A transform of one point is the identity (`pow2_zp_cutoff(1) == 0`), and its `tw` need hold
     // no tables.
     let pow2 = n.is_power_of_two();
@@ -89,30 +120,55 @@ fn convolve_raw(
     // 1024-point convolutions (NEON). Branching on `pow2`, not on an `Option` of the stage tables
     // `cutoff` read, measured 6% faster on linear 1024-point ones, so the non-power-of-two
     // zero-padded path fetches its tables again.
-    let forward = |src: &[Complex], dst: &mut [Complex]| {
+    let forward = |src: &[Complex], dst: &mut [Complex], sub_budget: usize| {
         if cutoff > 0 && src.len() <= cutoff {
-            load_complex_padded(src, dst, cutoff);
             if pow2 {
-                core_2::<FftForward>(dst, tw.top_rad2(), tw.core_even(), tuning, true);
+                if core_2_forward_oop_par(src, dst, tw.top_rad2(), tw.core_even(), tuning, true, sub_budget) {
+                    return;
+                }
+                load_complex_padded_par(src, dst, cutoff, tuning, sub_budget);
+                core_2_par::<FftForward>(dst, tw.top_rad2(), tw.core_even(), tuning, true, sub_budget);
             } else {
-                transform_with_tables::<FftForward>(dst, &StageTables::of(n, tw), tuning, true);
+                load_complex_padded_par(src, dst, cutoff, tuning, sub_budget);
+                transform_with_tables_par::<FftForward>(dst, &StageTables::of(n, tw), tuning, true, sub_budget);
             }
         } else {
-            load_complex_padded(src, dst, n);
-            transform::<FftForward>(dst, tw, tuning);
+            if pow2 && core_2_forward_oop_par(src, dst, tw.top_rad2(), tw.core_even(), tuning, false, sub_budget) {
+                return;
+            }
+            load_complex_padded_par(src, dst, n, tuning, sub_budget);
+            transform_par::<FftForward>(dst, tw, tuning, sub_budget);
         }
     };
-    forward(a, res);
-    match b {
-        Some(b) => {
-            debug_assert!(scratch.len() >= n);
-            let s = &mut scratch[..n];
-            forward(b, s);
-            pointwise_run::<false>(res, s, 1.0 / n as f64);
+    let want_enter = budget >= 2
+        && (par::may_pair(n, budget, tuning)
+            || par::fft_workers(n, budget, tuning) >= 2
+            || par::linear_workers(n, budget, tuning) >= 2);
+    let active_budget = if want_enter { budget } else { 1 };
+    par::enter(want_enter, || {
+        match b {
+            Some(b) => {
+                debug_assert!(scratch.len() >= n);
+                let s = &mut scratch[..n];
+                if active_budget >= 2 && par::may_pair(n, active_budget, tuning) {
+                    let (ta, tb) = (active_budget / 2, active_budget - active_budget / 2);
+                    par::join(true, || forward(a, res, ta), || forward(b, s, tb));
+                } else {
+                    forward(a, res, active_budget);
+                    forward(b, s, active_budget);
+                }
+                pointwise_run_par::<false>(res, s, 1.0 / n as f64, tuning, active_budget);
+            }
+            None => {
+                forward(a, res, active_budget);
+                pointwise_run_par::<true>(res, &[], 1.0 / n as f64, tuning, active_budget);
+            }
         }
-        None => pointwise_run::<true>(res, &[], 1.0 / n as f64),
-    }
-    transform::<FftBackward>(res, tw, tuning);
+        transform_par::<FftBackward>(res, tw, tuning, active_budget);
+        if let Some(out) = linear_out {
+            copy_complex_par(&res[..out.len()], out, tuning, active_budget);
+        }
+    });
 }
 
 /// A linear or cyclic convolution of two [`Complex`] sequences (or of one with itself) via
@@ -303,11 +359,10 @@ impl<'t> Convolution<'t> {
         let scratch = self.place_scratch(scratch);
         with_tables!(self.lent, n, |tw| {
             if self.len == n {
-                convolve_raw(x, y, out, tw, &mut scratch[..n], &self.tuning);
+                convolve_raw_into(x, y, out, tw, &mut scratch[..n], None, &self.tuning);
             } else {
                 let (buf_a, rest) = scratch.split_at_mut(n);
-                convolve_raw(x, y, buf_a, tw, &mut rest[..n], &self.tuning);
-                out[..used].copy_from_slice(&buf_a[..used]);
+                convolve_raw_into(x, y, buf_a, tw, &mut rest[..n], Some(&mut out[..used]), &self.tuning);
             }
         });
         out[used..].fill(Complex::ZERO);

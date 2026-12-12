@@ -1,6 +1,7 @@
 //! Level 1: big-integer multiplication and squaring (`Product`) via balanced 16-bit digits and
 //! half-length stages'-order real-FFT packing.
 
+use super::par::{self, SendMutPtr, SendPtr, MAX_WORKERS, PAR_SLAB_ALIGN};
 use super::simd::{
     abs_f64, as_complex_mut, by_arch, cadd, cmadd, cmul, csqr, magic_unbias_i64, max_nan, round_ties_even,
     Complex, Lanes, ALIGN, ROUND_MAGIC, SCALE_DIST, SCALE_GUARD, SCALE_PLAIN,
@@ -11,8 +12,10 @@ use super::size::{
     place_data, product_scratch_words, product_table_words, size_parts, FftError, FFT_ODD_PARTS,
     PRODUCT_SCRATCH_LINE, PRODUCT_TABLE_LINE,
 };
-use super::spectrum::RunTwists;
-use super::transform::{pow2_zp_cutoff, transform_with_tables, StageTables, RESIDUE_BLOCKS};
+use super::spectrum::{RunTwists, TwistCursor};
+use super::transform::{
+    core_2_par, pow2_zp_cutoff, transform_with_tables, transform_with_tables_par, StageTables, RESIDUE_BLOCKS,
+};
 use super::twiddles::{exact_roots, table_anchor, FftBackward, FftForward, FftTwiddles, ProductLent};
 use super::bound::{
     candidate_within, error_bound, has_product_size, norm_product, norm_within, operand_bound, product_plan,
@@ -20,7 +23,7 @@ use super::bound::{
     MAX_VERIFIABLE_SQUARE_LIMBS,
 };
 #[cfg(feature = "std")]
-use super::bound::{chunk_fits_size, may_chunk, product_costs, search_chunk_plan};
+use super::bound::{chunk_fits_size, chunk_par_capacity, may_chunk, product_costs, search_chunk_plan_par};
 #[cfg(all(test, feature = "std"))]
 use super::bound::{chunk_scratch_words, find_product_plan_for};
 use super::verify::{verify_product, Verification};
@@ -184,6 +187,128 @@ pub(crate) fn decompose_packed<const NORM: bool>(buf: &[u64], dst: &mut [Complex
         coefs[buf.len() * 4..zero_to * 2].fill(0.0);
     }
     // Keep highest nonzero digit unsigned so balancing never grows digit length.
+    let len16 = digit_len(buf);
+    let carried = if len16 == 4 * buf.len() {
+        carry
+    } else {
+        let hi = core::mem::take(&mut coefs[len16]);
+        if hi != 0.0 {
+            if NORM {
+                let h = hi as i64;
+                total -= (h * h) as u128;
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if carried {
+        if NORM {
+            let old = coefs[len16 - 1] as i64;
+            let new = old + 65536;
+            total = total - (old * old) as u128 + (new * new) as u128;
+        }
+        coefs[len16 - 1] += 65536.0;
+    }
+    #[cfg(debug_assertions)]
+    if NORM {
+        debug_assert_eq!(total, digit_norm_sq(dst, buf.len()));
+    }
+    total
+}
+
+pub(crate) fn zero_complex_par(dst: &mut [Complex], tuning: &Tuning, budget: usize) {
+    if dst.is_empty() {
+        return;
+    }
+    let workers = par::linear_workers(dst.len(), budget, tuning);
+    par::for_each_slab_mut(dst, PAR_SLAB_ALIGN, workers, |_, slice| {
+        slice.fill(Complex::ZERO);
+    });
+}
+
+// Parallel balanced 16-bit decomposition (and optional exact `u128` norm sum), bit-identical to
+// `decompose_packed`. Uses O(1)-expected carry lookback per chunk seam (`BAL_PROP` propagate check,
+// O(N) total worst case even on adversarial all-`0x7FFF_7FFF_7FFF_7FFF` inputs).
+pub(crate) fn decompose_packed_par<const NORM: bool>(
+    buf: &[u64],
+    dst: &mut [Complex],
+    zero_to: usize,
+    tuning: &Tuning,
+    budget: usize,
+) -> u128 {
+    if budget <= 1 {
+        return decompose_packed::<NORM>(buf, dst, zero_to);
+    }
+    const CHUNK_LIMBS: usize = 512;
+    const BAL_PROP: u64 = u64::MAX - FFT_DIGIT_BIAS; // 0x7FFF_7FFF_7FFF_7FFF
+    debug_assert!(!buf.is_empty() && buf[buf.len() - 1] != 0 && dst.len() * 2 >= buf.len() * 4);
+    debug_assert!(NORM || (zero_to >= buf.len() * 2 && zero_to <= dst.len()));
+    let workers = par::linear_workers(2 * buf.len(), budget, tuning);
+    if workers <= 1 || buf.len() < 32 {
+        if NORM {
+            return decompose_packed::<true>(buf, dst, zero_to);
+        }
+        let r = decompose_packed::<false>(buf, dst, 2 * buf.len());
+        zero_complex_par(&mut dst[2 * buf.len()..zero_to], tuning, budget);
+        return r;
+    }
+    let groups = buf.len() / 4;
+    let w = workers.min(groups).clamp(1, MAX_WORKERS);
+    let mut starts = [0usize; MAX_WORKERS + 1];
+    for (i, slot) in starts[..w].iter_mut().enumerate() {
+        *slot = ((groups as u128 * i as u128) / w as u128) as usize * 4;
+    }
+    starts[w] = buf.len();
+    let mut carry_in = [false; MAX_WORKERS];
+    for i in 1..w {
+        let mut j = starts[i];
+        let lo = starts[i - 1];
+        let mut resolved = false;
+        while j > lo {
+            j -= 1;
+            let v = buf[j];
+            if v != BAL_PROP {
+                carry_in[i] = v > BAL_PROP;
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            carry_in[i] = carry_in[i - 1];
+        }
+    }
+    let coefs_ptr = SendMutPtr(dst.as_mut_ptr() as *mut f64);
+    let (mut total, carry) = par::reduce_range(
+        w,
+        w,
+        |lo, hi| {
+            let mut local_norm = 0u128;
+            let mut last_c = false;
+            for wi in lo..hi {
+                let (s, e) = (starts[wi], starts[wi + 1]);
+                let mut c = carry_in[wi];
+                // SAFETY: `[4*s..4*e)` partitions `[0..4*buf.len())` disjointly across workers.
+                let out = unsafe { core::slice::from_raw_parts_mut(coefs_ptr.get().add(4 * s), 4 * (e - s)) };
+                if NORM {
+                    for (chunk, sub_out) in buf[s..e].chunks(CHUNK_LIMBS).zip(out.chunks_mut(CHUNK_LIMBS * 4)) {
+                        decompose_packed_slice(chunk, sub_out, &mut c);
+                        local_norm += digit_norm_sq_lanes(sub_out);
+                    }
+                } else {
+                    decompose_packed_slice(&buf[s..e], out, &mut c);
+                }
+                last_c = c;
+            }
+            (local_norm, last_c)
+        },
+        |l, r| (l.0 + r.0, r.1),
+    );
+    if !NORM {
+        zero_complex_par(&mut dst[2 * buf.len()..zero_to], tuning, budget);
+    }
+    // SAFETY: `Complex` is `#[repr(C)]` of two `f64`s.
+    let coefs = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut f64, dst.len() * 2) };
     let len16 = digit_len(buf);
     let carried = if len16 == 4 * buf.len() {
         carry
@@ -510,6 +635,489 @@ by_arch!(
     ) => recombine_shift_on
 );
 
+// --- Parallel stages'-order recombination ---
+
+const RECOMBINE_HEAD_MAX: usize = 256;
+const MAX_REC_SLICES: usize = 48;
+
+#[derive(Clone, Copy)]
+struct RecSlice {
+    fwd_off: usize,
+    rev_off: usize,
+    tw_off: usize,
+    len: usize,
+    block_tw: Complex,
+    odd_block: bool,
+}
+
+impl RecSlice {
+    const EMPTY: Self = RecSlice { fwd_off: 0, rev_off: 0, tw_off: 0, len: 0, block_tw: Complex::ONE, odd_block: false };
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_runs_cursor<
+    V: Lanes,
+    const SQR: bool,
+    const TW: bool,
+    const ACC: bool,
+    const ODD: bool,
+    const SCALED: bool,
+    const TWIST: bool,
+>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    tp: *const Complex,
+    (fwd_off, rev_off, tw_off, len): (usize, usize, usize, usize),
+    block_tw: Complex,
+    tau: Option<&RunTwists>,
+    cursor: Option<&mut TwistCursor>,
+    s: f64,
+) {
+    if !TWIST {
+        if len >= V::N {
+            recombine_range::<V, SQR, TW, ACC, ODD, SCALED, false>(dst, za, zb, tp, fwd_off, rev_off, tw_off, len, block_tw, core::ptr::null(), s);
+        } else {
+            recombine_range::<f64, SQR, TW, ACC, ODD, SCALED, false>(dst, za, zb, tp, fwd_off, rev_off, tw_off, len, block_tw, core::ptr::null(), s);
+        }
+        return;
+    }
+    let twists = tau.expect("a twisted recombination without its twists");
+    let cursor = cursor.expect("a twisted recombination without its cursor");
+    let run = twists.run();
+    let mut c = 0;
+    while c < len {
+        let p = fwd_off + c;
+        let piece = (len - c).min(run - (p % run));
+        let t = twists.at_with::<V>(cursor, p);
+        if piece >= V::N && piece.is_multiple_of(V::N) {
+            recombine_range::<V, SQR, TW, ACC, ODD, SCALED, true>(dst, za, zb, tp, p, rev_off - c, tw_off + c, piece, block_tw, t, s);
+        } else {
+            recombine_range::<f64, SQR, TW, ACC, ODD, SCALED, true>(dst, za, zb, tp, p, rev_off - c, tw_off + c, piece, block_tw, t, s);
+        }
+        c += piece;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_head_body<
+    V: Lanes,
+    const SQR: bool,
+    const FRESH: bool,
+    const ODD: bool,
+    const SCALED: bool,
+    const TWIST: bool,
+>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    rec_tw: *const Complex,
+    pure_pow2: bool,
+    head_limit: usize,
+    tau: Option<&RunTwists>,
+    mut cursor: Option<&mut TwistCursor>,
+    (s, s1): (f64, f64),
+) {
+    let (a0, a1) = (*za, *za.add(1));
+    let (b0, b1) = if SQR { (a0, a1) } else { (*zb, *zb.add(1)) };
+    let mut e0 = Complex::new(4.0 * (a0.re * b0.re + a0.im * b0.im), 4.0 * (a0.re * b0.im + a0.im * b0.re));
+    let mut e1 = Complex::new(4.0 * (a1.re * b1.re - a1.im * b1.im), 4.0 * (a1.re * b1.im + a1.im * b1.re));
+    if ODD || SCALED || TWIST {
+        let halves = ((e0.re, e0.im), (e1.re, e1.im));
+        let (f0, f1) = if SCALED || TWIST {
+            shift_endpoints::<f64, ODD, true>(halves, (s, s1))
+        } else {
+            shift_endpoints::<f64, ODD, false>(halves, (s, s1))
+        };
+        (e0, e1) = (Complex::new(f0.0, f0.1), Complex::new(f1.0, f1.1));
+    }
+    if !FRESH {
+        let (d0, d1) = ((*dst).re, (*dst).im);
+        let (d2, d3) = ((*dst.add(1)).re, (*dst.add(1)).im);
+        let ((s0, s1), (s2, s3)) = (cadd((d0, d1), (e0.re, e0.im)), cadd((d2, d3), (e1.re, e1.im)));
+        *dst = Complex::new(s0, s1);
+        *dst.add(1) = Complex::new(s2, s3);
+    } else {
+        *dst = e0;
+        *dst.add(1) = e1;
+    }
+    let mut half = 1;
+    while half < head_limit {
+        let (fwd_off, rev_off, tw_off) = (2 * half, 4 * half - 1, if pure_pow2 { half } else { 2 * half });
+        if FRESH {
+            recombine_runs_cursor::<V, SQR, false, false, ODD, SCALED, TWIST>(
+                dst, za, zb, rec_tw, (fwd_off, rev_off, tw_off, half), Complex::ONE, tau, cursor.as_deref_mut(), s,
+            );
+        } else {
+            recombine_runs_cursor::<V, SQR, false, true, ODD, SCALED, TWIST>(
+                dst, za, zb, rec_tw, (fwd_off, rev_off, tw_off, half), Complex::ONE, tau, cursor.as_deref_mut(), s,
+            );
+        }
+        half *= 2;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_head_plain_on<V: Lanes, const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    rec_tw: *const Complex,
+    pure_pow2: bool,
+    head_limit: usize,
+    scales: (f64, f64),
+) {
+    recombine_head_body::<V, SQR, FRESH, ODD, SCALED, false>(dst, za, zb, rec_tw, pure_pow2, head_limit, None, None, scales);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_head_twist_on<V: Lanes, const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    rec_tw: *const Complex,
+    pure_pow2: bool,
+    head_limit: usize,
+    tau: &RunTwists,
+    scales: (f64, f64),
+) {
+    let mut cursor = TwistCursor::new();
+    recombine_head_body::<V, SQR, FRESH, ODD, SCALED, true>(dst, za, zb, rec_tw, pure_pow2, head_limit, Some(tau), Some(&mut cursor), scales);
+}
+
+by_arch!(
+    fn recombine_head_plain<const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+        dst: *mut Complex,
+        za: *const Complex,
+        zb: *const Complex,
+        rec_tw: *const Complex,
+        pure_pow2: bool,
+        head_limit: usize,
+        scales: (f64, f64),
+    ) => recombine_head_plain_on
+);
+
+by_arch!(
+    fn recombine_head_twist<const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+        dst: *mut Complex,
+        za: *const Complex,
+        zb: *const Complex,
+        rec_tw: *const Complex,
+        pure_pow2: bool,
+        head_limit: usize,
+        tau: &RunTwists,
+        scales: (f64, f64),
+    ) => recombine_head_twist_on
+);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_slices_body<
+    V: Lanes,
+    const SQR: bool,
+    const FRESH: bool,
+    const ODD: bool,
+    const SCALED: bool,
+    const TWIST: bool,
+>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    rec_tw: *const Complex,
+    slices: &[RecSlice],
+    tau: Option<&RunTwists>,
+    mut cursor: Option<&mut TwistCursor>,
+    s: f64,
+) {
+    for &sl in slices {
+        let args = (sl.fwd_off, sl.rev_off, sl.tw_off, sl.len);
+        match (sl.odd_block, FRESH) {
+            (false, true) => recombine_runs_cursor::<V, SQR, false, false, ODD, SCALED, TWIST>(
+                dst, za, zb, rec_tw, args, sl.block_tw, tau, cursor.as_deref_mut(), s,
+            ),
+            (false, false) => recombine_runs_cursor::<V, SQR, false, true, ODD, SCALED, TWIST>(
+                dst, za, zb, rec_tw, args, sl.block_tw, tau, cursor.as_deref_mut(), s,
+            ),
+            (true, true) => recombine_runs_cursor::<V, SQR, true, false, ODD, SCALED, TWIST>(
+                dst, za, zb, rec_tw, args, sl.block_tw, tau, cursor.as_deref_mut(), s,
+            ),
+            (true, false) => recombine_runs_cursor::<V, SQR, true, true, ODD, SCALED, TWIST>(
+                dst, za, zb, rec_tw, args, sl.block_tw, tau, cursor.as_deref_mut(), s,
+            ),
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_slices_plain_on<V: Lanes, const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    rec_tw: *const Complex,
+    slices: &[RecSlice],
+    s: f64,
+) {
+    recombine_slices_body::<V, SQR, FRESH, ODD, SCALED, false>(dst, za, zb, rec_tw, slices, None, None, s);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_slices_twist_on<V: Lanes, const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    rec_tw: *const Complex,
+    slices: &[RecSlice],
+    tau: &RunTwists,
+    s: f64,
+) {
+    let mut cursor = TwistCursor::new();
+    recombine_slices_body::<V, SQR, FRESH, ODD, SCALED, true>(dst, za, zb, rec_tw, slices, Some(tau), Some(&mut cursor), s);
+}
+
+by_arch!(
+    fn recombine_slices_plain<const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+        dst: *mut Complex,
+        za: *const Complex,
+        zb: *const Complex,
+        rec_tw: *const Complex,
+        slices: &[RecSlice],
+        s: f64,
+    ) => recombine_slices_plain_on
+);
+
+by_arch!(
+    fn recombine_slices_twist<const SQR: bool, const FRESH: bool, const ODD: bool, const SCALED: bool>(
+        dst: *mut Complex,
+        za: *const Complex,
+        zb: *const Complex,
+        rec_tw: *const Complex,
+        slices: &[RecSlice],
+        tau: &RunTwists,
+        s: f64,
+    ) => recombine_slices_twist_on
+);
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn recombine_to_par<
+    const SQR: bool,
+    const FRESH: bool,
+    const ODD: bool,
+    const SCALED: bool,
+    const TWIST: bool,
+>(
+    dst: *mut Complex,
+    za: *const Complex,
+    zb: *const Complex,
+    m: usize,
+    rec_tw: &[Complex],
+    roots: &[Complex],
+    tau: Option<&RunTwists>,
+    scales: (f64, f64),
+    workers: usize,
+) {
+    debug_assert!(m >= 2 && m.is_multiple_of(2));
+    let (part, twos) = size_parts(m).expect("valid packed complex size");
+    let odd = FFT_ODD_PARTS[part];
+    let core = 1usize << twos;
+    let pure_pow2 = odd == 1;
+    let head_limit = (core / 2).min(RECOMBINE_HEAD_MAX);
+
+    let mut ranges = [RecSlice::EMPTY; MAX_REC_SLICES];
+    let mut n_ranges = 0usize;
+    let mut total_slabs = 0usize;
+    let mut half = head_limit;
+    while half < core / 2 {
+        let (fwd_off, rev_off, tw_off) = (2 * half, 4 * half - 1, if pure_pow2 { half } else { 2 * half });
+        ranges[n_ranges] = RecSlice { fwd_off, rev_off, tw_off, len: half, block_tw: Complex::ONE, odd_block: false };
+        n_ranges += 1;
+        total_slabs += half / PAR_SLAB_ALIGN;
+        half *= 2;
+    }
+    for r in 1..=(odd - 1) / 2 {
+        let fwd_off = RESIDUE_BLOCKS[part][r] as usize * core;
+        let rev_off = RESIDUE_BLOCKS[part][odd - r] as usize * core + core - 1;
+        ranges[n_ranges] = RecSlice { fwd_off, rev_off, tw_off: 0, len: core, block_tw: roots[r], odd_block: true };
+        n_ranges += 1;
+        total_slabs += core / PAR_SLAB_ALIGN;
+    }
+
+    // Endpoints `0, 1` and small block-0 halves (`half < 256`) run inline on caller thread.
+    let tp = rec_tw.as_ptr();
+    if TWIST {
+        recombine_head_twist::<SQR, FRESH, ODD, SCALED>(
+            dst, za, zb, tp, pure_pow2, head_limit, tau.expect("a twisted recombination without its twists"), scales,
+        );
+    } else {
+        recombine_head_plain::<SQR, FRESH, ODD, SCALED>(dst, za, zb, tp, pure_pow2, head_limit, scales);
+    }
+    if total_slabs == 0 {
+        return;
+    }
+
+    let ranges = &ranges[..n_ranges];
+    let (dst_p, za_p, zb_p, tw_p) = (SendMutPtr(dst), SendPtr(za), SendPtr(zb), SendPtr(tp));
+    let s = scales.0;
+    par::for_each_range(total_slabs, workers, |_, lo, hi| {
+        let mut local = [RecSlice::EMPTY; MAX_REC_SLICES];
+        let mut n_local = 0usize;
+        let mut base = 0usize;
+        for &rg in ranges {
+            let slabs = rg.len / PAR_SLAB_ALIGN;
+            let end = base + slabs;
+            if end > lo && base < hi {
+                let s_lo = lo.saturating_sub(base) * PAR_SLAB_ALIGN;
+                let s_hi = (hi.min(end) - base) * PAR_SLAB_ALIGN;
+                local[n_local] = RecSlice {
+                    fwd_off: rg.fwd_off + s_lo,
+                    rev_off: rg.rev_off - s_lo,
+                    tw_off: rg.tw_off + s_lo,
+                    len: s_hi - s_lo,
+                    block_tw: rg.block_tw,
+                    odd_block: rg.odd_block,
+                };
+                n_local += 1;
+            }
+            base = end;
+            if base >= hi {
+                break;
+            }
+        }
+        if TWIST {
+            recombine_slices_twist::<SQR, FRESH, ODD, SCALED>(
+                dst_p.get(),
+                za_p.get(),
+                zb_p.get(),
+                tw_p.get(),
+                &local[..n_local],
+                tau.expect("a twisted recombination without its twists"),
+                s,
+            );
+        } else {
+            recombine_slices_plain::<SQR, FRESH, ODD, SCALED>(
+                dst_p.get(),
+                za_p.get(),
+                zb_p.get(),
+                tw_p.get(),
+                &local[..n_local],
+                s,
+            );
+        }
+    });
+}
+
+#[inline(always)]
+fn recombine_par_workers(m: usize, tuning: &Tuning, budget: usize) -> usize {
+    let workers = par::linear_workers(m, budget, tuning);
+    if workers <= 1 {
+        return 1;
+    }
+    let Some((_, twos)) = size_parts(m) else { return 1 };
+    let core = 1usize << twos;
+    // Require `core >= PAR_SLAB_ALIGN` so every odd block and large block-0 half is slab-aligned.
+    if core < PAR_SLAB_ALIGN || (core <= 2 * RECOMBINE_HEAD_MAX && core == m) {
+        return 1;
+    }
+    workers
+}
+
+pub(crate) fn recombine_par<const SQR: bool>(
+    za: &mut [Complex],
+    zb: &[Complex],
+    rec_tw: &[Complex],
+    roots: &[Complex],
+    tuning: &Tuning,
+    budget: usize,
+) {
+    let m = za.len();
+    let workers = recombine_par_workers(m, tuning, budget);
+    if workers <= 1 {
+        return recombine::<SQR>(za, zb, rec_tw, roots);
+    }
+    debug_assert!(SQR || zb.len() >= m);
+    let p = za.as_mut_ptr();
+    // SAFETY: disjoint `(fwd, rev)` mirror slabs across workers; `dst == za` is disjoint per pair.
+    unsafe { recombine_to_par::<SQR, true, false, false, false>(p, p, zb.as_ptr(), m, rec_tw, roots, None, (1.0, 1.0), workers) };
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recombine_acc_par<const SQR: bool, const FRESH: bool>(
+    acc: &mut [Complex],
+    za: &[Complex],
+    zb: &[Complex],
+    rec_tw: &[Complex],
+    roots: &[Complex],
+    tuning: &Tuning,
+    budget: usize,
+) {
+    let m = acc.len();
+    let workers = recombine_par_workers(m, tuning, budget);
+    if workers <= 1 {
+        return recombine_acc::<SQR, FRESH>(acc, za, zb, rec_tw, roots);
+    }
+    assert!(za.len() == m && (SQR || zb.len() == m), "a recombination into {m} points was given {} and {}", za.len(), zb.len());
+    // SAFETY: disjoint `(fwd, rev)` mirror slabs across workers.
+    unsafe {
+        recombine_to_par::<SQR, FRESH, false, false, false>(
+            acc.as_mut_ptr(),
+            za.as_ptr(),
+            zb.as_ptr(),
+            m,
+            rec_tw,
+            roots,
+            None,
+            (1.0, 1.0),
+            workers,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recombine_shift_par<
+    const SQR: bool,
+    const FRESH: bool,
+    const ODD: bool,
+    const SCALED: bool,
+    const TWIST: bool,
+>(
+    acc: &mut [Complex],
+    za: &[Complex],
+    zb: &[Complex],
+    rec_tw: &[Complex],
+    roots: &[Complex],
+    tau: Option<&mut RunTwists>,
+    scales: (f64, f64),
+    tuning: &Tuning,
+    budget: usize,
+) {
+    let m = acc.len();
+    let workers = recombine_par_workers(m, tuning, budget);
+    if workers <= 1 {
+        return recombine_shift::<SQR, FRESH, ODD, SCALED, TWIST>(acc, za, zb, rec_tw, roots, tau, scales);
+    }
+    assert!(za.len() == m && (SQR || zb.len() == m), "a recombination into {m} points was given {} and {}", za.len(), zb.len());
+    assert!(!TWIST || tau.is_some(), "a twisted recombination into {m} points without its twists");
+    // SAFETY: disjoint `(fwd, rev)` mirror slabs across workers; `tau` is shared read-only via `at_with`.
+    unsafe {
+        recombine_to_par::<SQR, FRESH, ODD, SCALED, TWIST>(
+            acc.as_mut_ptr(),
+            za.as_ptr(),
+            zb.as_ptr(),
+            m,
+            rec_tw,
+            roots,
+            tau.as_deref(),
+            scales,
+            workers,
+        );
+    }
+}
+
 // Diagnostic `ERR == true` path (`dev::product_raw`): exact scale-and-round + carry, tracking max rounding error.
 // `proven`: the lengths are guaranteed a priori, so the carries are an exact product's. This path checks
 // nothing, so past the guarantee a wrongly rounded coefficient may leave any carry; `max_err` shows it.
@@ -620,6 +1228,133 @@ unsafe fn scale_limbs<V: Lanes, const MODE: u8>(coefs: *const f64, inv_s: f64, o
     };
     for (idx, limb) in out.iter_mut().enumerate().skip(done) {
         *limb = carry_limb(scaled_limb::<MODE>(coefs, idx, inv_s, metric), carry);
+    }
+}
+
+by_arch!(fn scale_limbs_arch<const MODE: u8>(coefs: *const f64, inv_s: f64, out: &mut [u64], carry: &mut i64, metric: &mut f64) => scale_limbs);
+
+// Two-pass parallel `scale_limbs`: Pass 1 scales 8-limb-aligned (64-byte) chunks from `carry = 0`
+// via `scale_limbs_arch`; Pass 2 ripples the `W - 1` chunk seam carries serially with early exit
+// and merges `metric` via `max_nan`. Bit-identical to serial `scale_limbs` on all inputs.
+fn scale_limbs_par<const MODE: u8>(
+    coefs: *const f64,
+    inv_s: f64,
+    out: &mut [u64],
+    metric: &mut f64,
+    workers: usize,
+) -> i64 {
+    let n_out = out.len();
+    if workers <= 1 || n_out < 16 {
+        let mut carry = 0i64;
+        scale_limbs_arch::<MODE>(coefs, inv_s, out, &mut carry, metric);
+        return carry;
+    }
+    let groups = n_out / 8;
+    let mut results = [(0i64, 0.0f64, 0usize, 0usize); MAX_WORKERS];
+    let coefs_p = SendPtr(coefs);
+    let out_p = SendMutPtr(out.as_mut_ptr());
+    let res_p = SendMutPtr(results.as_mut_ptr());
+    let used = par::for_each_range(groups, workers, |wi, lo, hi| {
+        let start = lo * 8;
+        let end = if hi == groups { n_out } else { hi * 8 };
+        let mut c = 0i64;
+        let mut m = 0.0f64;
+        // SAFETY: `[start..end)` partitions `0..n_out` disjointly across `wi in 0..used`.
+        unsafe {
+            let chunk = core::slice::from_raw_parts_mut(out_p.get().add(start), end - start);
+            scale_limbs_arch::<MODE>(coefs_p.get().add(4 * start), inv_s, chunk, &mut c, &mut m);
+            *res_p.get().add(wi) = (c, m, start, end);
+        }
+    });
+    let (mut carry, m0, _, _) = results[0];
+    *metric = max_nan(*metric, m0);
+    for (idx, &(mut chunk_carry, chunk_metric, start, end)) in results[1..used].iter().enumerate() {
+        debug_assert_eq!(start, results[idx].3);
+        *metric = max_nan(*metric, chunk_metric);
+        let chunk = &mut out[start..end];
+        if carry > 0 {
+            let (v, mut c) = chunk[0].overflowing_add(carry as u64);
+            chunk[0] = v;
+            for limb in &mut chunk[1..] {
+                if !c {
+                    break;
+                }
+                (*limb, c) = limb.overflowing_add(1);
+            }
+            if c {
+                chunk_carry = chunk_carry.wrapping_add(1);
+            }
+        } else if carry < 0 {
+            let (v, mut b) = chunk[0].overflowing_sub(carry.unsigned_abs());
+            chunk[0] = v;
+            for limb in &mut chunk[1..] {
+                if !b {
+                    break;
+                }
+                (*limb, b) = limb.overflowing_sub(1);
+            }
+            if b {
+                chunk_carry = chunk_carry.wrapping_sub(1);
+            }
+        }
+        carry = chunk_carry;
+    }
+    carry
+}
+
+fn scale_and_accumulate_par<const MODE: u8>(
+    x: &[Complex],
+    scale: usize,
+    out: &mut [u64],
+    metric: &mut f64,
+    tuning: &Tuning,
+    budget: usize,
+) -> (u64, i64) {
+    let n_out = out.len();
+    let workers = par::linear_workers(3 * n_out, budget, tuning);
+    if workers <= 1 || n_out < 16 {
+        return scale_and_accumulate::<MODE>(x, scale, out, metric);
+    }
+    let inv_s = 1.0 / scale as f64;
+    let coefs = x.as_ptr() as *const f64;
+    let total_limbs = x.len() / 2;
+    debug_assert!(total_limbs >= n_out);
+    let mut carry = scale_limbs_par::<MODE>(coefs, inv_s, out, metric, workers);
+    if n_out < total_limbs {
+        // SAFETY: `n_out < total_limbs == x.len() / 2`, so `coefs[4 * n_out .. 4 * n_out + 4]` is in bounds.
+        let w = carry_limb(unsafe { scaled_limb::<MODE>(coefs, n_out, inv_s, metric) }, &mut carry);
+        if MODE == SCALE_PLAIN {
+            debug_assert_eq!(carry, 0, "product top carry overflow: {carry}");
+        }
+        (w, carry)
+    } else {
+        if MODE == SCALE_PLAIN {
+            debug_assert!(carry >= 0, "negative product top carry: {carry}");
+        }
+        (carry as u64, if carry < 0 { carry } else { 0 })
+    }
+}
+
+pub(crate) fn scale_and_carry_par<const CHECK: bool>(
+    x: &[Complex],
+    scale: usize,
+    out: &mut [u64],
+    dist: &mut f64,
+    tuning: &Tuning,
+    budget: usize,
+) -> i64 {
+    assert!(x.len() >= 2 * out.len(), "a band of {} limbs from {} points", out.len(), x.len());
+    let n_out = out.len();
+    let workers = par::linear_workers(3 * n_out, budget, tuning);
+    if workers <= 1 || n_out < 16 {
+        return scale_and_carry::<CHECK>(x, scale, out, dist);
+    }
+    let inv_s = 1.0 / scale as f64;
+    let coefs = x.as_ptr() as *const f64;
+    if CHECK {
+        scale_limbs_par::<SCALE_DIST>(coefs, inv_s, out, dist, workers)
+    } else {
+        scale_limbs_par::<SCALE_PLAIN>(coefs, inv_s, out, dist, workers)
     }
 }
 
@@ -770,6 +1505,7 @@ fn product_core<const ERR: bool>(
         limbs.fill(0);
         return Ok((0, 0.0));
     }
+    let budget = par::effective_threads(tuning);
     // A cached plan may multiply a lopsided pair in guaranteed chunks (`bound.rs`, "Chunked lopsided
     // products"): exact a priori, so it runs before, and instead of, any per-call check.
     #[cfg(feature = "std")]
@@ -777,11 +1513,11 @@ fn product_core<const ERR: bool>(
         let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
         let chosen = match chunks {
             Chunks::Whole => None,
-            Chunks::Model => chunking(short.len(), long.len(), digits),
+            Chunks::Model => chunking(short.len(), long.len(), digits, tuning, budget),
             Chunks::Fixed(chunk_digits, c) => chunk_fits_size(short.len(), c, chunk_digits, digits).then_some((chunk_digits, c)),
         };
         if let Some(chunks) = chosen {
-            return Ok((product_chunked(short, long, limbs, chunks, scratch, tuning), 0.0));
+            return Ok((product_chunked(short, long, limbs, chunks, digits, scratch, tuning), 0.0));
         }
     }
     #[cfg(not(feature = "std"))]
@@ -789,46 +1525,72 @@ fn product_core<const ERR: bool>(
     let m = digits / 2;
     // `Product::run` placed `scratch` on a 64-byte boundary (`place_scratch`), so the points start on a line too.
     debug_assert_eq!(scratch.as_ptr() as usize % ALIGN, 0, "product scratch not on a 64-byte boundary");
-    let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
-    let guaranteed = norm_within(norm_product(a.len(), b.unwrap_or(a).len()), k_sq, EXACT_NORM_LIMIT);
-    // Past the guarantee: both operands decomposed (unpadded) with their exact digit norms.
-    let check = if !ERR && !guaranteed {
-        let norm_a = decompose_packed::<true>(a, za, 0);
-        let norm_b = match b {
-            Some(b) => decompose_packed::<true>(b, zb_buf, 0),
-            None => norm_a,
-        };
-        let bound = operand_bound(m, norm_a, norm_b);
-        if bound >= 1.0 {
-            if verification == Verification::Exact {
-                return Err(FftError::Unproven { len_a: orig_lens.0, len_b: orig_lens.1 });
+    let want_enter = custom_rng.is_none()
+        && budget >= 2
+        && (par::may_pair(m, budget, tuning)
+            || par::fft_workers(m, budget, tuning) >= 2
+            || par::linear_workers(3 * limbs.len(), budget, tuning) >= 2);
+    let mut run_body = |custom_rng: Option<&mut dyn FnMut() -> u64>| -> Result<(u64, f64), FftError> {
+        let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
+        let guaranteed = norm_within(norm_product(a.len(), b.unwrap_or(a).len()), k_sq, EXACT_NORM_LIMIT);
+        // Past the guarantee: both operands decomposed (unpadded) with their exact digit norms.
+        let check = if !ERR && !guaranteed {
+            let (norm_a, norm_b) = match b {
+                Some(b) if par::may_pair(m, budget, tuning) && par::linear_workers(a.len() + b.len(), budget, tuning) >= 2 => {
+                    let (ta, tb) = (budget / 2, budget - budget / 2);
+                    par::join(
+                        true,
+                        || decompose_packed_par::<true>(a, za, 0, tuning, ta),
+                        || decompose_packed_par::<true>(b, zb_buf, 0, tuning, tb),
+                    )
+                }
+                Some(b) => {
+                    let na = decompose_packed_par::<true>(a, za, 0, tuning, budget);
+                    let nb = decompose_packed_par::<true>(b, zb_buf, 0, tuning, budget);
+                    (na, nb)
+                }
+                None => {
+                    let na = decompose_packed_par::<true>(a, za, 0, tuning, budget);
+                    (na, na)
+                }
+            };
+            let bound = operand_bound(m, norm_a, norm_b);
+            if bound >= 1.0 {
+                if verification == Verification::Exact {
+                    return Err(FftError::Unproven { len_a: orig_lens.0, len_b: orig_lens.1 });
+                }
+                CheckPlan::Probabilistic
+            } else {
+                CheckPlan::Formal(bound)
             }
-            CheckPlan::Probabilistic
         } else {
-            CheckPlan::Formal(bound)
+            CheckPlan::None
+        };
+        let ops = Operands { a, b, orig_lens, check, guaranteed, verification };
+        match lent {
+            Some(lent) => product_transform::<ERR>(ops, limbs, za, zb_buf, &lent.complex, lent.recombine, custom_rng, tuning),
+            #[cfg(feature = "std")]
+            None => {
+                let (tw, rec) = super::twiddles::dyn_product_tables(m);
+                product_transform::<ERR>(ops, limbs, za, zb_buf, &tw, rec, custom_rng, tuning)
+            }
+            #[cfg(not(feature = "std"))]
+            None => unreachable!("a plan without lent tables in a build without `std`"),
         }
-    } else {
-        CheckPlan::None
     };
-    let ops = Operands { a, b, orig_lens, check, guaranteed, verification };
-    match lent {
-        Some(lent) => product_transform::<ERR>(ops, limbs, za, zb_buf, &lent.complex, lent.recombine, custom_rng, tuning),
-        #[cfg(feature = "std")]
-        None => {
-            let (tw, rec) = super::twiddles::dyn_product_tables(m);
-            product_transform::<ERR>(ops, limbs, za, zb_buf, &tw, rec, custom_rng, tuning)
-        }
-        #[cfg(not(feature = "std"))]
-        None => unreachable!("a plan without lent tables in a build without `std`"),
+    if want_enter {
+        par::enter(true, || run_body(None))
+    } else {
+        run_body(custom_rng)
     }
 }
 
 // The chunks `product_core` multiplies `short <= long` trimmed limbs in on a cached plan of `digits`:
-// `(chunk_digits, c)`, or `None` for the whole product (`bound::may_chunk` and `search_chunk_plan`; in
-// tests, `chunk_mode`).
+// `(chunk_digits, c)`, or `None` for the whole product (`bound::may_chunk` and `search_chunk_plan_par`;
+// in tests, `chunk_mode`).
 #[cfg(feature = "std")]
 #[inline(always)]
-fn chunking(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> {
+fn chunking(short: usize, long: usize, digits: usize, tuning: &Tuning, budget: usize) -> Option<(usize, usize)> {
     #[cfg(test)]
     match CHUNK_MODE.with(|m| m.get()) {
         ChunkMode::Model => {}
@@ -848,25 +1610,62 @@ fn chunking(short: usize, long: usize, digits: usize) -> Option<(usize, usize)> 
     // A search takes 15-130 ns on the M1 (under load; `bound::search_chunk_plan`), a few percent of
     // the smallest products it may chunk, so each thread keeps its last answer: a caller repeating a
     // shape searches once.
-    let key = (short, long, digits);
+    let pool = if budget <= 1 { 1 } else { par::pool_threads() };
+    let key = ChunkKey {
+        short,
+        long,
+        digits,
+        budget,
+        pool,
+        par_chunk_from: tuning.par_chunk_from,
+        par_fft_from: tuning.par_fft_from,
+        par_fft_grain: tuning.par_fft_grain,
+    };
     LAST_CHUNKING.with(|last| match last.get() {
         (seen, found) if seen == key => found,
         _ => {
-            let found = search_chunk_plan(short, long, digits, costs);
+            let found = search_chunk_plan_par(short, long, digits, costs, tuning, budget);
             last.set((key, found));
             found
         }
     })
 }
 
-// The last `(short, long, digits)` `chunking` searched on this thread, and its answer (the table it
-// searched is the process's, fixed; tests that force another clear it, `forget_chunking`).
+// The last shape and threading parameters `chunking` searched on this thread, and its answer
+// (tests that force another cost table clear it via `forget_chunking`).
 #[cfg(feature = "std")]
-type ChunkMemo = ((usize, usize, usize), Option<(usize, usize)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChunkKey {
+    short: usize,
+    long: usize,
+    digits: usize,
+    budget: usize,
+    pool: usize,
+    par_chunk_from: Option<usize>,
+    par_fft_from: Option<usize>,
+    par_fft_grain: usize,
+}
+
+#[cfg(feature = "std")]
+impl ChunkKey {
+    const EMPTY: Self = ChunkKey {
+        short: 0,
+        long: 0,
+        digits: 0,
+        budget: 0,
+        pool: 0,
+        par_chunk_from: None,
+        par_fft_from: None,
+        par_fft_grain: 0,
+    };
+}
+
+#[cfg(feature = "std")]
+type ChunkMemo = (ChunkKey, Option<(usize, usize)>);
 
 #[cfg(feature = "std")]
 std::thread_local! {
-    static LAST_CHUNKING: core::cell::Cell<ChunkMemo> = const { core::cell::Cell::new(((0, 0, 0), None)) };
+    static LAST_CHUNKING: core::cell::Cell<ChunkMemo> = const { core::cell::Cell::new((ChunkKey::EMPTY, None)) };
 }
 
 // Test-only choice of `chunking` on this thread, like `pairs_mode`.
@@ -897,7 +1696,52 @@ pub(crate) fn chunk_mode(mode: ChunkMode) {
 // Test-only: forget this thread's last `chunking` answer (its cost table changed).
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn forget_chunking() {
-    LAST_CHUNKING.with(|last| last.set(((0, 0, 0), None)));
+    LAST_CHUNKING.with(|last| last.set((ChunkKey::EMPTY, None)));
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn save_split(limbs_i: &[u64], tail_i: &[u64], local_at: usize, overlap: usize, save: &mut [u64]) {
+    if overlap == 0 {
+        return;
+    }
+    let band_len = limbs_i.len();
+    let lo_start = local_at.min(band_len);
+    let lo_end = (local_at + overlap).min(band_len);
+    let lo_n = lo_end - lo_start;
+    save[..lo_n].copy_from_slice(&limbs_i[lo_start..lo_end]);
+    let hi_n = overlap - lo_n;
+    if hi_n > 0 {
+        let hi_start = local_at.saturating_sub(band_len);
+        save[lo_n..overlap].copy_from_slice(&tail_i[hi_start..hi_start + hi_n]);
+    }
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn add_overlap_split(dst_lo: &mut [u64], dst_hi: &mut [u64], saved: &[u64]) -> u64 {
+    let n_lo = dst_lo.len().min(saved.len());
+    let (s_lo, s_hi) = saved.split_at(n_lo);
+    let mut carry = false;
+    for (d, &v) in dst_lo[..n_lo].iter_mut().zip(s_lo) {
+        (*d, carry) = d.carrying_add(v, carry);
+    }
+    for d in &mut dst_lo[n_lo..] {
+        if !carry {
+            break;
+        }
+        (*d, carry) = d.overflowing_add(1);
+    }
+    for (d, &v) in dst_hi[..s_hi.len()].iter_mut().zip(s_hi) {
+        (*d, carry) = d.carrying_add(v, carry);
+    }
+    for d in &mut dst_hi[s_hi.len()..] {
+        if !carry {
+            break;
+        }
+        (*d, carry) = d.overflowing_add(1);
+    }
+    u64::from(carry)
 }
 
 // `limbs = short * long` (`short <= long`, both trimmed and nonempty) in chunks of `c` limbs of
@@ -907,19 +1751,17 @@ pub(crate) fn forget_chunking() {
 // exact and the overlap-add exact (`bound.rs`, "Chunked lopsided products"). `scratch`, placed for
 // the plan's own size (`Product::place_scratch`), holds the short operand's spectrum, the chunk's
 // (from a 64-byte boundary) and the overlap saved from `limbs` (`chunk_scratch_words`, within the
-// `2 digits` words the placement leaves). The chunk's tables are cached, like the plan's, so they
-// start at `TABLE_SKEW` too, and from 1024 plan points the short spectrum starts `DATA_SKEW` past
-// them as a whole product's digits would. The chunk's spectrum follows it by `16 mc` bytes (`mc`
-// a multiple of 4), a whole number of pages wherever `mc`'s power-of-two part has 256 points or
-// more, the transforms whose radix-4 rows trail every quarter by the data's offset (`simd::DATA_SKEW`),
-// so it is skewed alike there; skewing it apart would take up to 511 more words than
-// `chunk_scratch_words`, and so move chunk choices (`chunk_fits`), for no transform that aliases.
+// `2 digits` words the placement leaves). When multithreading is active and multiple worker slots
+// fit in `scratch` (`chunk_par_capacity`), chunks partition into `W` contiguous bands with
+// back-to-back `zc_i` spectra preserving `DATA_SKEW` mod 4096 and per-band `tail_i[..s]` stitched
+// serially across the `W - 1` seams — zero heap allocations and bit-identical output.
 #[cfg(feature = "std")]
 fn product_chunked(
     short: &[u64],
     long: &[u64],
     limbs: &mut [u64],
     (chunk_digits, c): (usize, usize),
+    digits: usize,
     scratch: &mut [u64],
     tuning: &Tuning,
 ) -> u64 {
@@ -928,45 +1770,243 @@ fn product_chunked(
     let (s, mc) = (short.len(), chunk_digits / 2);
     let total = s + long.len();
     debug_assert!(c >= 1 && 4 * (s + c) <= chunk_digits && limbs.len() + 1 >= total);
-    let (zs, rest) = scratch.split_at_mut(chunk_digits.next_multiple_of(8));
-    let (zc, rest) = rest.split_at_mut(chunk_digits);
-    let save = &mut rest[..s];
-    let (zs, zc) = (as_complex_mut(&mut zs[..chunk_digits]), as_complex_mut(zc));
+    let budget = par::effective_threads(tuning);
+    let z_stride = chunk_digits.next_multiple_of(8);
+    let s_stride = s.next_multiple_of(8);
+    let (zs_words, rest) = scratch.split_at_mut(z_stride);
+    let zs = as_complex_mut(&mut zs_words[..chunk_digits]);
     debug_assert_eq!(zs.as_ptr() as usize % ALIGN, 0, "the short spectrum not on a 64-byte boundary");
-    debug_assert_eq!(zc.as_ptr() as usize % ALIGN, 0, "a chunk's spectrum not on a 64-byte boundary");
     let (tw, rec) = super::twiddles::dyn_product_tables(mc);
     let packed = Packed::new(mc, &tw);
     let roots = exact_roots(&tw, mc);
-    forward_packed(&packed, short, zs, false, tuning);
     let n_out = limbs.len();
-    let mut top = 0;
-    let mut at = 0;
-    while at < long.len() {
-        let len = c.min(long.len() - at);
-        // This chunk's product lands on `[at, end)`, its first `s` limbs over the previous ones'
-        // top (`at > 0`); `end` passes `n_out` by at most the top limb, which is returned.
-        let (end, overlap) = (at + s + len, if at == 0 { 0 } else { s });
-        save[..overlap].copy_from_slice(&limbs[at..at + overlap]);
-        let dst = &mut limbs[at..end.min(n_out)];
-        let chunk = trim(&long[at..at + len]);
-        let next = if chunk.is_empty() {
-            dst.fill(0);
-            0
-        } else {
-            forward_packed(&packed, chunk, zc, false, tuning);
-            recombine::<false>(zc, zs, rec, &roots);
-            packed.backward(zc, tuning);
-            scale_and_accumulate::<SCALE_PLAIN>(zc, 4 * mc, dst, &mut 0.0).0
-        };
-        let carry = add_overlap(dst, &save[..overlap]);
-        if end > n_out {
-            top = next + carry;
-        } else {
-            debug_assert!(next == 0 && carry == 0, "a chunk's product past its limbs");
+    let num_chunks = long.len().div_ceil(c);
+    let w_fit = chunk_par_capacity(chunk_digits, s, digits);
+    let want_par = par::may_chunk_par(num_chunks, mc, digits / 2, w_fit, budget, tuning);
+    if !want_par {
+        forward_packed_par(&packed, short, zs, false, tuning, budget);
+        let zs: &[Complex] = zs;
+        let (zc, rest) = rest.split_at_mut(chunk_digits);
+        let save = &mut rest[..s];
+        let zc = as_complex_mut(zc);
+        debug_assert_eq!(zc.as_ptr() as usize % ALIGN, 0, "a chunk's spectrum not on a 64-byte boundary");
+        let mut top = 0;
+        let mut at = 0;
+        while at < long.len() {
+            let len = c.min(long.len() - at);
+            let (end, overlap) = (at + s + len, if at == 0 { 0 } else { s });
+            save[..overlap].copy_from_slice(&limbs[at..at + overlap]);
+            let dst = &mut limbs[at..end.min(n_out)];
+            let chunk = trim(&long[at..at + len]);
+            let next = if chunk.is_empty() {
+                dst.fill(0);
+                0
+            } else {
+                forward_packed_par(&packed, chunk, zc, false, tuning, budget);
+                recombine_par::<false>(zc, zs, rec, &roots, tuning, budget);
+                packed.backward_par(zc, tuning, budget);
+                scale_and_accumulate_par::<SCALE_PLAIN>(zc, 4 * mc, dst, &mut 0.0, tuning, budget).0
+            };
+            let carry = add_overlap(dst, &save[..overlap]);
+            if end > n_out {
+                top = next + carry;
+            } else {
+                debug_assert!(next == 0 && carry == 0, "a chunk's product past its limbs");
+            }
+            at += len;
         }
-        at += len;
+        limbs[total.min(n_out)..].fill(0);
+        return top;
     }
-    limbs[total.min(n_out)..].fill(0);
+
+    let w = budget.min(num_chunks).min(w_fit).clamp(2, MAX_WORKERS);
+    let inner_budget = (budget / w).max(1);
+    let mut band_k = [0usize; MAX_WORKERS + 1];
+    let mut band_at = [0usize; MAX_WORKERS + 1];
+    let mut max_band_chunks = 0usize;
+    for i in 0..=w {
+        band_k[i] = (num_chunks * i) / w;
+        band_at[i] = (band_k[i] * c).min(long.len());
+        if i > 0 {
+            max_band_chunks = max_band_chunks.max(band_k[i] - band_k[i - 1]);
+        }
+    }
+    let (zc_all, aux_all) = rest.split_at_mut(w * z_stride);
+    let aux_slice = &mut aux_all[..w * 2 * s_stride];
+    let (limbs_p, zc_p, aux_p) = (SendMutPtr(limbs.as_mut_ptr()), SendMutPtr(zc_all.as_mut_ptr()), SendMutPtr(aux_slice.as_mut_ptr()));
+    let inv_s = 1.0 / (4 * mc) as f64;
+    // Enter the rayon pool once for both `forward(short)` and the parallel chunk bands. When
+    // `num_chunks` leaves wave-quantization slack (`!num_chunks.is_multiple_of(w)`) and `mc >= 2048`,
+    // Wave 0 overlaps `forward(short)` on worker 0 with pre-transforming the first chunk of each
+    // longest band into its own `zc_i`, hiding `forward(short)` behind the wave imbalance. When
+    // `num_chunks` divides evenly across `w` and `mc >= 4096`, `forward(short)` parallelizes
+    // internally across the already-warm pool using a lower in-pool threshold.
+    let overlap_short = !num_chunks.is_multiple_of(w) && mc >= 2048;
+    let in_pool_grain = if par::pool_threads() > 8 { 2048 } else { 1024 };
+    let make_short_tuning = |inner: usize| {
+        let mut t = *tuning;
+        if inner >= 2 && tuning.par_fft_from.is_some() && mc >= 4096 {
+            t.par_fft_from = Some(4096);
+            t.par_fft_grain = in_pool_grain.min(tuning.par_fft_grain);
+        }
+        t
+    };
+    let mut top = par::enter(true, || {
+        if overlap_short {
+            let mut long_bands = [0usize; MAX_WORKERS];
+            let mut n_long = 0usize;
+            for b_idx in 0..w {
+                if band_k[b_idx + 1] - band_k[b_idx] == max_band_chunks {
+                    long_bands[n_long] = b_idx;
+                    n_long += 1;
+                }
+            }
+            debug_assert!(n_long > 0 && n_long < w);
+            let tasks = 1 + n_long;
+            let short_inner = (budget / tasks).max(1);
+            let short_tuning = make_short_tuning(short_inner);
+            let zs_p = SendMutPtr(zs.as_mut_ptr());
+            par::for_each_range(tasks, tasks, |_, lo, hi| {
+                for t_idx in lo..hi {
+                    if t_idx == 0 {
+                        // SAFETY: task 0 is the sole writer of `zs[..mc]` during Wave 0.
+                        let zs_mut = unsafe { core::slice::from_raw_parts_mut(zs_p.get(), mc) };
+                        forward_packed_par(&packed, short, zs_mut, false, &short_tuning, short_inner);
+                    } else {
+                        let b_idx = long_bands[t_idx - 1];
+                        let at = band_k[b_idx] * c;
+                        let len = c.min(long.len() - at);
+                        let chunk = trim(&long[at..at + len]);
+                        if !chunk.is_empty() {
+                            // SAFETY: each `b_idx` is distinct across `t_idx in 1..=n_long`, owning `zc_i`.
+                            let zc_i = unsafe {
+                                as_complex_mut(core::slice::from_raw_parts_mut(zc_p.get().add(b_idx * z_stride), chunk_digits))
+                            };
+                            forward_packed_par(&packed, chunk, zc_i, false, &short_tuning, short_inner);
+                        }
+                    }
+                }
+            });
+        } else {
+            let short_tuning = make_short_tuning(budget);
+            forward_packed_par(&packed, short, zs, false, &short_tuning, budget);
+        }
+        let zs: &[Complex] = zs;
+        let transform_chunk = |chunk: &[u64], zc_i: &mut [Complex], pretransformed: bool| {
+            if !pretransformed {
+                forward_packed_par(&packed, chunk, zc_i, false, tuning, inner_budget);
+            }
+            recombine_par::<false>(zc_i, zs, rec, &roots, tuning, inner_budget);
+            packed.backward_par(zc_i, tuning, inner_budget);
+        };
+        par::reduce_range(
+            w,
+            w,
+            |lo, hi| {
+                let mut band_top = 0u64;
+                for b_idx in lo..hi {
+                    // SAFETY: each `b_idx in 0..w` owns disjoint `zc_i`, `save_i`, `tail_i`, and `limbs_i`.
+                    let (zc_i, save_i, tail_i) = unsafe {
+                        let zc_w = core::slice::from_raw_parts_mut(zc_p.get().add(b_idx * z_stride), chunk_digits);
+                        let save_w = core::slice::from_raw_parts_mut(aux_p.get().add(2 * b_idx * s_stride), s);
+                        let tail_w = core::slice::from_raw_parts_mut(aux_p.get().add((2 * b_idx + 1) * s_stride), s);
+                        (as_complex_mut(zc_w), save_w, tail_w)
+                    };
+                    debug_assert_eq!(zc_i.as_ptr() as usize % ALIGN, 0, "a worker chunk's spectrum not on a 64-byte boundary");
+                    let (k_start, k_end) = (band_k[b_idx], band_k[b_idx + 1]);
+                    let pretransformed_first = overlap_short && (k_end - k_start == max_band_chunks);
+                    let base_at = band_at[b_idx];
+                    if b_idx + 1 < w {
+                        let band_len = band_at[b_idx + 1] - base_at;
+                        // SAFETY: `[base_at..band_at[b_idx + 1])` is disjoint across bands `0..w`.
+                        let limbs_i = unsafe { core::slice::from_raw_parts_mut(limbs_p.get().add(base_at), band_len) };
+                        for k in k_start..k_end {
+                            let at = k * c;
+                            let local_at = at - base_at;
+                            let len = c.min(long.len() - at);
+                            let overlap = if k == k_start { 0 } else { s };
+                            let local_end = local_at + s + len;
+                            let chunk = trim(&long[at..at + len]);
+                            let pre = pretransformed_first && k == k_start;
+                            if local_end <= band_len {
+                                save_i[..overlap].copy_from_slice(&limbs_i[local_at..local_at + overlap]);
+                                let dst = &mut limbs_i[local_at..local_end];
+                                let next = if chunk.is_empty() {
+                                    dst.fill(0);
+                                    0
+                                } else {
+                                    transform_chunk(chunk, zc_i, pre);
+                                    scale_and_accumulate_par::<SCALE_PLAIN>(zc_i, 4 * mc, dst, &mut 0.0, tuning, inner_budget).0
+                                };
+                                let carry = add_overlap(dst, &save_i[..overlap]);
+                                debug_assert!(next == 0 && carry == 0, "a band chunk's product past its limbs");
+                            } else {
+                                save_split(limbs_i, tail_i, local_at, overlap, save_i);
+                                let dst_lo = &mut limbs_i[local_at.min(band_len)..band_len];
+                                let dst_hi = &mut tail_i[local_at.saturating_sub(band_len)..local_end - band_len];
+                                if chunk.is_empty() {
+                                    dst_lo.fill(0);
+                                    dst_hi.fill(0);
+                                } else {
+                                    transform_chunk(chunk, zc_i, pre);
+                                    let coefs = zc_i.as_ptr() as *const f64;
+                                    let mut carry = 0i64;
+                                    let mut dummy = 0.0;
+                                    scale_limbs_arch::<SCALE_PLAIN>(coefs, inv_s, dst_lo, &mut carry, &mut dummy);
+                                    // SAFETY: `dst_lo.len() + dst_hi.len() == s + len <= mc / 2`, so `coefs + 4 * dst_lo.len()` is in bounds.
+                                    scale_limbs_arch::<SCALE_PLAIN>(
+                                        unsafe { coefs.add(4 * dst_lo.len()) },
+                                        inv_s,
+                                        dst_hi,
+                                        &mut carry,
+                                        &mut dummy,
+                                    );
+                                    debug_assert_eq!(carry, 0, "band straddling chunk carry overflow: {carry}");
+                                }
+                                let carry = add_overlap_split(dst_lo, dst_hi, &save_i[..overlap]);
+                                debug_assert_eq!(carry, 0, "band straddling chunk overlap carry: {carry}");
+                            }
+                        }
+                    } else {
+                        // Final band `w - 1`: owns `[base_at..n_out]` and computes `top`.
+                        // SAFETY: `[base_at..n_out)` is disjoint from all earlier bands `[0..base_at)`.
+                        let limbs_last = unsafe { core::slice::from_raw_parts_mut(limbs_p.get().add(base_at), n_out - base_at) };
+                        let last_len = limbs_last.len();
+                        for k in k_start..k_end {
+                            let at = k * c;
+                            let local_at = at - base_at;
+                            let len = c.min(long.len() - at);
+                            let (local_end, overlap) = (local_at + s + len, if k == k_start { 0 } else { s });
+                            save_i[..overlap].copy_from_slice(&limbs_last[local_at..local_at + overlap]);
+                            let dst = &mut limbs_last[local_at..local_end.min(last_len)];
+                            let chunk = trim(&long[at..at + len]);
+                            let next = if chunk.is_empty() {
+                                dst.fill(0);
+                                0
+                            } else {
+                                transform_chunk(chunk, zc_i, pretransformed_first && k == k_start);
+                                scale_and_accumulate_par::<SCALE_PLAIN>(zc_i, 4 * mc, dst, &mut 0.0, tuning, inner_budget).0
+                            };
+                            let carry = add_overlap(dst, &save_i[..overlap]);
+                            if local_end > last_len {
+                                band_top = next + carry;
+                            } else {
+                                debug_assert!(next == 0 && carry == 0, "final band chunk's product past its limbs");
+                            }
+                        }
+                        limbs_last[(total - base_at).min(last_len)..].fill(0);
+                    }
+                }
+                band_top
+            },
+            |_, r| r,
+        )
+    });
+    // Serial seam stitch across the `w - 1` band boundaries.
+    for i in 0..w - 1 {
+        let tail_i = &aux_slice[(2 * i + 1) * s_stride..(2 * i + 1) * s_stride + s];
+        top += add_overlap(&mut limbs[band_at[i + 1]..], tail_i);
+    }
     top
 }
 
@@ -1059,6 +2099,18 @@ impl<'a, T: FftTwiddles> Packed<'a, T> {
             Some(tables) => transform_with_tables::<FftBackward>(z, tables, tuning, false),
         }
     }
+
+    // Parallel-capable backward transform under thread `budget`.
+    #[inline(always)]
+    pub(crate) fn backward_par(&self, z: &mut [Complex], tuning: &Tuning, budget: usize) {
+        if budget <= 1 {
+            return self.backward(z, tuning);
+        }
+        match &self.tables {
+            None => core_2_par::<FftBackward>(z, self.tw.top_rad2(), self.tw.core_even(), tuning, false, budget),
+            Some(tables) => transform_with_tables_par::<FftBackward>(z, tables, tuning, false, budget),
+        }
+    }
 }
 
 // The forward half of a product, for one trimmed nonempty operand `x`: its balanced digits in `z`
@@ -1079,6 +2131,32 @@ pub(crate) fn forward_packed<T: FftTwiddles>(p: &Packed<'_, T>, x: &[u64], z: &m
     }
 }
 
+// Parallel-capable `forward_packed` under thread `budget`.
+#[inline(always)]
+pub(crate) fn forward_packed_par<T: FftTwiddles>(
+    p: &Packed<'_, T>,
+    x: &[u64],
+    z: &mut [Complex],
+    decomposed: bool,
+    tuning: &Tuning,
+    budget: usize,
+) {
+    if budget <= 1 {
+        return forward_packed(p, x, z, decomposed, tuning);
+    }
+    let zp = 2 * x.len() <= p.cutoff;
+    let fill = if zp { p.cutoff } else { z.len() };
+    if decomposed {
+        zero_complex_par(&mut z[2 * x.len()..fill], tuning, budget);
+    } else {
+        decompose_packed_par::<false>(x, z, fill, tuning, budget);
+    }
+    match &p.tables {
+        None => core_2_par::<FftForward>(z, p.tw.top_rad2(), p.tw.core_even(), tuning, zp, budget),
+        Some(tables) => transform_with_tables_par::<FftForward>(z, tables, tuning, zp, budget),
+    }
+}
+
 // The transforms, recombination, scale and optional probabilistic verification of a product.
 #[allow(clippy::too_many_arguments)]
 fn product_transform<const ERR: bool>(
@@ -1092,56 +2170,47 @@ fn product_transform<const ERR: bool>(
     tuning: &Tuning,
 ) -> Result<(u64, f64), FftError> {
     let m = za.len();
-    let tables = (!m.is_power_of_two()).then(|| StageTables::of(m, tw));
-    let cutoff = tables.as_ref().map_or_else(|| pow2_zp_cutoff(m), StageTables::zp_cutoff);
-    let fill = |zp: bool| if zp { cutoff } else { m };
-    let forward = |z: &mut [Complex], zp: bool| match &tables {
-        None => super::transform::core_2::<FftForward>(z, tw.top_rad2(), tw.core_even(), tuning, zp),
-        Some(tables) => transform_with_tables::<FftForward>(z, tables, tuning, zp),
-    };
-    let zp_a = 2 * a.len() <= cutoff;
+    let budget = par::effective_threads(tuning);
+    let packed = Packed::new(m, tw);
     let decomposed = !matches!(check, CheckPlan::None);
-    if decomposed {
-        za[2 * a.len()..fill(zp_a)].fill(Complex::ZERO);
-        if let Some(b) = b {
-            zb_buf[2 * b.len()..fill(2 * b.len() <= cutoff)].fill(Complex::ZERO);
-        }
-    } else {
-        decompose_packed::<false>(a, za, fill(zp_a));
-    }
-    forward(za, zp_a);
     let roots = exact_roots(tw, m);
     match b {
         Some(b) => {
-            let zp_b = 2 * b.len() <= cutoff;
-            if !decomposed {
-                decompose_packed::<false>(b, zb_buf, fill(zp_b));
+            if par::may_pair(m, budget, tuning) {
+                let (ta, tb) = (budget / 2, budget - budget / 2);
+                par::join(
+                    true,
+                    || forward_packed_par(&packed, a, za, decomposed, tuning, ta),
+                    || forward_packed_par(&packed, b, zb_buf, decomposed, tuning, tb),
+                );
+            } else {
+                forward_packed_par(&packed, a, za, decomposed, tuning, budget);
+                forward_packed_par(&packed, b, zb_buf, decomposed, tuning, budget);
             }
-            forward(zb_buf, zp_b);
-            recombine::<false>(za, zb_buf, rec_tw, &roots);
+            recombine_par::<false>(za, zb_buf, rec_tw, &roots, tuning, budget);
         }
-        None => recombine::<true>(za, &[], rec_tw, &roots),
+        None => {
+            forward_packed_par(&packed, a, za, decomposed, tuning, budget);
+            recombine_par::<true>(za, &[], rec_tw, &roots, tuning, budget);
+        }
     }
-    match &tables {
-        None => super::transform::core_2::<FftBackward>(za, tw.top_rad2(), tw.core_even(), tuning, false),
-        Some(tables) => transform_with_tables::<FftBackward>(za, tables, tuning, false),
-    }
+    packed.backward_par(za, tuning, budget);
     let scale = 4 * m;
     if ERR {
         return Ok(scale_and_round_accumulate(za, scale, limbs, guaranteed));
     }
     match check {
         CheckPlan::None => {
-            let (top, _) = scale_and_accumulate::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0);
+            let (top, _) = scale_and_accumulate_par::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0, tuning, budget);
             Ok((top, 0.0))
         }
         CheckPlan::Formal(bound) if bound < 0.5 => {
-            let (top, _) = scale_and_accumulate::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0);
+            let (top, _) = scale_and_accumulate_par::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0, tuning, budget);
             Ok((top, 0.0))
         }
         CheckPlan::Formal(bound) => {
             let mut dist = 0.0;
-            let (top, top_carry) = scale_and_accumulate::<SCALE_DIST>(za, scale, limbs, &mut dist);
+            let (top, top_carry) = scale_and_accumulate_par::<SCALE_DIST>(za, scale, limbs, &mut dist, tuning, budget);
             if bound + dist < 1.0 {
                 return Ok((top, 0.0));
             }
@@ -1153,7 +2222,7 @@ fn product_transform<const ERR: bool>(
             }
             #[cfg(all(test, feature = "std"))]
             let top = apply_fault(limbs, top);
-            if verify_product(a, b, limbs, top, orig_lens, verification, custom_rng) {
+            if verify_product(a, b, limbs, top, orig_lens, verification, custom_rng, tuning) {
                 Ok((top, 0.0))
             } else {
                 Err(FftError::VerificationFailed { len_a: orig_lens.0, len_b: orig_lens.1 })
@@ -1161,14 +2230,14 @@ fn product_transform<const ERR: bool>(
         }
         CheckPlan::Probabilistic => {
             let mut max_raw = 0.0;
-            let (top, top_carry) = scale_and_accumulate::<SCALE_GUARD>(za, scale, limbs, &mut max_raw);
+            let (top, top_carry) = scale_and_accumulate_par::<SCALE_GUARD>(za, scale, limbs, &mut max_raw, tuning, budget);
             let scaled_max = max_raw * (1.0 / scale as f64);
             if !scaled_max.is_finite() || scaled_max >= MAX_SAFE_COEF || top_carry != 0 {
                 return Err(FftError::VerificationFailed { len_a: orig_lens.0, len_b: orig_lens.1 });
             }
             #[cfg(all(test, feature = "std"))]
             let top = apply_fault(limbs, top);
-            if verify_product(a, b, limbs, top, orig_lens, verification, custom_rng) {
+            if verify_product(a, b, limbs, top, orig_lens, verification, custom_rng, tuning) {
                 Ok((top, 0.0))
             } else {
                 Err(FftError::VerificationFailed { len_a: orig_lens.0, len_b: orig_lens.1 })

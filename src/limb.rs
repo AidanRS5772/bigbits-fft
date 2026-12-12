@@ -33,9 +33,10 @@ use super::bound::{
     error_k, error_k_mu, find_product_plan_for, norm_product, norm_within, CHECKED_NORM_LIMIT, EXACT_NORM_LIMIT,
     LIMB_CHECKED_S, LIMB_EXACT_S, LIMB_K_ACC, LIMB_MU_EVEN, LIMB_MU_ODD,
 };
+use super::par;
 use super::product::{
-    decompose_packed, digit_len, forward_packed, recombine, recombine_acc, recombine_shift, scale_and_carry,
-    scaled_value, trim, Packed,
+    decompose_packed_par, digit_len, forward_packed_par, recombine_acc_par, recombine_par, recombine_shift_par,
+    scale_and_carry_par, scaled_value, trim, Packed,
 };
 use super::simd::{align_slice, as_complex_mut, Complex, ALIGN, ALIGN_WORDS};
 use super::spectrum::RunTwists;
@@ -486,13 +487,26 @@ impl<'t> SpectrumPlan<'t> {
         if x.is_empty() {
             return s;
         }
-        // A plan that guarantees its terms bounds them by their lengths, as `Product` does; one that
-        // checks them needs the operands' exact digit norms, summed as they are decomposed.
-        let norm = if self.guaranteed { length_norm(x.len()) } else { decompose_packed::<true>(x, s.points, 0) };
+        let budget = par::effective_threads(&self.tuning);
+        let m = s.points.len();
         s.cached = self.fetch();
+        let want_enter = budget >= 2
+            && (par::fft_workers(m, budget, &self.tuning) >= 2
+                || par::linear_workers(2 * x.len(), budget, &self.tuning) >= 2);
         let points = &mut *s.points;
-        on_tables!(self, s.cached, |tw, _rec| {
-            forward_packed(&Packed::new(points.len(), tw), x, points, !self.guaranteed, &self.tuning)
+        let cached = s.cached;
+        let norm = par::enter(want_enter, || {
+            // A plan that guarantees its terms bounds them by their lengths, as `Product` does; one
+            // that checks them needs the operands' exact digit norms, summed as they are decomposed.
+            let norm = if self.guaranteed {
+                length_norm(x.len())
+            } else {
+                decompose_packed_par::<true>(x, points, 0, &self.tuning, budget)
+            };
+            on_tables!(self, cached, |tw, _rec| {
+                forward_packed_par(&Packed::new(points.len(), tw), x, points, !self.guaranteed, &self.tuning, budget)
+            });
+            norm
         });
         s.deg = 1;
         s.reach = digit_len(x);
@@ -586,38 +600,41 @@ impl<'t> SpectrumPlan<'t> {
         assert!(s.plan.same(self), "a limb spectrum inverted by another plan than its own");
         assert!(end <= self.len, "coefficients {from} to {end} are past the plan's {}", self.len);
         self.check_band(&s, from);
-        let Some((points, check, bound, unproven)) = self.backward(s, len)? else {
-            for limbs in [lo, mid, hi] {
-                limbs.fill(0);
+        let budget = par::effective_threads(&self.tuning);
+        par::enter(self.want_enter_invert(len, budget), || {
+            let Some((points, check, bound, unproven)) = self.backward(s, len, budget)? else {
+                for limbs in [lo, mid, hi] {
+                    limbs.fill(0);
+                }
+                return Ok(());
+            };
+            let scale = 4 * points.len();
+            let band = &points[2 * from..];
+            let below = len - 1;
+            let mut dist = 0.0;
+            // The band's limbs below its top, carried, then the top entry from the carry and the band's
+            // last limb and the one past it (where the transform has it), exactly in `i128`.
+            let carry = if check {
+                scale_and_carry_par::<true>(band, scale, &mut lo[..below], &mut dist, &self.tuning, budget)
+            } else {
+                scale_and_carry_par::<false>(band, scale, &mut lo[..below], &mut dist, &self.tuning, budget)
+            };
+            let limbs = band.len() / 2;
+            let value = |idx: usize, dist: &mut f64| match (idx < limbs, check) {
+                (false, _) => 0,
+                (true, true) => scaled_value::<true>(band, idx, scale, dist),
+                (true, false) => scaled_value::<false>(band, idx, scale, dist),
+            };
+            let low = carry as i128 + value(below, &mut dist);
+            let rest = (low >> 64) + value(below + 1, &mut dist);
+            if check && bound + dist >= 1.0 {
+                return Err(unproven);
             }
-            return Ok(());
-        };
-        let scale = 4 * points.len();
-        let band = &points[2 * from..];
-        let below = len - 1;
-        let mut dist = 0.0;
-        // The band's limbs below its top, carried, then the top entry from the carry and the band's
-        // last limb and the one past it (where the transform has it), exactly in `i128`.
-        let carry = if check {
-            scale_and_carry::<true>(band, scale, &mut lo[..below], &mut dist)
-        } else {
-            scale_and_carry::<false>(band, scale, &mut lo[..below], &mut dist)
-        };
-        let limbs = band.len() / 2;
-        let value = |idx: usize, dist: &mut f64| match (idx < limbs, check) {
-            (false, _) => 0,
-            (true, true) => scaled_value::<true>(band, idx, scale, dist),
-            (true, false) => scaled_value::<false>(band, idx, scale, dist),
-        };
-        let low = carry as i128 + value(below, &mut dist);
-        let rest = (low >> 64) + value(below + 1, &mut dist);
-        if check && bound + dist >= 1.0 {
-            return Err(unproven);
-        }
-        mid[..below].fill(0);
-        hi[..below].fill(0);
-        (lo[below], mid[below], hi[below]) = (low as u64, rest as u64, (rest >> 64) as u64);
-        Ok(())
+            mid[..below].fill(0);
+            hi[..below].fill(0);
+            (lo[below], mid[below], hi[below]) = (low as u64, rest as u64, (rest >> 64) as u64);
+            Ok(())
+        })
     }
 
     /// The limbs of `s` from `from` on, carried: `out` holds the band's value modulo `B^len`
@@ -652,19 +669,22 @@ impl<'t> SpectrumPlan<'t> {
             assert!(end <= self.len + 1, "limbs {from} to {end} are past the plan's {} and its carry limb", self.len);
         }
         self.check_band(&s, from);
-        let Some((points, check, bound, unproven)) = self.backward(s, len)? else {
-            out.fill(0);
-            return Ok(0);
-        };
-        let scale = 4 * points.len();
-        let band = &points[2 * from..];
-        let mut dist = 0.0;
-        if !check {
-            Ok(scale_and_carry::<false>(band, scale, out, &mut dist))
-        } else {
-            let carry = scale_and_carry::<true>(band, scale, out, &mut dist);
-            if bound + dist < 1.0 { Ok(carry) } else { Err(unproven) }
-        }
+        let budget = par::effective_threads(&self.tuning);
+        par::enter(self.want_enter_invert(len, budget), || {
+            let Some((points, check, bound, unproven)) = self.backward(s, len, budget)? else {
+                out.fill(0);
+                return Ok(0);
+            };
+            let scale = 4 * points.len();
+            let band = &points[2 * from..];
+            let mut dist = 0.0;
+            if !check {
+                Ok(scale_and_carry_par::<false>(band, scale, out, &mut dist, &self.tuning, budget))
+            } else {
+                let carry = scale_and_carry_par::<true>(band, scale, out, &mut dist, &self.tuning, budget);
+                if bound + dist < 1.0 { Ok(carry) } else { Err(unproven) }
+            }
+        })
     }
 
     // The asserts every inversion makes after its plan and range checks (`bigbits-ntt`'s): on a
@@ -682,12 +702,19 @@ impl<'t> SpectrumPlan<'t> {
         assert!(s.deg != 1, "a bare forward transform is not inverted: multiply it first (`mul_assign`, `square` or `mul_add`)");
     }
 
+    #[inline(always)]
+    fn want_enter_invert(&self, len: usize, budget: usize) -> bool {
+        budget >= 2
+            && (par::fft_workers(self.digits / 2, budget, &self.tuning) >= 2
+                || par::linear_workers(3 * len, budget, &self.tuning) >= 2)
+    }
+
     // `s` brought back for a band of `len` limbs: `None` for nothing to invert (zero, or no limbs);
     // else its points after the backward transform, whether their rounding must be checked against
     // the bound `B`, and the error to return if it fails. A spectrum its bound refuses is
     // `Unproven` before any transform.
     #[allow(clippy::type_complexity)]
-    fn backward<'s>(&self, s: Spectrum<'s>, len: usize) -> Result<Option<(&'s mut [Complex], bool, f64, FftError)>, FftError> {
+    fn backward<'s>(&self, s: Spectrum<'s>, len: usize, budget: usize) -> Result<Option<(&'s mut [Complex], bool, f64, FftError)>, FftError> {
         if s.deg == 0 || len == 0 {
             return Ok(None);
         }
@@ -706,7 +733,9 @@ impl<'t> SpectrumPlan<'t> {
                 points[at] = Complex::new(points[at].re + delta.re, points[at].im + delta.im);
             }
         }
-        on_tables!(self, plan_tables(self, cached), |tw, _rec| Packed::new(m, tw).backward(points, &self.tuning));
+        on_tables!(self, plan_tables(self, cached), |tw, _rec| {
+            Packed::new(m, tw).backward_par(points, &self.tuning, budget)
+        });
         Ok(Some((points, check, bound, unproven)))
     }
 
@@ -915,13 +944,14 @@ impl Spectrum<'_> {
         }
         self.cached = plan_tables(self.plan, self.cached.or(x.cached).or(y.cached));
         let (plan, acc) = (self.plan, &mut *self.points);
+        let budget = par::effective_threads(&plan.tuning);
         on_tables!(plan, self.cached, |tw, rec| {
             let roots = exact_roots(tw, acc.len());
             match (sqr, fresh) {
-                (true, true) => recombine_acc::<true, true>(acc, x.points, &[], rec, &roots),
-                (true, false) => recombine_acc::<true, false>(acc, x.points, &[], rec, &roots),
-                (false, true) => recombine_acc::<false, true>(acc, x.points, y.points, rec, &roots),
-                (false, false) => recombine_acc::<false, false>(acc, x.points, y.points, rec, &roots),
+                (true, true) => recombine_acc_par::<true, true>(acc, x.points, &[], rec, &roots, &plan.tuning, budget),
+                (true, false) => recombine_acc_par::<true, false>(acc, x.points, &[], rec, &roots, &plan.tuning, budget),
+                (false, true) => recombine_acc_par::<false, true>(acc, x.points, y.points, rec, &roots, &plan.tuning, budget),
+                (false, false) => recombine_acc_par::<false, false>(acc, x.points, y.points, rec, &roots, &plan.tuning, budget),
             }
         });
     }
@@ -1022,15 +1052,22 @@ impl Spectrum<'_> {
         (s, s1): (f64, f64),
     ) {
         let plan = self.plan;
+        let budget = par::effective_threads(&plan.tuning);
         let (acc, zb) = (&mut *self.points, if sqr { &[][..] } else { &*y.points });
         on_tables!(plan, self.cached, |tw, rec| {
             let roots = exact_roots(tw, acc.len());
             macro_rules! by_mode {
                 ($sqr:literal, $fresh:literal, $odd:literal) => {
                     match mode {
-                        0 => recombine_shift::<$sqr, $fresh, $odd, false, false>(acc, x.points, zb, rec, &roots, twists, (s, s1)),
-                        1 => recombine_shift::<$sqr, $fresh, $odd, true, false>(acc, x.points, zb, rec, &roots, twists, (s, s1)),
-                        _ => recombine_shift::<$sqr, $fresh, $odd, false, true>(acc, x.points, zb, rec, &roots, twists, (s, s1)),
+                        0 => recombine_shift_par::<$sqr, $fresh, $odd, false, false>(
+                            acc, x.points, zb, rec, &roots, twists, (s, s1), &plan.tuning, budget,
+                        ),
+                        1 => recombine_shift_par::<$sqr, $fresh, $odd, true, false>(
+                            acc, x.points, zb, rec, &roots, twists, (s, s1), &plan.tuning, budget,
+                        ),
+                        _ => recombine_shift_par::<$sqr, $fresh, $odd, false, true>(
+                            acc, x.points, zb, rec, &roots, twists, (s, s1), &plan.tuning, budget,
+                        ),
                     }
                 };
             }
@@ -1081,8 +1118,9 @@ impl Spectrum<'_> {
             return;
         }
         let (plan, points) = (self.plan, &mut *self.points);
+        let budget = par::effective_threads(&plan.tuning);
         on_tables!(plan, self.cached, |tw, rec| {
-            recombine::<false>(points, y.points, rec, &exact_roots(tw, points.len()))
+            recombine_par::<false>(points, y.points, rec, &exact_roots(tw, points.len()), &plan.tuning, budget)
         });
     }
 
@@ -1102,8 +1140,9 @@ impl Spectrum<'_> {
             return;
         }
         let (plan, points) = (self.plan, &mut *self.points);
+        let budget = par::effective_threads(&plan.tuning);
         on_tables!(plan, self.cached, |tw, rec| {
-            recombine::<true>(points, &[], rec, &exact_roots(tw, points.len()))
+            recombine_par::<true>(points, &[], rec, &exact_roots(tw, points.len()), &plan.tuning, budget)
         });
     }
 
@@ -2486,7 +2525,7 @@ mod tests {
     // What a spectrum would invert to, before rounding: its digit coefficients after the backward
     // transform and the `1 / 4m` scale (`invert`'s own, without rounding them), from digit `lo` to `hi`.
     fn raw_digits(plan: &SpectrumPlan<'_>, s: Spectrum<'_>, lo: usize, hi: usize) -> Vec<f64> {
-        let (points, ..) = plan.backward(s, 1).unwrap().unwrap();
+        let (points, ..) = plan.backward(s, 1, par::effective_threads(&plan.tuning)).unwrap().unwrap();
         let scale = 4.0 * points.len() as f64;
         (lo..hi).map(|d| if d % 2 == 0 { points[d / 2].re } else { points[d / 2].im } / scale).collect()
     }

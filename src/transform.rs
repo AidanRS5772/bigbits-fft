@@ -6,6 +6,7 @@
 //! transpose (DIT on the conjugate roots). Backward after forward is `n * x` in natural order with
 //! no bit-reversal pass and no inverse table.
 
+use super::par::{self, SendMutPtr, SendPtr, PAR_SLAB_ALIGN};
 use super::simd::{ahead, by_arch, cadd, cmul, cmul_conj, cmul_pos_i, csub, Complex, Lanes, MAX_LANES};
 use super::size::{size_parts, FFT_ODD_PARTS};
 use super::twiddles::{stages, FftDir, FftTwiddles, MAX_STAGES};
@@ -70,30 +71,42 @@ pub(crate) const fn pow2_zp_cutoff(n: usize) -> usize {
 /// stages' order (`fft_natural_order` puts it in frequency order); backward (`FftBackward`) takes
 /// stages' order and returns the scaled inverse (`1/n`).
 pub fn fft<D: FftDir>(buf: &mut [Complex], tw: &impl FftTwiddles, tuning: &Tuning) {
-    transform::<D>(buf, tw, tuning);
-    if D::INV {
-        scale_complex_slice(buf);
+    let budget = par::effective_threads(tuning);
+    if !D::INV {
+        transform_par::<D>(buf, tw, tuning, budget);
+        return;
     }
+    let n = buf.len();
+    let want_enter = budget >= 2
+        && (par::fft_workers(n, budget, tuning) >= 2 || par::linear_workers(n, budget, tuning) >= 2);
+    par::enter(want_enter, || {
+        transform_par::<D>(buf, tw, tuning, budget);
+        scale_complex_slice_par(buf, tuning, budget);
+    });
 }
 
 /// Unscaled in-place DIF/DIT transform network used directly by convolutions and spectra.
 #[doc(hidden)]
 pub fn transform<D: FftDir>(buf: &mut [Complex], tw: &impl FftTwiddles, tuning: &Tuning) {
+    let budget = par::effective_threads(tuning);
+    transform_par::<D>(buf, tw, tuning, budget);
+}
+
+pub(crate) fn transform_par<D: FftDir>(buf: &mut [Complex], tw: &impl FftTwiddles, tuning: &Tuning, budget: usize) {
     let n = buf.len();
     if n < 2 {
         return;
     }
     if n.is_power_of_two() {
-        return core_2::<D>(buf, tw.top_rad2(), tw.core_even(), tuning, false);
+        return core_2_par::<D>(buf, tw.top_rad2(), tw.core_even(), tuning, false, budget);
     }
-    transform_with_tables::<D>(buf, &StageTables::of(n, tw), tuning, false);
+    transform_with_tables_par::<D>(buf, &StageTables::of(n, tw), tuning, false, budget);
 }
 
 #[inline(always)]
-unsafe fn scale_slice_on<V: Lanes>(buf: &mut [Complex]) {
+unsafe fn scale_slice_inv_on<V: Lanes>(buf: &mut [Complex], inv_s: f64) {
     let ptr = buf.as_mut_ptr() as *mut f64;
     let len = buf.len() * 2;
-    let inv_s = 1.0 / buf.len() as f64;
     let inv = V::splat(inv_s);
     let step = 2 * V::N;
     let whole2 = len - len % step;
@@ -113,7 +126,19 @@ unsafe fn scale_slice_on<V: Lanes>(buf: &mut [Complex]) {
     }
 }
 
-by_arch!(fn scale_complex_slice<>(buf: &mut [Complex]) => scale_slice_on);
+by_arch!(fn scale_complex_slice_inv<>(buf: &mut [Complex], inv_s: f64) => scale_slice_inv_on);
+
+fn scale_complex_slice_par(buf: &mut [Complex], t: &Tuning, budget: usize) {
+    let n = buf.len();
+    if n == 0 {
+        return;
+    }
+    let inv_s = 1.0 / n as f64;
+    let workers = par::linear_workers(n, budget, t);
+    par::for_each_slab_mut(buf, PAR_SLAB_ALIGN, workers, |_, slice| {
+        scale_complex_slice_inv(slice, inv_s);
+    });
+}
 
 // --- Frequency mapping and in-place reordering (`fft_natural_order`, `FftSpectrum`) ---
 
@@ -427,16 +452,58 @@ fn dit2<V: Lanes>(x: (V, V), y: (V, V), w: (V, V)) -> ((V, V), (V, V)) {
     (cadd(x, b), csub(x, b))
 }
 
-// Top radix-2 layer of half-size `h` for an odd-log2 core (`ZP`: `x[h..2h] == 0`).
+// Out-of-place (or in-place) radix-2 pair pass over `len` points (`len >= V::N`, a multiple of `V::N`,
+// and of 4 on AVX2). Bit-identical to `single_layer` on the same inputs and twiddles.
 #[inline(always)]
-unsafe fn single_layer<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, h: usize, tw: *const Complex) {
-    debug_assert!(h >= V::N && h.is_multiple_of(V::N) && (!ZP || !D::INV));
-    if V::single_layer_fast::<ZP>(x, h, tw, D::INV) {
+unsafe fn pair_run<V: Lanes, D: FftDir, const ZP: bool>(
+    src: [*const Complex; 2],
+    dst: [*mut Complex; 2],
+    tw: *const Complex,
+    len: usize,
+) {
+    debug_assert!(len >= V::N && len.is_multiple_of(V::N) && (!ZP || !D::INV));
+    if V::pair_fast::<ZP>(src, dst, tw, len, D::INV) {
+        return;
+    }
+    let mut j = 0;
+    while j < len {
+        let a = V::load_complex(src[0].add(j));
+        let w = V::load_complex(tw.add(j));
+        if ZP {
+            let v = cmul(a, w);
+            V::store_complex(dst[0].add(j), a.0, a.1);
+            V::store_complex(dst[1].add(j), v.0, v.1);
+        } else {
+            let b = V::load_complex(src[1].add(j));
+            let (u, v) = if D::INV { dit2(a, b, w) } else { dif2(a, b, w) };
+            V::store_complex(dst[0].add(j), u.0, u.1);
+            V::store_complex(dst[1].add(j), v.0, v.1);
+        }
+        j += V::N;
+    }
+}
+
+// Top radix-2 layer of half-size `h` for an odd-log2 core (`ZP`: `x[h..2h] == 0`), over `range`.
+#[inline(always)]
+unsafe fn single_layer<V: Lanes, D: FftDir, const ZP: bool>(
+    x: *mut Complex,
+    h: usize,
+    tw: *const Complex,
+    (from, to): (usize, usize),
+) {
+    debug_assert!(
+        h >= V::N && h.is_multiple_of(V::N) && from <= to && to <= h && from.is_multiple_of(V::N) && to.is_multiple_of(V::N)
+            && (!ZP || !D::INV)
+    );
+    if from == to {
+        return;
+    }
+    if V::single_layer_fast::<ZP>(x, h, tw, (from, to), D::INV) {
         return;
     }
     let (a_ptr, b_ptr) = (x, x.add(h));
-    let mut j = 0;
-    while j < h {
+    let mut j = from;
+    while j < to {
         let a = V::load_complex(a_ptr.add(j));
         let w = V::load_complex(tw.add(j));
         if ZP {
@@ -546,6 +613,33 @@ unsafe fn pass_4<V: Lanes, D: FftDir, const ZP: bool>(x: *mut Complex, q: usize,
     quad_run::<V, D, ZP>(p.map(|p| p as *const Complex), p, quad_tw(core_even, q), q);
 }
 
+// `pass_4` restricted to columns `from..to` (endpoints multiples of `V::N`, and of 4 on AVX2),
+// reading from `src` (may alias `dst`) and writing to `dst`.
+#[inline(always)]
+unsafe fn pass_4_range_io<V: Lanes, D: FftDir, const ZP: bool>(
+    src: *const Complex,
+    dst: *mut Complex,
+    q: usize,
+    core_even: *const Complex,
+    (from, to): (usize, usize),
+) {
+    debug_assert!(
+        q >= V::N && q.is_multiple_of(V::N) && from <= to && to <= q && from.is_multiple_of(V::N) && to.is_multiple_of(V::N)
+            && (!ZP || !D::INV)
+    );
+    if from == to {
+        return;
+    }
+    let s = if ZP {
+        [src.add(from), src.add(q + from), src.add(from), src.add(from)]
+    } else {
+        [src.add(from), src.add(q + from), src.add(2 * q + from), src.add(3 * q + from)]
+    };
+    let d = [dst.add(from), dst.add(q + from), dst.add(2 * q + from), dst.add(3 * q + from)];
+    let tw = quad_tw(core_even, q).map(|w| w.add(from));
+    quad_run::<V, D, ZP>(s, d, tw, to - from);
+}
+
 // Columns per chunk of `pass_16`: its buffer holds `16 * SWEEP_COLS` points (16 KiB).
 const SWEEP_COLS: usize = 64;
 
@@ -627,23 +721,188 @@ unsafe fn sweep_quad<V: Lanes, D: FftDir, const ZP: bool>(
     }
 }
 
-// Fused odd-log2 top radix-2 + radix-4 pass over `8 q` points (`q >= V::N`).
+// L1-skewed tile dimensions for parallel peeled `pass_16_range` and `pass_8_range`: 32 columns per
+// tile padded to stride 36 Complex (576 B = 9 cache lines) per row so rows 4 apart (2304 B) and
+// adjacent rows (576 B) map to distinct sets in a 32 KiB 8-way L1d (4 KiB set span).
+const PAR_SWEEP_COLS: usize = 32;
+const PAR_SWEEP_STRIDE: usize = 36;
+
+#[repr(C, align(64))]
+struct ParSweep16Buf([Complex; 16 * PAR_SWEEP_STRIDE]);
+
+#[repr(C, align(64))]
+struct ParSweep8Buf([Complex; 8 * PAR_SWEEP_STRIDE]);
+
+// Like `sweep_quad`, with independent tile row stride `buf_stride` (for L1 set skew) and optional
+// separate memory read pointer `mem_src` (for out-of-place Stage 0). Free function (no closure)
+// to stay safe inside `#[target_feature]` `by_arch!` wrappers.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sweep_quad_strided<V: Lanes, D: FftDir, const ZP: bool>(
+    mem_src: *const Complex,
+    mem_dst: *mut Complex,
+    buf: *mut Complex,
+    r: [usize; 4],
+    q: usize,
+    cols: usize,
+    buf_stride: usize,
+    w: [*const Complex; 3],
+    to_buf: bool,
+) {
+    let tmp = [
+        buf.add(r[0] * buf_stride),
+        buf.add(r[1] * buf_stride),
+        buf.add(r[2] * buf_stride),
+        buf.add(r[3] * buf_stride),
+    ];
+    if to_buf {
+        let src = if ZP {
+            [mem_src.add(r[0] * q), mem_src.add(r[1] * q), mem_src.add(r[0] * q), mem_src.add(r[0] * q)]
+        } else {
+            [mem_src.add(r[0] * q), mem_src.add(r[1] * q), mem_src.add(r[2] * q), mem_src.add(r[3] * q)]
+        };
+        quad_run::<V, D, ZP>(src, tmp, w, cols);
+    } else {
+        debug_assert!(!ZP);
+        let dst = [mem_dst.add(r[0] * q), mem_dst.add(r[1] * q), mem_dst.add(r[2] * q), mem_dst.add(r[3] * q)];
+        quad_run::<V, D, false>(tmp.map(|p| p as *const Complex), dst, w, cols);
+    }
+}
+
+// Column-slab fused radix-16 sweep over `16 q` points (`from..to`, multiples of `V::N`, and of 4 on
+// AVX2), reading from `src` (which may alias `dst`) and writing to `dst`. Bit-identical to
+// `pass_4(4 q)` + `4 x pass_4(q)` (or reverse when `D::INV`).
+#[inline(always)]
+unsafe fn pass_16_range<V: Lanes, D: FftDir, const ZP: bool>(
+    src: *const Complex,
+    dst: *mut Complex,
+    q: usize,
+    core_even: *const Complex,
+    (from, to): (usize, usize),
+    buf: *mut Complex,
+) {
+    debug_assert!(
+        q.is_power_of_two() && q >= 16 && q >= V::N && from <= to && to <= q
+            && from.is_multiple_of(V::N) && to.is_multiple_of(V::N) && (!ZP || !D::INV)
+    );
+    if from == to {
+        return;
+    }
+    let big = 4 * q;
+    let (w_big, w_small) = (quad_tw(core_even, big), quad_tw(core_even, q));
+    let mut j0 = from;
+    while j0 < to {
+        let cols = (to - j0).min(PAR_SWEEP_COLS);
+        let (s_rows, d_rows) = (src.add(j0), dst.add(j0));
+        let chunk = w_big.map(|w| w.add(j0));
+        let ws = w_small.map(|w| w.add(j0));
+        if !D::INV {
+            for a in 0..4 {
+                let w = chunk.map(|w| w.add(a * q));
+                sweep_quad_strided::<V, D, ZP>(s_rows, d_rows, buf, [a, a + 4, a + 8, a + 12], q, cols, PAR_SWEEP_STRIDE, w, true);
+            }
+            for b in 0..4 {
+                sweep_quad_strided::<V, D, false>(
+                    s_rows, d_rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, PAR_SWEEP_STRIDE, ws, false,
+                );
+            }
+        } else {
+            for b in 0..4 {
+                sweep_quad_strided::<V, D, false>(
+                    s_rows, d_rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, PAR_SWEEP_STRIDE, ws, true,
+                );
+            }
+            for a in 0..4 {
+                let w = chunk.map(|w| w.add(a * q));
+                sweep_quad_strided::<V, D, false>(s_rows, d_rows, buf, [a, a + 4, a + 8, a + 12], q, cols, PAR_SWEEP_STRIDE, w, false);
+            }
+        }
+        j0 += cols;
+    }
+}
+
+// Column-slab L1-tiled radix-8 sweep over `8 q` points (`from..to`), fusing `single_layer(4 q)` and
+// `2 x pass_4(q)` (or reverse when `D::INV`) through a 4.5 KiB skewed tile so at most 4 memory rows
+// are active simultaneously (avoiding 8-way L1d set thrashing at large strides). Bit-identical to
+// `single_layer(4 q)` + `2 x pass_4(q)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pass_8_range<V: Lanes, D: FftDir, const ZP: bool>(
+    src: *const Complex,
+    dst: *mut Complex,
+    q: usize,
+    top_rad2: *const Complex,
+    core_even: *const Complex,
+    (from, to): (usize, usize),
+    buf: *mut Complex,
+) {
+    debug_assert!(
+        q.is_power_of_two() && q >= 16 && q >= V::N && from <= to && to <= q
+            && from.is_multiple_of(V::N) && to.is_multiple_of(V::N) && (!ZP || !D::INV)
+    );
+    if from == to {
+        return;
+    }
+    let w_small = quad_tw(core_even, q);
+    let mut j0 = from;
+    while j0 < to {
+        let cols = (to - j0).min(PAR_SWEEP_COLS);
+        let (s_rows, d_rows) = (src.add(j0), dst.add(j0));
+        let ws = w_small.map(|w| w.add(j0));
+        if !D::INV {
+            for r in 0..4 {
+                let ps = if ZP {
+                    [s_rows.add(r * q), s_rows.add(r * q)]
+                } else {
+                    [s_rows.add(r * q), s_rows.add((r + 4) * q)]
+                };
+                let pd = [buf.add(r * PAR_SWEEP_STRIDE), buf.add((r + 4) * PAR_SWEEP_STRIDE)];
+                pair_run::<V, D, ZP>(ps, pd, top_rad2.add(r * q + j0), cols);
+            }
+            for b in 0..2 {
+                sweep_quad_strided::<V, D, false>(
+                    s_rows, d_rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, PAR_SWEEP_STRIDE, ws, false,
+                );
+            }
+        } else {
+            for b in 0..2 {
+                sweep_quad_strided::<V, D, false>(
+                    s_rows, d_rows, buf, [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3], q, cols, PAR_SWEEP_STRIDE, ws, true,
+                );
+            }
+            for r in 0..4 {
+                let ps = [buf.add(r * PAR_SWEEP_STRIDE) as *const Complex, buf.add((r + 4) * PAR_SWEEP_STRIDE) as *const Complex];
+                let pd = [d_rows.add(r * q), d_rows.add((r + 4) * q)];
+                pair_run::<V, D, false>(ps, pd, top_rad2.add(r * q + j0), cols);
+            }
+        }
+        j0 += cols;
+    }
+}
+
+// Fused odd-log2 top radix-2 + radix-4 pass over `8 q` points (`q >= V::N`), columns `from..to`.
 #[inline(always)]
 unsafe fn top_pass_8<V: Lanes, D: FftDir, const ZP: bool>(
     x: *mut Complex,
     q: usize,
     top_rad2: *const Complex,
     core_even: *const Complex,
+    (from, to): (usize, usize),
 ) {
-    debug_assert!(q >= V::N && q.is_multiple_of(V::N));
+    debug_assert!(
+        q >= V::N && q.is_multiple_of(V::N) && from <= to && to <= q && from.is_multiple_of(V::N) && to.is_multiple_of(V::N)
+    );
     debug_assert!(!ZP || !D::INV);
-    if V::top_pass_8_fast::<ZP>(x, q, top_rad2, core_even, D::INV) {
+    if from == to {
+        return;
+    }
+    if V::top_pass_8_fast::<ZP>(x, q, top_rad2, core_even, (from, to), D::INV) {
         return;
     }
     let w1_ptr = core_even.add(q - 4);
     let (w2_ptr, w3_ptr) = (w1_ptr.add(q), w1_ptr.add(2 * q));
-    let mut j = 0;
-    while j < q {
+    let mut j = from;
+    while j < to {
         let p = |k: usize| x.add(k * q + j);
         let mut lo = (V::load_complex(p(0)), V::load_complex(p(1)), V::load_complex(p(2)), V::load_complex(p(3)));
         let (r0, r1, r2, r3) = (
@@ -1081,9 +1340,9 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
     if V::TOP_RADIX8 && n / 8 >= min_q(V::N).max(V::TOP_RADIX8_MIN_Q) && near_leaf {
         if !D::INV {
             if zp {
-                top_pass_8::<V, D, true>(x, n / 8, top_rad2, core_even);
+                top_pass_8::<V, D, true>(x, n / 8, top_rad2, core_even, (0, n / 8));
             } else {
-                top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
+                top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even, (0, n / 8));
             }
         }
         if V::TOP_RADIX8_REACH == 0 {
@@ -1097,15 +1356,15 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
             }
         }
         if D::INV {
-            top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even);
+            top_pass_8::<V, D, false>(x, n / 8, top_rad2, core_even, (0, n / 8));
         }
         return;
     }
     if !D::INV {
         if zp {
-            single_layer::<V, D, true>(x, half, top_rad2);
+            single_layer::<V, D, true>(x, half, top_rad2, (0, half));
         } else {
-            single_layer::<V, D, false>(x, half, top_rad2);
+            single_layer::<V, D, false>(x, half, top_rad2, (0, half));
         }
     }
     if half >= 2 * V::N || V::N == 1 {
@@ -1115,7 +1374,7 @@ unsafe fn core_block<V: Lanes, D: FftDir>(
         narrow_tail::<V, D>(x, n, half / 2);
     }
     if D::INV {
-        single_layer::<V, D, false>(x, half, top_rad2);
+        single_layer::<V, D, false>(x, half, top_rad2, (0, half));
     }
 }
 
@@ -1148,15 +1407,15 @@ unsafe fn core_2_unfused_on<V: Lanes, D: FftDir>(
     let (tw, ce) = (top_rad2.as_ptr(), core_even.as_ptr());
     if !D::INV {
         if zp {
-            single_layer::<V, D, true>(x, half, tw);
+            single_layer::<V, D, true>(x, half, tw, (0, half));
         } else {
-            single_layer::<V, D, false>(x, half, tw);
+            single_layer::<V, D, false>(x, half, tw, (0, half));
         }
     }
     core_even_block::<V, D, false>(x, half, ce, t, false);
     core_even_block::<V, D, false>(x.add(half), half, ce, t, false);
     if D::INV {
-        single_layer::<V, D, false>(x, half, tw);
+        single_layer::<V, D, false>(x, half, tw, (0, half));
     }
 }
 
@@ -1272,7 +1531,10 @@ unsafe fn pass_3<V: Lanes, D: FftDir, const ZP: bool>(
     (from, to): (usize, usize),
 ) {
     debug_assert!((to - from).is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
-    if from == 0 && V::pass_odd_fast::<3, ZP>(buf, total, len, leg, tw, to, D::INV, None) {
+    if from == to {
+        return;
+    }
+    if from.is_multiple_of(V::N) && V::pass_odd_fast::<3, ZP>(buf.add(from), total, len, leg, tw.add(from), to - from, D::INV, None) {
         return;
     }
     let mut block = 0;
@@ -1340,8 +1602,22 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
     t: &Tuning,
 ) {
     debug_assert!((to - from).is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
+    if from == to {
+        return;
+    }
     let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
-    if from == 0 && V::pass_odd_fast::<5, ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
+    if from.is_multiple_of(V::N)
+        && V::pass_odd_fast::<5, ZP>(
+            buf.add(from),
+            total,
+            len,
+            leg,
+            tw.add(from),
+            to - from,
+            D::INV,
+            far.then_some(t.prefetch_ahead),
+        )
+    {
         return;
     }
     let mut block = 0;
@@ -1382,7 +1658,7 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
 // than two radix-5 passes from 12,800 points (`h = 512`) up and gained a few percent only below
 // 6,400; blocked through L1 (`h`-chunks of 16-64 points, both stages per chunk) it gained nothing.
 #[inline(always)]
-#[allow(clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 unsafe fn pass_9<V: Lanes, D: FftDir, const ZP: bool>(
     buf: *mut Complex,
     total: usize,
@@ -1390,17 +1666,24 @@ unsafe fn pass_9<V: Lanes, D: FftDir, const ZP: bool>(
     leg: usize,
     tw: *const Complex,
     tw_in: *const Complex,
+    (from, to): (usize, usize),
 ) {
     let h = leg / 3;
-    debug_assert!(h * 3 == leg && h.is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
-    if V::pass_9_fast::<ZP>(buf, total, len, leg, tw, tw_in, D::INV) {
+    debug_assert!(
+        h * 3 == leg && h.is_multiple_of(V::N) && from <= to && to <= h && from.is_multiple_of(V::N) && to.is_multiple_of(V::N)
+            && (!ZP || (!D::INV && total == len))
+    );
+    if from == to {
+        return;
+    }
+    if V::pass_9_fast::<ZP>(buf, total, len, leg, tw, tw_in, (from, to), D::INV) {
         return;
     }
     let mut block = 0;
     while block < total {
         let base = buf.add(block);
-        let mut j = 0;
-        while j < h {
+        let mut j = from;
+        while j < to {
             // `x[b][a]` is `p[b * leg + a * h]`: column `a` is an outer butterfly, row `b` an inner one.
             let p = base.add(j);
             let mut x = [[(V::splat(0.0), V::splat(0.0)); 3]; 3];
@@ -1494,8 +1777,22 @@ unsafe fn pass_7<V: Lanes, D: FftDir, const ZP: bool>(
     t: &Tuning,
 ) {
     debug_assert!((to - from).is_multiple_of(V::N) && (!ZP || (!D::INV && total == len)));
+    if from == to {
+        return;
+    }
     let far = V::N > 1 && t.prefetch_from.is_some_and(|f| leg >= f);
-    if from == 0 && V::pass_odd_fast::<7, ZP>(buf, total, len, leg, tw, to, D::INV, far.then_some(t.prefetch_ahead)) {
+    if from.is_multiple_of(V::N)
+        && V::pass_odd_fast::<7, ZP>(
+            buf.add(from),
+            total,
+            len,
+            leg,
+            tw.add(from),
+            to - from,
+            D::INV,
+            far.then_some(t.prefetch_ahead),
+        )
+    {
         return;
     }
     let mut block = 0;
@@ -1661,7 +1958,7 @@ pub(crate) fn pairs_mode(mode: PairsMode) {
 unsafe fn pair_on<V: Lanes, D: FftDir, const ZP: bool>(buf: *mut Complex, total: usize, tables: &StageTables<'_>, s: usize) {
     let ((radix, len, leg, tw), tw_in) = (tables.outer[s], tables.outer[s + 1].3.as_ptr());
     debug_assert!(radix == 3);
-    pass_9::<V, D, ZP>(buf, total, len, leg, tw.as_ptr(), tw_in);
+    pass_9::<V, D, ZP>(buf, total, len, leg, tw.as_ptr(), tw_in, (0, leg / 3));
 }
 
 #[inline(always)]
@@ -1765,3 +2062,631 @@ unsafe fn fft_on<V: Lanes, D: FftDir>(buf: &mut [Complex], tables: &StageTables<
 }
 
 by_arch!(pub(crate) fn transform_with_tables<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, t: &Tuning, zp: bool) => fft_on);
+
+// --- Parallel single-transform: parallel top slabs -> thread-local depth-first sub-blocks ---
+
+#[derive(Clone, Copy)]
+struct BackendCaps {
+    lanes: usize,
+    top_radix8: bool,
+    top_radix8_reach: u32,
+    top_radix8_min_q: usize,
+    fuse: [bool; MAX_STAGES],
+}
+
+#[inline(always)]
+unsafe fn backend_caps_on<V: Lanes>(tables: Option<&StageTables<'_>>, x: *const Complex) -> BackendCaps {
+    let fuse = match tables {
+        Some(t) => fused_pairs::<V>(t, x),
+        None => [false; MAX_STAGES],
+    };
+    BackendCaps {
+        lanes: V::N,
+        top_radix8: V::TOP_RADIX8,
+        top_radix8_reach: V::TOP_RADIX8_REACH,
+        top_radix8_min_q: V::TOP_RADIX8_MIN_Q,
+        fuse,
+    }
+}
+
+by_arch!(fn backend_caps<>(tables: Option<&StageTables<'_>>, x: *const Complex) -> BackendCaps => backend_caps_on);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pass_4_slab_on<V: Lanes, D: FftDir>(
+    src: *const Complex,
+    buf: *mut Complex,
+    total: usize,
+    block_len: usize,
+    core_even: *const Complex,
+    range: (usize, usize),
+    zp: bool,
+) {
+    let q = block_len / 4;
+    if !D::INV && zp {
+        debug_assert_eq!(total, block_len);
+        pass_4_range_io::<V, D, true>(src, buf, q, core_even, range);
+        return;
+    }
+    let mut off = 0;
+    while off < total {
+        pass_4_range_io::<V, D, false>(src.add(off), buf.add(off), q, core_even, range);
+        off += block_len;
+    }
+}
+
+by_arch!(fn pass_4_slab_arch<D: FftDir>(src: *const Complex, buf: *mut Complex, total: usize, block_len: usize, core_even: *const Complex, range: (usize, usize), zp: bool) => pass_4_slab_on);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn single_layer_slab_on<V: Lanes, D: FftDir>(
+    src: *const Complex,
+    buf: *mut Complex,
+    total: usize,
+    block_len: usize,
+    top_rad2: *const Complex,
+    range: (usize, usize),
+    zp: bool,
+) {
+    let half = block_len / 2;
+    let in_place = core::ptr::eq(src, buf as *const Complex);
+    if !D::INV && zp {
+        debug_assert_eq!(total, block_len);
+        if in_place {
+            single_layer::<V, D, true>(buf, half, top_rad2, range);
+        } else if range.0 < range.1 {
+            let (from, to) = range;
+            let ps = [src.add(from), src.add(from)];
+            let pd = [buf.add(from), buf.add(half + from)];
+            pair_run::<V, D, true>(ps, pd, top_rad2.add(from), to - from);
+        }
+        return;
+    }
+    let mut off = 0;
+    if in_place {
+        while off < total {
+            single_layer::<V, D, false>(buf.add(off), half, top_rad2, range);
+            off += block_len;
+        }
+    } else if range.0 < range.1 {
+        let (from, to) = range;
+        while off < total {
+            let (s, d) = (src.add(off), buf.add(off));
+            let ps = [s.add(from), s.add(half + from)];
+            let pd = [d.add(from), d.add(half + from)];
+            pair_run::<V, D, false>(ps, pd, top_rad2.add(from), to - from);
+            off += block_len;
+        }
+    }
+}
+
+by_arch!(fn single_layer_slab_arch<D: FftDir>(src: *const Complex, buf: *mut Complex, total: usize, block_len: usize, top_rad2: *const Complex, range: (usize, usize), zp: bool) => single_layer_slab_on);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn top_pass_8_slab_on<V: Lanes, D: FftDir>(
+    buf: *mut Complex,
+    total: usize,
+    block_len: usize,
+    top_rad2: *const Complex,
+    core_even: *const Complex,
+    range: (usize, usize),
+    zp: bool,
+) {
+    let q = block_len / 8;
+    if !D::INV && zp {
+        debug_assert_eq!(total, block_len);
+        top_pass_8::<V, D, true>(buf, q, top_rad2, core_even, range);
+        return;
+    }
+    let mut off = 0;
+    while off < total {
+        top_pass_8::<V, D, false>(buf.add(off), q, top_rad2, core_even, range);
+        off += block_len;
+    }
+}
+
+by_arch!(fn top_pass_8_slab_arch<D: FftDir>(buf: *mut Complex, total: usize, block_len: usize, top_rad2: *const Complex, core_even: *const Complex, range: (usize, usize), zp: bool) => top_pass_8_slab_on);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pass_16_slab_on<V: Lanes, D: FftDir>(
+    src: *const Complex,
+    buf: *mut Complex,
+    total: usize,
+    block_len: usize,
+    core_even: *const Complex,
+    range: (usize, usize),
+    zp: bool,
+) {
+    let q = block_len / 16;
+    let mut tile = core::mem::MaybeUninit::<ParSweep16Buf>::uninit();
+    let tile_ptr = tile.as_mut_ptr() as *mut Complex;
+    if !D::INV && zp {
+        debug_assert_eq!(total, block_len);
+        pass_16_range::<V, D, true>(src, buf, q, core_even, range, tile_ptr);
+        return;
+    }
+    let mut off = 0;
+    while off < total {
+        pass_16_range::<V, D, false>(src.add(off), buf.add(off), q, core_even, range, tile_ptr);
+        off += block_len;
+    }
+}
+
+by_arch!(fn pass_16_slab_arch<D: FftDir>(src: *const Complex, buf: *mut Complex, total: usize, block_len: usize, core_even: *const Complex, range: (usize, usize), zp: bool) => pass_16_slab_on);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pass_8_slab_on<V: Lanes, D: FftDir>(
+    src: *const Complex,
+    buf: *mut Complex,
+    total: usize,
+    block_len: usize,
+    top_rad2: *const Complex,
+    core_even: *const Complex,
+    range: (usize, usize),
+    zp: bool,
+) {
+    let q = block_len / 8;
+    let mut tile = core::mem::MaybeUninit::<ParSweep8Buf>::uninit();
+    let tile_ptr = tile.as_mut_ptr() as *mut Complex;
+    if !D::INV && zp {
+        debug_assert_eq!(total, block_len);
+        pass_8_range::<V, D, true>(src, buf, q, top_rad2, core_even, range, tile_ptr);
+        return;
+    }
+    let mut off = 0;
+    while off < total {
+        pass_8_range::<V, D, false>(src.add(off), buf.add(off), q, top_rad2, core_even, range, tile_ptr);
+        off += block_len;
+    }
+}
+
+by_arch!(fn pass_8_slab_arch<D: FftDir>(src: *const Complex, buf: *mut Complex, total: usize, block_len: usize, top_rad2: *const Complex, core_even: *const Complex, range: (usize, usize), zp: bool) => pass_8_slab_on);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn stage_slab_on<V: Lanes, D: FftDir>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    radix: usize,
+    tw: *const Complex,
+    range: (usize, usize),
+    t: &Tuning,
+    zp: bool,
+) {
+    match (radix, !D::INV && zp) {
+        (3, true) => pass_3::<V, D, true>(buf, total, len, leg, tw, range),
+        (3, false) => pass_3::<V, D, false>(buf, total, len, leg, tw, range),
+        (5, true) => pass_5::<V, D, true>(buf, total, len, leg, tw, range, t),
+        (5, false) => pass_5::<V, D, false>(buf, total, len, leg, tw, range, t),
+        (7, true) => pass_7::<V, D, true>(buf, total, len, leg, tw, range, t),
+        (7, false) => pass_7::<V, D, false>(buf, total, len, leg, tw, range, t),
+        _ => unreachable!(),
+    }
+}
+
+by_arch!(fn stage_slab_arch<D: FftDir>(buf: *mut Complex, total: usize, len: usize, leg: usize, radix: usize, tw: *const Complex, range: (usize, usize), t: &Tuning, zp: bool) => stage_slab_on);
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pass_9_slab_on<V: Lanes, D: FftDir>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    tw: *const Complex,
+    tw_in: *const Complex,
+    range: (usize, usize),
+    zp: bool,
+) {
+    if !D::INV && zp {
+        pass_9::<V, D, true>(buf, total, len, leg, tw, tw_in, range);
+    } else {
+        pass_9::<V, D, false>(buf, total, len, leg, tw, tw_in, range);
+    }
+}
+
+by_arch!(fn pass_9_slab_arch<D: FftDir>(buf: *mut Complex, total: usize, len: usize, leg: usize, tw: *const Complex, tw_in: *const Complex, range: (usize, usize), zp: bool) => pass_9_slab_on);
+
+#[inline(always)]
+unsafe fn sub_stages_on<V: Lanes, D: FftDir>(
+    buf: &mut [Complex],
+    tables: &StageTables<'_>,
+    start_stage: usize,
+    fuse: [bool; MAX_STAGES],
+    t: &Tuning,
+) {
+    let (x, n) = (buf.as_mut_ptr(), buf.len());
+    let core = tables.core;
+    let (top_rad2, core_even) = (tables.top_rad2.as_ptr(), tables.core_even.as_ptr());
+    if D::INV {
+        cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
+        let mut s = MAX_STAGES;
+        while s > start_stage {
+            s -= 1;
+            if s > start_stage && fuse[s - 1] {
+                s -= 1;
+                pair_on::<V, D, false>(x, n, tables, s);
+            } else {
+                let (radix, len, leg, tw) = tables.outer[s];
+                if radix != 0 {
+                    stage_on::<V, D, false>(x, n, len, leg, radix, tw.as_ptr(), t);
+                }
+            }
+        }
+        return;
+    }
+    let mut s = start_stage;
+    while s < MAX_STAGES {
+        let (radix, len, leg, tw) = tables.outer[s];
+        if radix != 0 {
+            if fuse[s] {
+                pair_on::<V, D, false>(x, n, tables, s);
+            } else {
+                stage_on::<V, D, false>(x, n, len, leg, radix, tw.as_ptr(), t);
+            }
+        }
+        s += if fuse[s] { 2 } else { 1 };
+    }
+    cores_on::<V, D>(x, n, core, top_rad2, core_even, t);
+}
+
+by_arch!(fn sub_stages_arch<D: FftDir>(buf: &mut [Complex], tables: &StageTables<'_>, start_stage: usize, fuse: [bool; MAX_STAGES], t: &Tuning) => sub_stages_on);
+
+const MAX_PEELED: usize = 8;
+
+#[derive(Clone, Copy)]
+enum PeeledKind {
+    Pass4,
+    Pass16,
+    SingleLayer,
+    TopPass8,
+    Pass8,
+    Odd { radix: usize, tw: SendPtr<Complex> },
+    Pass9 { tw: SendPtr<Complex>, tw_in: SendPtr<Complex> },
+}
+
+#[derive(Clone, Copy)]
+struct PeeledStage {
+    kind: PeeledKind,
+    blocks: usize,
+    block_len: usize,
+    cols: usize,
+    zp: bool,
+}
+
+impl PeeledStage {
+    const EMPTY: Self = PeeledStage { kind: PeeledKind::Pass4, blocks: 0, block_len: 0, cols: 0, zp: false };
+}
+
+#[inline(always)]
+fn want_more_blocks(blocks: usize, workers: usize) -> bool {
+    blocks < workers || (!blocks.is_multiple_of(workers) && blocks < 2 * workers)
+}
+
+#[inline(always)]
+fn can_peel_cols(blocks: usize, cols: usize, next_block_len: usize, lanes: usize, min_subblock: usize) -> bool {
+    cols.is_multiple_of(PAR_SLAB_ALIGN)
+        && next_block_len >= 2 * lanes
+        && if blocks == 1 {
+            cols >= 2 * PAR_SLAB_ALIGN
+        } else {
+            cols >= PAR_SLAB_ALIGN && next_block_len >= min_subblock
+        }
+}
+
+struct PeelPlan {
+    stages: [PeeledStage; MAX_PEELED],
+    count: usize,
+    blocks: usize,
+    block_len: usize,
+    zp: bool,
+}
+
+impl PeelPlan {
+    #[inline(always)]
+    fn new(n: usize, zp: bool) -> Self {
+        PeelPlan { stages: [PeeledStage::EMPTY; MAX_PEELED], count: 0, blocks: 1, block_len: n, zp }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, kind: PeeledKind, factor: usize, cols: usize) {
+        debug_assert_eq!(self.block_len, factor * cols);
+        self.stages[self.count] =
+            PeeledStage { kind, blocks: self.blocks, block_len: self.block_len, cols, zp: self.zp };
+        self.count += 1;
+        self.blocks *= factor;
+        self.block_len = cols;
+        self.zp = false;
+    }
+
+    #[inline(always)]
+    fn stages(&self) -> &[PeeledStage] {
+        &self.stages[..self.count]
+    }
+
+    fn plan_pow2(&mut self, workers: usize, caps: BackendCaps, min_subblock: usize, t: &Tuning) {
+        if !self.block_len.trailing_zeros().is_multiple_of(2)
+            && want_more_blocks(self.blocks, workers)
+            && self.count < MAX_PEELED
+        {
+            let half = self.block_len / 2;
+            let near_leaf = half.trailing_zeros() <= leaf_log(t) + caps.top_radix8_reach;
+            let use_top8 =
+                caps.top_radix8 && self.block_len / 8 >= min_q(caps.lanes).max(caps.top_radix8_min_q) && near_leaf;
+            if use_top8 {
+                let q = self.block_len / 8;
+                if !can_peel_cols(self.blocks, q, q, caps.lanes, min_subblock) {
+                    return;
+                }
+                self.push(PeeledKind::TopPass8, 8, q);
+            } else if want_more_blocks(self.blocks * 2, workers)
+                && self.block_len >= 128
+                && can_peel_cols(self.blocks, self.block_len / 8, self.block_len / 8, caps.lanes, min_subblock)
+            {
+                self.push(PeeledKind::Pass8, 8, self.block_len / 8);
+            } else {
+                if !can_peel_cols(self.blocks, half, half, caps.lanes, min_subblock) {
+                    return;
+                }
+                self.push(PeeledKind::SingleLayer, 2, half);
+            }
+        }
+        while self.block_len.trailing_zeros().is_multiple_of(2)
+            && self.block_len >= 64
+            && want_more_blocks(self.blocks, workers)
+            && self.count < MAX_PEELED
+        {
+            // Fuse two consecutive peeled Pass4 stages into one L1-skewed Pass16 sweep (halving DRAM
+            // sweeps and barriers on large transforms).
+            if self.block_len >= 256 && want_more_blocks(self.blocks * 4, workers) {
+                let q16 = self.block_len / 16;
+                if can_peel_cols(self.blocks, q16, q16, caps.lanes, min_subblock) {
+                    self.push(PeeledKind::Pass16, 16, q16);
+                    continue;
+                }
+            }
+            let q = self.block_len / 4;
+            if !can_peel_cols(self.blocks, q, q, caps.lanes, min_subblock) {
+                break;
+            }
+            self.push(PeeledKind::Pass4, 4, q);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_peeled_stage_io<D: FftDir>(
+    src_opt: Option<SendPtr<Complex>>,
+    buf: &mut [Complex],
+    stage: PeeledStage,
+    top_rad2: SendPtr<Complex>,
+    core_even: SendPtr<Complex>,
+    t: &Tuning,
+    workers: usize,
+) {
+    debug_assert!(stage.cols.is_multiple_of(PAR_SLAB_ALIGN) && stage.blocks * stage.block_len == buf.len());
+    let slab_count = stage.cols / PAR_SLAB_ALIGN;
+    let total_slabs = stage.blocks * slab_count;
+    let ptr = SendMutPtr(buf.as_mut_ptr());
+    let src_ptr = src_opt.unwrap_or(SendPtr(buf.as_ptr()));
+    par::for_each_range(total_slabs, workers, |_, lo, hi| {
+        let mut cur = lo;
+        while cur < hi {
+            let blk = cur / slab_count;
+            let s_lo = cur % slab_count;
+            let s_hi = slab_count.min(s_lo + (hi - cur));
+            let (offset, span, range, advance) = if s_lo == 0 && s_hi == slab_count {
+                let full = (hi - cur) / slab_count;
+                (blk * stage.block_len, full * stage.block_len, (0, stage.cols), full * slab_count)
+            } else {
+                (blk * stage.block_len, stage.block_len, (s_lo * PAR_SLAB_ALIGN, s_hi * PAR_SLAB_ALIGN), s_hi - s_lo)
+            };
+            // SAFETY: workers receive disjoint `(blk, slab)` partitions covering `0..total_slabs`,
+            // so all touched addresses across legs are disjoint and in bounds of `buf` (and `src`
+            // when `src_opt` is `Some`, which only runs on `stage.blocks == 1`, so `offset == 0`).
+            let base = unsafe { ptr.get().add(offset) };
+            let src_base = unsafe { src_ptr.get().add(offset) };
+            match stage.kind {
+                PeeledKind::Pass4 => pass_4_slab_arch::<D>(src_base, base, span, stage.block_len, core_even.get(), range, stage.zp),
+                PeeledKind::Pass16 => pass_16_slab_arch::<D>(src_base, base, span, stage.block_len, core_even.get(), range, stage.zp),
+                PeeledKind::SingleLayer => single_layer_slab_arch::<D>(src_base, base, span, stage.block_len, top_rad2.get(), range, stage.zp),
+                PeeledKind::TopPass8 => {
+                    debug_assert!(src_opt.is_none());
+                    top_pass_8_slab_arch::<D>(base, span, stage.block_len, top_rad2.get(), core_even.get(), range, stage.zp)
+                }
+                PeeledKind::Pass8 => {
+                    pass_8_slab_arch::<D>(src_base, base, span, stage.block_len, top_rad2.get(), core_even.get(), range, stage.zp)
+                }
+                PeeledKind::Odd { radix, tw } => {
+                    debug_assert!(src_opt.is_none());
+                    stage_slab_arch::<D>(base, span, stage.block_len, stage.cols, radix, tw.get(), range, t, stage.zp)
+                }
+                PeeledKind::Pass9 { tw, tw_in } => {
+                    debug_assert!(src_opt.is_none());
+                    pass_9_slab_arch::<D>(base, span, stage.block_len, stage.block_len / 3, tw.get(), tw_in.get(), range, stage.zp)
+                }
+            }
+            cur += advance;
+        }
+    });
+}
+
+fn run_peeled_stage<D: FftDir>(
+    buf: &mut [Complex],
+    stage: PeeledStage,
+    top_rad2: SendPtr<Complex>,
+    core_even: SendPtr<Complex>,
+    t: &Tuning,
+    workers: usize,
+) {
+    run_peeled_stage_io::<D>(None, buf, stage, top_rad2, core_even, t, workers);
+}
+
+fn run_peeled_plan<D: FftDir>(
+    buf: &mut [Complex],
+    plan: &PeelPlan,
+    top_rad2: SendPtr<Complex>,
+    core_even: SendPtr<Complex>,
+    t: &Tuning,
+    workers: usize,
+    run_sub: impl Fn(&mut [Complex]) + Send + Sync,
+) {
+    par::enter(true, || {
+        if !D::INV {
+            for &stage in plan.stages() {
+                run_peeled_stage::<D>(buf, stage, top_rad2, core_even, t, workers);
+            }
+            par::for_each_chunk_mut(buf, plan.block_len, workers, run_sub);
+        } else {
+            par::for_each_chunk_mut(buf, plan.block_len, workers, run_sub);
+            for &stage in plan.stages().iter().rev() {
+                run_peeled_stage::<D>(buf, stage, top_rad2, core_even, t, workers);
+            }
+        }
+    });
+}
+
+// Above 131,072 points (`2 MiB`), out-of-place `Pass16` touches 32 concurrent strided streams
+// (`16` read + `16` cold RFO write streams at >= 256 KiB stride), thrashing 4-way L2 and DRAM
+// prefetching more than the linear copy it saves. Within L3 (`<= 131,072` points), out-of-place
+// Stage 0 cleanly eliminates the `load_complex_padded_par` pass and barrier.
+const OOP_MAX_POINTS: usize = 131_072;
+
+// Parallel forward power-of-two transform reading directly from disjoint `src` in Stage 0 (skipping
+// `load_complex_padded_par`'s full-buffer copy and barrier in `Convolution::mul`/`sqr`). Returns
+// `true` if executed, or `false` when the caller should load into `dst` and call `core_2_par`.
+#[inline(never)]
+pub(crate) fn core_2_forward_oop_par(
+    src: &[Complex],
+    dst: &mut [Complex],
+    top_rad2: &[Complex],
+    core_even: &[Complex],
+    t: &Tuning,
+    zp: bool,
+    budget: usize,
+) -> bool {
+    let n = dst.len();
+    if n > OOP_MAX_POINTS {
+        return false;
+    }
+    let expected = if zp { n / 2 } else { n };
+    if src.len() != expected {
+        return false;
+    }
+    let workers = par::fft_workers(n, budget, t);
+    if workers <= 1 {
+        return false;
+    }
+    let caps = backend_caps(None, dst.as_ptr());
+    let min_subblock = (t.par_fft_grain / 4).max(64);
+    let mut plan = PeelPlan::new(n, zp);
+    plan.plan_pow2(workers, caps, min_subblock, t);
+    let stages = plan.stages();
+    if stages.is_empty()
+        || !matches!(
+            stages[0].kind,
+            PeeledKind::Pass4 | PeeledKind::Pass16 | PeeledKind::Pass8 | PeeledKind::SingleLayer
+        )
+    {
+        return false;
+    }
+    let (r2, ce) = (SendPtr(top_rad2.as_ptr()), SendPtr(core_even.as_ptr()));
+    let src_p = SendPtr(src.as_ptr());
+    par::enter(true, || {
+        run_peeled_stage_io::<super::twiddles::FftForward>(Some(src_p), dst, stages[0], r2, ce, t, workers);
+        for &stage in &stages[1..] {
+            run_peeled_stage::<super::twiddles::FftForward>(dst, stage, r2, ce, t, workers);
+        }
+        par::for_each_chunk_mut(dst, plan.block_len, workers, |blk| {
+            core_2::<super::twiddles::FftForward>(blk, top_rad2, core_even, t, false)
+        });
+    });
+    true
+}
+
+pub(crate) fn core_2_par<D: FftDir>(
+    buf: &mut [Complex],
+    top_rad2: &[Complex],
+    core_even: &[Complex],
+    t: &Tuning,
+    zp: bool,
+    budget: usize,
+) {
+    let n = buf.len();
+    let workers = par::fft_workers(n, budget, t);
+    if workers <= 1 {
+        return core_2::<D>(buf, top_rad2, core_even, t, zp);
+    }
+    let caps = backend_caps(None, buf.as_ptr());
+    let min_subblock = (t.par_fft_grain / 4).max(64);
+    let mut plan = PeelPlan::new(n, !D::INV && zp);
+    plan.plan_pow2(workers, caps, min_subblock, t);
+    if plan.count == 0 {
+        return core_2::<D>(buf, top_rad2, core_even, t, zp);
+    }
+    let (r2, ce) = (SendPtr(top_rad2.as_ptr()), SendPtr(core_even.as_ptr()));
+    run_peeled_plan::<D>(buf, &plan, r2, ce, t, workers, |blk| {
+        core_2::<D>(blk, top_rad2, core_even, t, false)
+    });
+}
+
+pub(crate) fn transform_with_tables_par<D: FftDir>(
+    buf: &mut [Complex],
+    tables: &StageTables<'_>,
+    t: &Tuning,
+    zp: bool,
+    budget: usize,
+) {
+    let n = buf.len();
+    let workers = par::fft_workers(n, budget, t);
+    if workers <= 1 {
+        return transform_with_tables::<D>(buf, tables, t, zp);
+    }
+    let caps = backend_caps(Some(tables), buf.as_ptr());
+    let min_subblock = (t.par_fft_grain / 4).max(64);
+    let mut plan = PeelPlan::new(n, !D::INV && zp);
+    let mut start_stage = 0;
+    while start_stage < MAX_STAGES && want_more_blocks(plan.blocks, workers) && plan.count < MAX_PEELED {
+        let (radix, _len, leg, tw) = tables.outer[start_stage];
+        if radix == 0 {
+            break;
+        }
+        if caps.fuse[start_stage] {
+            let h = leg / 3;
+            if !can_peel_cols(plan.blocks, h, h, caps.lanes, min_subblock) {
+                break;
+            }
+            let tw_in = tables.outer[start_stage + 1].3;
+            plan.push(PeeledKind::Pass9 { tw: SendPtr(tw.as_ptr()), tw_in: SendPtr(tw_in.as_ptr()) }, 9, h);
+            start_stage += 2;
+        } else {
+            if !can_peel_cols(plan.blocks, leg, leg, caps.lanes, min_subblock) {
+                break;
+            }
+            plan.push(PeeledKind::Odd { radix, tw: SendPtr(tw.as_ptr()) }, radix, leg);
+            start_stage += 1;
+        }
+    }
+    while start_stage < MAX_STAGES && tables.outer[start_stage].0 == 0 {
+        start_stage += 1;
+    }
+    if start_stage == MAX_STAGES {
+        plan.plan_pow2(workers, caps, min_subblock, t);
+    }
+    if plan.count == 0 {
+        return transform_with_tables::<D>(buf, tables, t, zp);
+    }
+    let (r2, ce) = (SendPtr(tables.top_rad2.as_ptr()), SendPtr(tables.core_even.as_ptr()));
+    run_peeled_plan::<D>(buf, &plan, r2, ce, t, workers, |blk| {
+        if start_stage == MAX_STAGES {
+            core_2::<D>(blk, tables.top_rad2, tables.core_even, t, false);
+        } else {
+            sub_stages_arch::<D>(blk, tables, start_stage, caps.fuse, t);
+        }
+    });
+}

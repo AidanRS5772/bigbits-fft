@@ -5,6 +5,8 @@
 use core::mem::MaybeUninit;
 
 use super::bound::{is_prescaled, transform_rhos, SpectrumError, NORM_BLOCK, NORM_FACTOR};
+use super::par::{self, SendMutPtr, SendPtr, PAR_SLAB_ALIGN};
+use super::product::zero_complex_par;
 use super::simd::{
     abs_f64, by_arch, cmul, cmul_conj, csqr, is_exact_int, magic_unbias_i64, max_nan, root_dd_on, round_ties_even,
     up_add_nonneg, up_mul_nonneg, up_sqrt, Complex, Dd, DdC, Lanes, MAX_LANES, ROUND_MAGIC,
@@ -14,7 +16,7 @@ use super::size::{
     COMPLEX_TABLE_LINE, FFT_ODD_PARTS,
 };
 use super::transform::{
-    core_2, pow2_zp_cutoff, transform, transform_with_tables, turned_bits, StageTables, BLOCK_RESIDUES, ODD_MAX,
+    core_2_par, pow2_zp_cutoff, transform_par, transform_with_tables_par, turned_bits, StageTables, BLOCK_RESIDUES, ODD_MAX,
 };
 use super::twiddles::{
     dd_at_ptr, dd_products_on, fill_dd_powers_on, round_products_raw_on, with_tables, FftBackward, FftForward,
@@ -217,8 +219,9 @@ impl<'t> SpectrumPlan<'t> {
     /// Unless [`takes`](Self::takes)`(x.len())`, or if `dst` belongs to a plan that is not
     /// interchangeable with this one (see [`Spectrum`]).
     pub fn forward_into(&self, x: &[Complex], dst: &mut Spectrum<'_>) {
-        self.forward_with(x.len(), dst, |pts| {
-            let (n2, n1, ei, er, az) = load_complex_and_norms(x, pts);
+        let budget = par::effective_threads(&self.tuning);
+        self.forward_with(x.len(), dst, budget, |pts| {
+            let (n2, n1, ei, er, az) = load_complex_and_norms_par(x, pts, &self.tuning, budget);
             (n2, n1, 0.0, 0.0, ei, er, az)
         });
     }
@@ -242,8 +245,9 @@ impl<'t> SpectrumPlan<'t> {
     /// Unless [`takes`](Self::takes)`(x.len())`, or if `dst` belongs to a plan that is not
     /// interchangeable with this one (see [`Spectrum`]).
     pub fn forward_real_into(&self, x: &[f64], dst: &mut Spectrum<'_>) {
-        self.forward_with(x.len(), dst, |pts| {
-            let (n2, n1, ei, az) = load_real_and_norms(x, pts);
+        let budget = par::effective_threads(&self.tuning);
+        self.forward_with(x.len(), dst, budget, |pts| {
+            let (n2, n1, ei, az) = load_real_and_norms_par(x, pts, &self.tuning, budget);
             (n2, n1, 0.0, 0.0, ei, true, az)
         });
     }
@@ -271,8 +275,9 @@ impl<'t> SpectrumPlan<'t> {
     /// Unless [`takes`](Self::takes)`(x.len())`, or if `dst` belongs to a plan that is not
     /// interchangeable with this one (see [`Spectrum`]).
     pub fn forward_i64_into(&self, x: &[i64], dst: &mut Spectrum<'_>) {
-        self.forward_with(x.len(), dst, |pts| {
-            let (n2, n1, q2, q1, ei, az) = load_i64_and_norms(x, pts);
+        let budget = par::effective_threads(&self.tuning);
+        self.forward_with(x.len(), dst, budget, |pts| {
+            let (n2, n1, q2, q1, ei, az) = load_i64_and_norms_par(x, pts, &self.tuning, budget);
             (n2, n1, q2, q1, ei, true, az)
         });
     }
@@ -281,7 +286,8 @@ impl<'t> SpectrumPlan<'t> {
         &self,
         input_len: usize,
         dst: &mut Spectrum<'_>,
-        load: impl FnOnce(&mut [Complex]) -> (f64, f64, f64, f64, bool, bool, bool),
+        budget: usize,
+        load: impl FnOnce(&mut [Complex]) -> (f64, f64, f64, f64, bool, bool, bool) + Send,
     ) {
         self.check_plan(dst);
         dst.max_sq.forget();
@@ -295,28 +301,39 @@ impl<'t> SpectrumPlan<'t> {
             dst.clear();
             return;
         }
-        let (norm2, norm1, quant2, quant1, exact_int, exact_real, all_zero) = load(dst.points);
-        if all_zero {
+        let n = self.size;
+        let want_enter = budget >= 2
+            && (par::fft_workers(n, budget, &self.tuning) >= 2
+                || par::linear_workers(n, budget, &self.tuning) >= 2);
+        let res = par::enter(want_enter, || {
+            let (norm2, norm1, quant2, quant1, exact_int, exact_real, all_zero) = load(dst.points);
+            if all_zero {
+                return None;
+            }
+            if n >= 2 {
+                with_tables!(self.lent, n, |tw| {
+                    if n.is_power_of_two() {
+                        let cutoff = pow2_zp_cutoff(n);
+                        let zp = input_len <= cutoff;
+                        let fill = if zp { cutoff } else { n };
+                        zero_complex_par(&mut dst.points[input_len..fill], &self.tuning, budget);
+                        core_2_par::<FftForward>(dst.points, tw.top_rad2(), tw.core_even(), &self.tuning, zp, budget);
+                    } else {
+                        let tables = StageTables::of(n, tw);
+                        let cutoff = tables.zp_cutoff();
+                        let zp = input_len <= cutoff;
+                        let fill = if zp { cutoff } else { n };
+                        zero_complex_par(&mut dst.points[input_len..fill], &self.tuning, budget);
+                        transform_with_tables_par::<FftForward>(dst.points, &tables, &self.tuning, zp, budget);
+                    }
+                });
+            }
+            Some((norm2, norm1, quant2, quant1, exact_int, exact_real))
+        });
+        let Some((norm2, norm1, quant2, quant1, exact_int, exact_real)) = res else {
             dst.clear();
             return;
-        }
-        let n = self.size;
-        if n >= 2 {
-            with_tables!(self.lent, n, |tw| {
-                if n.is_power_of_two() {
-                    let cutoff = pow2_zp_cutoff(n);
-                    let zp = input_len <= cutoff;
-                    dst.points[input_len..if zp { cutoff } else { n }].fill(Complex::ZERO);
-                    core_2::<FftForward>(dst.points, tw.top_rad2(), tw.core_even(), &self.tuning, zp);
-                } else {
-                    let tables = StageTables::of(n, tw);
-                    let cutoff = tables.zp_cutoff();
-                    let zp = input_len <= cutoff;
-                    dst.points[input_len..if zp { cutoff } else { n }].fill(Complex::ZERO);
-                    transform_with_tables::<FftForward>(dst.points, &tables, &self.tuning, zp);
-                }
-            });
-        }
+        };
         dst.reach = input_len;
         dst.err = SpectrumError::from_forward(
             n,
@@ -362,8 +379,9 @@ impl<'t> SpectrumPlan<'t> {
     ///   the band ([`Spectrum::will_wrap`]`(from)`), whatever `out.len()` is, `0` included.
     pub fn invert_band(&self, s: Spectrum<'_>, from: usize, out: &mut [Complex]) {
         let nan = Complex::new(f64::NAN, f64::NAN);
-        self.invert_band_with(s, from, out, Complex::ZERO, nan, |src, dst, inv| {
-            scale_round_complex::<false, false, false>(src, dst, inv);
+        let budget = par::effective_threads(&self.tuning);
+        self.invert_band_with(s, from, out, Complex::ZERO, nan, budget, |src, dst, inv| {
+            scale_round_complex_par::<false, false, false>(src, dst, inv, &self.tuning, budget);
         });
     }
 
@@ -377,24 +395,25 @@ impl<'t> SpectrumPlan<'t> {
     /// Band version of [`invert_real`](Self::invert_real), reading `[from..from + out.len())`: the
     /// real parts [`invert_band`](Self::invert_band) would write, with its panics.
     pub fn invert_band_real(&self, s: Spectrum<'_>, from: usize, out: &mut [f64]) {
-        self.invert_band_with(s, from, out, 0.0, f64::NAN, |src, dst, inv| {
-            for (d, c) in dst.iter_mut().zip(src) {
-                *d = c.re * inv;
-            }
+        let budget = par::effective_threads(&self.tuning);
+        self.invert_band_with(s, from, out, 0.0, f64::NAN, budget, |src, dst, inv| {
+            scale_real_band_par(src, dst, inv, &self.tuning, budget);
         });
     }
 
     // The approximate inverse: a zero spectrum writes `zero` and a poisoned zero spectrum, whose
     // points are stale, writes `nan`; any other runs the backward FFT in its own points and
     // `write`s the band scaled by `1 / n`.
-    fn invert_band_with<T: Copy>(
+    #[allow(clippy::too_many_arguments)]
+    fn invert_band_with<T: Copy + Send>(
         &self,
         s: Spectrum<'_>,
         from: usize,
         out: &mut [T],
         zero: T,
         nan: T,
-        write: impl FnOnce(&[Complex], &mut [T], f64),
+        budget: usize,
+        write: impl FnOnce(&[Complex], &mut [T], f64) + Send,
     ) {
         self.check_invert(&s, from, out.len());
         if out.is_empty() {
@@ -405,10 +424,15 @@ impl<'t> SpectrumPlan<'t> {
             return;
         }
         let points = s.points;
-        with_tables!(self.lent, self.size, |tw| {
-            transform::<FftBackward>(points, tw, &self.tuning);
+        let want_enter = budget >= 2
+            && (par::fft_workers(self.size, budget, &self.tuning) >= 2
+                || par::linear_workers(out.len(), budget, &self.tuning) >= 2);
+        par::enter(want_enter, || {
+            with_tables!(self.lent, self.size, |tw| {
+                transform_par::<FftBackward>(points, tw, &self.tuning, budget);
+            });
+            write(&points[from..from + out.len()], out, 1.0 / self.size as f64);
         });
-        write(&points[from..from + out.len()], out, 1.0 / self.size as f64);
     }
 
     /// Invert `s` into `out` and round every coefficient to its exact Gaussian integer, proving
@@ -436,12 +460,13 @@ impl<'t> SpectrumPlan<'t> {
     /// Band version of [`invert_exact`](Self::invert_exact), reading `[from..from + out.len())`,
     /// with its errors and panics.
     pub fn invert_band_exact(&self, s: Spectrum<'_>, from: usize, out: &mut [Complex]) -> Result<(), FftError> {
-        self.invert_band_certified(s, from, out, Complex::ZERO, false, MAX_EXACT_INT, |src, dst, inv, chk, abs| {
+        let budget = par::effective_threads(&self.tuning);
+        self.invert_band_certified(s, from, out, Complex::ZERO, false, MAX_EXACT_INT, budget, |src, dst, inv, chk, abs| {
             match (chk, abs) {
-                (false, false) => scale_round_complex::<true, false, false>(src, dst, inv),
-                (false, true) => scale_round_complex::<true, false, true>(src, dst, inv),
-                (true, false) => scale_round_complex::<true, true, false>(src, dst, inv),
-                (true, true) => scale_round_complex::<true, true, true>(src, dst, inv),
+                (false, false) => scale_round_complex_par::<true, false, false>(src, dst, inv, &self.tuning, budget),
+                (false, true) => scale_round_complex_par::<true, false, true>(src, dst, inv, &self.tuning, budget),
+                (true, false) => scale_round_complex_par::<true, true, false>(src, dst, inv, &self.tuning, budget),
+                (true, true) => scale_round_complex_par::<true, true, true>(src, dst, inv, &self.tuning, budget),
             }
         })
     }
@@ -470,18 +495,19 @@ impl<'t> SpectrumPlan<'t> {
     /// Band version of [`invert_i64`](Self::invert_i64), reading `[from..from + out.len())`, with
     /// its errors and panics.
     pub fn invert_band_i64(&self, s: Spectrum<'_>, from: usize, out: &mut [i64]) -> Result<(), FftError> {
-        self.invert_band_certified(s, from, out, 0, true, MAGIC_INT_LIMIT, |src, dst, inv, chk, abs| {
+        let budget = par::effective_threads(&self.tuning);
+        self.invert_band_certified(s, from, out, 0, true, MAGIC_INT_LIMIT, budget, |src, dst, inv, chk, abs| {
             match (chk, abs) {
-                (false, false) => scale_round_i64::<false, false>(src, dst, inv),
-                (false, true) => scale_round_i64::<false, true>(src, dst, inv),
-                (true, false) => scale_round_i64::<true, false>(src, dst, inv),
-                (true, true) => scale_round_i64::<true, true>(src, dst, inv),
+                (false, false) => scale_round_i64_par::<false, false>(src, dst, inv, &self.tuning, budget),
+                (false, true) => scale_round_i64_par::<false, true>(src, dst, inv, &self.tuning, budget),
+                (true, false) => scale_round_i64_par::<true, false>(src, dst, inv, &self.tuning, budget),
+                (true, true) => scale_round_i64_par::<true, true>(src, dst, inv, &self.tuning, budget),
             }
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn invert_band_certified<T: Copy>(
+    fn invert_band_certified<T: Copy + Send>(
         &self,
         s: Spectrum<'_>,
         from: usize,
@@ -489,7 +515,8 @@ impl<'t> SpectrumPlan<'t> {
         zero: T,
         need_real: bool,
         abs_limit: f64,
-        round_band: impl FnOnce(&[Complex], &mut [T], f64, bool, bool) -> (f64, f64),
+        budget: usize,
+        round_band: impl FnOnce(&[Complex], &mut [T], f64, bool, bool) -> (f64, f64) + Send,
     ) -> Result<(), FftError> {
         self.check_invert(&s, from, out.len());
         let bound = s.error_bound();
@@ -502,13 +529,18 @@ impl<'t> SpectrumPlan<'t> {
             return Ok(());
         }
         let points = s.points;
-        with_tables!(self.lent, self.size, |tw| {
-            transform::<FftBackward>(points, tw, &self.tuning);
-        });
         let inv = 1.0 / self.size as f64;
         // `|round(s_k)| <= |exact_k| + bound + 0.5 < a1 + bound + 1` proves `< abs_limit` a priori.
         let abs_ok = up_add_nonneg(up_add_nonneg(s.err.a1, bound), 1.0) < abs_limit;
-        let (max_dist, max_abs) = round_band(&points[from..from + out.len()], out, inv, bound >= 0.5, !abs_ok);
+        let want_enter = budget >= 2
+            && (par::fft_workers(self.size, budget, &self.tuning) >= 2
+                || par::linear_workers(out.len(), budget, &self.tuning) >= 2);
+        let (max_dist, max_abs) = par::enter(want_enter, || {
+            with_tables!(self.lent, self.size, |tw| {
+                transform_par::<FftBackward>(points, tw, &self.tuning, budget);
+            });
+            round_band(&points[from..from + out.len()], out, inv, bound >= 0.5, !abs_ok)
+        });
         if max_abs < MAX_EXACT_INT && (bound < 0.5 || bound + max_dist < 1.0) {
             Ok(())
         } else {
@@ -776,7 +808,8 @@ impl Spectrum<'_> {
     /// `self = -self` (exact, zero rounding error).
     pub fn neg(&mut self) {
         if self.reach != 0 {
-            neg_run(self.points);
+            let budget = par::effective_threads(&self.plan.tuning);
+            neg_run_par(self.points, &self.plan.tuning, budget);
         }
     }
 
@@ -792,19 +825,22 @@ impl Spectrum<'_> {
             "conjugation wraps modulo the transform size; use `Shape::Cyclic`"
         );
         if self.reach != 0 {
-            conj_run(self.points);
+            let budget = par::effective_threads(&self.plan.tuning);
+            conj_run_par(self.points, &self.plan.tuning, budget);
         }
     }
 
     /// `self *= scale` (exact for powers of two and `0.0`).
     pub fn scale(&mut self, scale: f64) {
+        let tuning = &self.plan.tuning;
+        let budget = par::effective_threads(tuning);
         if scale == 0.0 || !scale.is_finite() {
             self.max_sq.forget();
         }
         if scale == 0.0 {
             if !self.err.is_finite() {
                 if self.reach != 0 {
-                    add_linear_plain::<true, false, true, false, false>(self.points, &[], Complex::ZERO);
+                    add_linear_plain_par::<true, false, true, false, false>(self.points, &[], Complex::ZERO, tuning, budget);
                 }
                 self.err = SpectrumError::POISON;
             } else {
@@ -814,7 +850,13 @@ impl Spectrum<'_> {
         }
         if !scale.is_finite() {
             if self.reach != 0 {
-                add_linear_plain::<true, false, true, false, false>(self.points, &[], Complex::new(scale, 0.0));
+                add_linear_plain_par::<true, false, true, false, false>(
+                    self.points,
+                    &[],
+                    Complex::new(scale, 0.0),
+                    tuning,
+                    budget,
+                );
             }
             self.err = SpectrumError::POISON;
             return;
@@ -823,11 +865,16 @@ impl Spectrum<'_> {
             return;
         }
         if scale == -1.0 {
-            neg_run(self.points);
+            neg_run_par(self.points, tuning, budget);
             return;
         }
-        let (sum_sq, max_sq) =
-            add_linear_plain::<true, false, true, false, false>(self.points, &[], Complex::new(scale, 0.0));
+        let (sum_sq, max_sq) = add_linear_plain_par::<true, false, true, false, false>(
+            self.points,
+            &[],
+            Complex::new(scale, 0.0),
+            tuning,
+            budget,
+        );
         self.max_sq.set(max_sq);
         self.err.scale_real(self.plan.size, scale);
         self.err.tighten_measured(self.plan.size, sum_sq, max_sq);
@@ -835,9 +882,11 @@ impl Spectrum<'_> {
 
     /// `self *= scale` for a complex scalar `scale`.
     pub fn scale_complex(&mut self, scale: Complex) {
+        let tuning = &self.plan.tuning;
+        let budget = par::effective_threads(tuning);
         if !(scale.re.is_finite() && scale.im.is_finite()) {
             if self.reach != 0 {
-                add_linear_plain::<true, true, true, false, false>(self.points, &[], scale);
+                add_linear_plain_par::<true, true, true, false, false>(self.points, &[], scale, tuning, budget);
             }
             self.err = SpectrumError::POISON;
             self.max_sq.forget();
@@ -850,7 +899,7 @@ impl Spectrum<'_> {
         if self.reach == 0 {
             return;
         }
-        let (sum_sq, max_sq) = add_linear_plain::<true, true, true, false, false>(self.points, &[], scale);
+        let (sum_sq, max_sq) = add_linear_plain_par::<true, true, true, false, false>(self.points, &[], scale, tuning, budget);
         self.max_sq.set(max_sq);
         self.err.scale_complex(self.plan.size, scale);
         self.err.tighten_measured(self.plan.size, sum_sq, max_sq);
@@ -865,8 +914,10 @@ impl Spectrum<'_> {
         let n = self.plan.size;
         let d = shift % n;
         if d != 0 {
+            let tuning = &self.plan.tuning;
+            let budget = par::effective_threads(tuning);
             let (_, _, sum_sq, max_sq) =
-                add_shifted::<true, true, true, false, false>(self.points, &[], &[], d, 1.0, self.plan.tuning.twist_run);
+                add_shifted_par::<true, true, true, false, false>(self.points, &[], &[], d, 1.0, tuning, budget);
             self.max_sq.set(max_sq);
             self.err.shift_in_place(n, sum_sq, max_sq);
         }
@@ -907,22 +958,23 @@ impl Spectrum<'_> {
         let reach = x.reach.saturating_add(shift);
         let fresh = self.reach == 0;
         debug_assert!(!fresh || self.err.is_finite(), "a poisoned zero spectrum taken as fresh");
+        let tuning = &self.plan.tuning;
+        let budget = par::effective_threads(tuning);
         let (sum_sq, max_sq) = if d == 0 {
             let sc = Complex::new(signed_scale, 0.0);
             match (fresh, signed_scale == 1.0, signed_scale == -1.0) {
-                (true, true, _) => add_linear_plain::<false, false, true, true, false>(self.points, x.points, sc),
-                (true, _, true) => add_linear_plain::<false, false, true, true, true>(self.points, x.points, sc),
-                (true, _, _) => add_linear_plain::<false, false, true, false, false>(self.points, x.points, sc),
-                (false, true, _) => add_linear_plain::<false, false, false, true, false>(self.points, x.points, sc),
-                (false, _, true) => add_linear_plain::<false, false, false, true, true>(self.points, x.points, sc),
-                (false, _, _) => add_linear_plain::<false, false, false, false, false>(self.points, x.points, sc),
+                (true, true, _) => add_linear_plain_par::<false, false, true, true, false>(self.points, x.points, sc, tuning, budget),
+                (true, _, true) => add_linear_plain_par::<false, false, true, true, true>(self.points, x.points, sc, tuning, budget),
+                (true, _, _) => add_linear_plain_par::<false, false, true, false, false>(self.points, x.points, sc, tuning, budget),
+                (false, true, _) => add_linear_plain_par::<false, false, false, true, false>(self.points, x.points, sc, tuning, budget),
+                (false, _, true) => add_linear_plain_par::<false, false, false, true, true>(self.points, x.points, sc, tuning, budget),
+                (false, _, _) => add_linear_plain_par::<false, false, false, false, false>(self.points, x.points, sc, tuning, budget),
             }
         } else {
-            let run = self.plan.tuning.twist_run;
             let (_, _, s, m) = if fresh {
-                add_shifted::<true, false, true, false, false>(self.points, x.points, &[], d, signed_scale, run)
+                add_shifted_par::<true, false, true, false, false>(self.points, x.points, &[], d, signed_scale, tuning, budget)
             } else {
-                add_shifted::<true, false, false, false, false>(self.points, x.points, &[], d, signed_scale, run)
+                add_shifted_par::<true, false, false, false, false>(self.points, x.points, &[], d, signed_scale, tuning, budget)
             };
             (s, m)
         };
@@ -976,12 +1028,15 @@ impl Spectrum<'_> {
         if self.reach == 0 {
             return;
         }
+        let tuning = &self.plan.tuning;
+        let budget = par::effective_threads(tuning);
         let (max_sq_x, _, sum_sq, max_sq) = match self.max_sq.get() {
             Some(m) => {
-                let (_, _, sum_sq, max_sq) = add_plain::<true, true, true, false, true, false, false>(self.points, &[], &[], 1.0);
+                let (_, _, sum_sq, max_sq) =
+                    add_plain_par::<true, true, true, false, true, false, false>(self.points, &[], &[], 1.0, tuning, budget);
                 (m, m, sum_sq, max_sq)
             }
-            None => add_plain::<true, true, true, false, true, false, true>(self.points, &[], &[], 1.0),
+            None => add_plain_par::<true, true, true, false, true, false, true>(self.points, &[], &[], 1.0, tuning, budget),
         };
         self.max_sq.set(max_sq);
         self.err = SpectrumError::product(self.err, self.err, self.plan.size, true, max_sq_x, max_sq_x, sum_sq, max_sq);
@@ -1022,14 +1077,16 @@ impl Spectrum<'_> {
             }
             return;
         }
+        let tuning = &self.plan.tuning;
+        let budget = par::effective_threads(tuning);
         let (max_sq_x, max_sq_y, sum_sq, max_sq) = match (self.max_sq.get(), y.max_sq.get()) {
             (Some(mx), Some(my)) => {
                 let (_, _, sum_sq, max_sq) =
-                    add_plain::<true, true, false, CONJ, true, false, false>(self.points, &[], y.points, 1.0);
+                    add_plain_par::<true, true, false, CONJ, true, false, false>(self.points, &[], y.points, 1.0, tuning, budget);
                 (mx, my, sum_sq, max_sq)
             }
             _ => {
-                let m = add_plain::<true, true, false, CONJ, true, false, true>(self.points, &[], y.points, 1.0);
+                let m = add_plain_par::<true, true, false, CONJ, true, false, true>(self.points, &[], y.points, 1.0, tuning, budget);
                 y.max_sq.record(m.1);
                 m
             }
@@ -1082,16 +1139,17 @@ impl Spectrum<'_> {
         let fresh = self.reach == 0;
         debug_assert!(!fresh || self.err.is_finite(), "a poisoned zero spectrum taken as fresh");
         let yp: &[Complex] = if SQR { &[] } else { y.points };
-        let run = self.plan.tuning.twist_run;
+        let tuning = &self.plan.tuning;
+        let budget = par::effective_threads(tuning);
         let known = (x.max_sq.get(), if SQR { x.max_sq.get() } else { y.max_sq.get() });
         let (max_sq_x, max_sq_y, sum_sq, max_sq) = match known {
             (Some(mx), Some(my)) => {
                 let (_, _, sum_sq, max_sq) =
-                    bilinear_kernel::<SQR, CONJ, false>(self.points, x.points, yp, fresh, d, signed_scale, run);
+                    bilinear_kernel::<SQR, CONJ, false>(self.points, x.points, yp, fresh, d, signed_scale, tuning, budget);
                 (mx, my, sum_sq, max_sq)
             }
             _ => {
-                let m = bilinear_kernel::<SQR, CONJ, true>(self.points, x.points, yp, fresh, d, signed_scale, run);
+                let m = bilinear_kernel::<SQR, CONJ, true>(self.points, x.points, yp, fresh, d, signed_scale, tuning, budget);
                 x.max_sq.record(m.0);
                 if !SQR {
                     y.max_sq.record(m.1);
@@ -1140,28 +1198,29 @@ fn bilinear_kernel<const SQR: bool, const CONJ: bool, const TRACK: bool>(
     fresh: bool,
     d: usize,
     signed_scale: f64,
-    run: usize,
+    tuning: &Tuning,
+    budget: usize,
 ) -> (f64, f64, f64, f64) {
     if CONJ {
         if fresh {
-            add_plain::<false, true, false, true, true, false, TRACK>(acc, x, y, 1.0)
+            add_plain_par::<false, true, false, true, true, false, TRACK>(acc, x, y, 1.0, tuning, budget)
         } else {
-            add_plain::<false, false, false, true, true, false, TRACK>(acc, x, y, 1.0)
+            add_plain_par::<false, false, false, true, true, false, TRACK>(acc, x, y, 1.0, tuning, budget)
         }
     } else if d == 0 {
         let sc = signed_scale;
         match (fresh, sc == 1.0, sc == -1.0) {
-            (true, true, _) => add_plain::<false, true, SQR, false, true, false, TRACK>(acc, x, y, sc),
-            (true, _, true) => add_plain::<false, true, SQR, false, true, true, TRACK>(acc, x, y, sc),
-            (true, _, _) => add_plain::<false, true, SQR, false, false, false, TRACK>(acc, x, y, sc),
-            (false, true, _) => add_plain::<false, false, SQR, false, true, false, TRACK>(acc, x, y, sc),
-            (false, _, true) => add_plain::<false, false, SQR, false, true, true, TRACK>(acc, x, y, sc),
-            (false, _, _) => add_plain::<false, false, SQR, false, false, false, TRACK>(acc, x, y, sc),
+            (true, true, _) => add_plain_par::<false, true, SQR, false, true, false, TRACK>(acc, x, y, sc, tuning, budget),
+            (true, _, true) => add_plain_par::<false, true, SQR, false, true, true, TRACK>(acc, x, y, sc, tuning, budget),
+            (true, _, _) => add_plain_par::<false, true, SQR, false, false, false, TRACK>(acc, x, y, sc, tuning, budget),
+            (false, true, _) => add_plain_par::<false, false, SQR, false, true, false, TRACK>(acc, x, y, sc, tuning, budget),
+            (false, _, true) => add_plain_par::<false, false, SQR, false, true, true, TRACK>(acc, x, y, sc, tuning, budget),
+            (false, _, _) => add_plain_par::<false, false, SQR, false, false, false, TRACK>(acc, x, y, sc, tuning, budget),
         }
     } else if fresh {
-        add_shifted::<false, false, true, SQR, TRACK>(acc, x, y, d, signed_scale, run)
+        add_shifted_par::<false, false, true, SQR, TRACK>(acc, x, y, d, signed_scale, tuning, budget)
     } else {
-        add_shifted::<false, false, false, SQR, TRACK>(acc, x, y, d, signed_scale, run)
+        add_shifted_par::<false, false, false, SQR, TRACK>(acc, x, y, d, signed_scale, tuning, budget)
     }
 }
 
@@ -1343,8 +1402,31 @@ by_arch!(
     fn load_complex_raw<>(src: &[Complex], dst: &mut [Complex]) -> (Dd, Dd, f64, bool, bool) => load_complex_raw_on
 );
 
+#[cfg(all(test, feature = "std"))]
 fn load_complex_and_norms(src: &[Complex], dst: &mut [Complex]) -> (f64, f64, bool, bool, bool) {
     let (sum_sq, sum_l1, max_abs, exact_int, exact_real) = load_complex_raw(src, dst);
+    let (norm2, norm1, exact_int, all_zero) = finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |c, scale| {
+        let (r, i) = (c.re * scale, c.im * scale);
+        r * r + i * i
+    });
+    (norm2, norm1, exact_int, exact_real && norm2.is_finite(), all_zero)
+}
+
+fn load_complex_and_norms_par(
+    src: &[Complex],
+    dst: &mut [Complex],
+    tuning: &Tuning,
+    budget: usize,
+) -> (f64, f64, bool, bool, bool) {
+    let n = src.len();
+    let workers = par::linear_workers(n, budget, tuning);
+    let (sum_sq, sum_l1, max_abs, exact_int, exact_real) = par::reduce_slab_mut(
+        &mut dst[..n],
+        NORM_BLOCK,
+        workers,
+        |start, out| load_complex_raw(&src[start..start + out.len()], out),
+        |l, r| (l.0.add(r.0), l.1.add(r.1), max_nan(l.2, r.2), l.3 && r.3, l.4 && r.4),
+    );
     let (norm2, norm1, exact_int, all_zero) = finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |c, scale| {
         let (r, i) = (c.re * scale, c.im * scale);
         r * r + i * i
@@ -1429,6 +1511,7 @@ unsafe fn load_real_raw_on<V: Lanes>(src: &[f64], dst: &mut [Complex]) -> (Dd, D
 
 by_arch!(fn load_real_raw<>(src: &[f64], dst: &mut [Complex]) -> (Dd, Dd, f64, bool) => load_real_raw_on);
 
+#[cfg(all(test, feature = "std"))]
 fn load_real_and_norms(src: &[f64], dst: &mut [Complex]) -> (f64, f64, bool, bool) {
     let (sum_sq, sum_l1, max_abs, exact_int) = load_real_raw(src, dst);
     finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |&v, scale| {
@@ -1437,12 +1520,25 @@ fn load_real_and_norms(src: &[f64], dst: &mut [Complex]) -> (f64, f64, bool, boo
     })
 }
 
-// Load `src` as `v as f64` with norms of the loaded values and of the quantization `q = v - fl(v)`.
-// `exact_int` stays true exactly when every `q == 0`, i.e. every value converts exactly (all of
-// `|v| <= 2^53`, and larger multiples of their ulp such as `2^54` or `i64::MIN`), matching
-// `forward_real` on the same `f64`s.
+fn load_real_and_norms_par(src: &[f64], dst: &mut [Complex], tuning: &Tuning, budget: usize) -> (f64, f64, bool, bool) {
+    let n = src.len();
+    let workers = par::linear_workers(n, budget, tuning);
+    let (sum_sq, sum_l1, max_abs, exact_int) = par::reduce_slab_mut(
+        &mut dst[..n],
+        NORM_BLOCK,
+        workers,
+        |start, out| load_real_raw(&src[start..start + out.len()], out),
+        |l, r| (l.0.add(r.0), l.1.add(r.1), max_nan(l.2, r.2), l.3 && r.3),
+    );
+    finish_float_norms(src, sum_sq, sum_l1, max_abs, exact_int, |&v, scale| {
+        let r = v * scale;
+        r * r
+    })
+}
+
+// Load `src` as `v as f64` with blocked `(sum_sq, sum_l1, q_sq, q_l1, exact_int, all_zero)`.
 #[inline(always)]
-unsafe fn load_i64_and_norms_on<V: Lanes>(src: &[i64], dst: &mut [Complex]) -> (f64, f64, f64, f64, bool, bool) {
+unsafe fn load_i64_raw_on<V: Lanes>(src: &[i64], dst: &mut [Complex]) -> (Dd, Dd, Dd, Dd, bool, bool) {
     const MAX_EXACT_U64: u64 = 1u64 << 53;
     debug_assert!(dst.len() >= src.len());
     let (mut sum_sq, mut sum_l1, mut q_sq, mut q_l1) = (Dd::ZERO, Dd::ZERO, Dd::ZERO, Dd::ZERO);
@@ -1513,6 +1609,15 @@ unsafe fn load_i64_and_norms_on<V: Lanes>(src: &[i64], dst: &mut [Complex]) -> (
         }
         off += len;
     }
+    (sum_sq, sum_l1, q_sq, q_l1, exact_int, all_zero)
+}
+
+by_arch!(
+    fn load_i64_raw<>(src: &[i64], dst: &mut [Complex]) -> (Dd, Dd, Dd, Dd, bool, bool) => load_i64_raw_on
+);
+
+#[inline(always)]
+fn finish_i64_norms((sum_sq, sum_l1, q_sq, q_l1, exact_int, all_zero): (Dd, Dd, Dd, Dd, bool, bool)) -> (f64, f64, f64, f64, bool, bool) {
     if all_zero {
         return (0.0, 0.0, 0.0, 0.0, true, true);
     }
@@ -1523,9 +1628,28 @@ unsafe fn load_i64_and_norms_on<V: Lanes>(src: &[i64], dst: &mut [Complex]) -> (
     (norm2, norm1, quant2, quant1, exact_int, false)
 }
 
-by_arch!(
-    fn load_i64_and_norms<>(src: &[i64], dst: &mut [Complex]) -> (f64, f64, f64, f64, bool, bool) => load_i64_and_norms_on
-);
+#[cfg(all(test, feature = "std"))]
+fn load_i64_and_norms(src: &[i64], dst: &mut [Complex]) -> (f64, f64, f64, f64, bool, bool) {
+    finish_i64_norms(load_i64_raw(src, dst))
+}
+
+fn load_i64_and_norms_par(
+    src: &[i64],
+    dst: &mut [Complex],
+    tuning: &Tuning,
+    budget: usize,
+) -> (f64, f64, f64, f64, bool, bool) {
+    let n = src.len();
+    let workers = par::linear_workers(n, budget, tuning);
+    let raw = par::reduce_slab_mut(
+        &mut dst[..n],
+        NORM_BLOCK,
+        workers,
+        |start, out| load_i64_raw(&src[start..start + out.len()], out),
+        |l, r| (l.0.add(r.0), l.1.add(r.1), l.2.add(r.2), l.3.add(r.3), l.4 && r.4, l.5 && r.5),
+    );
+    finish_i64_norms(raw)
+}
 
 // Fused blocked `(sum_sq, max_sq)` accumulator for SIMD kernels.
 struct NormAcc {
@@ -1549,8 +1673,8 @@ impl NormAcc {
     }
 
     #[inline(always)]
-    fn finish(self) -> (f64, f64) {
-        (self.sum.hi + self.sum.lo, self.max_sq)
+    fn into_raw(self) -> (Dd, f64) {
+        (self.sum, self.max_sq)
     }
 }
 
@@ -1576,6 +1700,11 @@ unsafe fn neg_on<V: Lanes>(a: &mut [Complex]) {
 
 by_arch!(fn neg_run<>(a: &mut [Complex]) => neg_on);
 
+fn neg_run_par(a: &mut [Complex], tuning: &Tuning, budget: usize) {
+    let workers = par::linear_workers(a.len(), budget, tuning);
+    par::for_each_slab_mut(a, PAR_SLAB_ALIGN, workers, |_, slice| neg_run(slice));
+}
+
 #[inline(always)]
 unsafe fn conj_on<V: Lanes>(a: &mut [Complex]) {
     let len = a.len();
@@ -1595,6 +1724,11 @@ unsafe fn conj_on<V: Lanes>(a: &mut [Complex]) {
 }
 
 by_arch!(fn conj_run<>(a: &mut [Complex]) => conj_on);
+
+fn conj_run_par(a: &mut [Complex], tuning: &Tuning, budget: usize) {
+    let workers = par::linear_workers(a.len(), budget, tuning);
+    par::for_each_slab_mut(a, PAR_SLAB_ALIGN, workers, |_, slice| conj_run(slice));
+}
 
 // Combine `(p_re, p_im)` into `acc` under `FRESH`, `UNIT` (`|scale| == 1.0`), and `NEG` (`scale == -1.0`).
 #[inline(always)]
@@ -1632,7 +1766,7 @@ unsafe fn add_linear_plain_on<
     acc: &mut [Complex],
     x: &[Complex],
     scale: Complex,
-) -> (f64, f64) {
+) -> (Dd, f64) {
     debug_assert!(IN_PLACE || x.len() == acc.len());
     let mut norm = NormAcc::ZERO;
     let sv = V::splat(scale.re);
@@ -1686,19 +1820,46 @@ unsafe fn add_linear_plain_on<
         }
         off += len;
     }
-    norm.finish()
+    norm.into_raw()
 }
 
 by_arch!(
-    fn add_linear_plain<const IN_PLACE: bool, const COMPLEX_SCALE: bool, const FRESH: bool, const UNIT: bool, const NEG: bool>(
+    fn add_linear_plain_raw<const IN_PLACE: bool, const COMPLEX_SCALE: bool, const FRESH: bool, const UNIT: bool, const NEG: bool>(
         acc: &mut [Complex],
         x: &[Complex],
         scale: Complex,
-    ) -> (f64, f64) => add_linear_plain_on
+    ) -> (Dd, f64) => add_linear_plain_on
 );
 
+fn add_linear_plain_par<
+    const IN_PLACE: bool,
+    const COMPLEX_SCALE: bool,
+    const FRESH: bool,
+    const UNIT: bool,
+    const NEG: bool,
+>(
+    acc: &mut [Complex],
+    x: &[Complex],
+    scale: Complex,
+    tuning: &Tuning,
+    budget: usize,
+) -> (f64, f64) {
+    let workers = par::linear_workers(acc.len(), budget, tuning);
+    let (sum, max_sq) = par::reduce_slab_mut(
+        acc,
+        NORM_BLOCK,
+        workers,
+        |start, a_sub| {
+            let x_sub = if IN_PLACE { &[] } else { &x[start..start + a_sub.len()] };
+            add_linear_plain_raw::<IN_PLACE, COMPLEX_SCALE, FRESH, UNIT, NEG>(a_sub, x_sub, scale)
+        },
+        |l, r| (l.0.add(r.0), max_nan(l.1, r.1)),
+    );
+    (sum.hi + sum.lo, max_sq)
+}
+
 // Plain (`d == 0`) pointwise (`IN_PLACE`) or bilinear/square/conjugate accumulation with fused norms:
-// `(max_sq_x, max_sq_y, sum_sq, max_sq)`, the operands' maxima measured only under `TRACK` (else 0).
+// `(max_sq_x, max_sq_y, sum_sq_dd, max_sq)`, the operands' maxima measured only under `TRACK` (else 0).
 #[inline(always)]
 unsafe fn add_plain_on<
     V: Lanes,
@@ -1714,7 +1875,7 @@ unsafe fn add_plain_on<
     x: &[Complex],
     y: &[Complex],
     scale: f64,
-) -> (f64, f64, f64, f64) {
+) -> (f64, f64, Dd, f64) {
     debug_assert!((IN_PLACE || x.len() == acc.len()) && (SQR || y.len() == acc.len()));
     let mut norm = NormAcc::ZERO;
     let (mut max_x, mut max_y) = (0.0f64, 0.0f64);
@@ -1798,18 +1959,70 @@ unsafe fn add_plain_on<
         }
         off += len;
     }
-    let (sum_sq, max_sq) = norm.finish();
+    let (sum_sq, max_sq) = norm.into_raw();
     (max_x, if SQR { max_x } else { max_y }, sum_sq, max_sq)
 }
 
 by_arch!(
-    fn add_plain<const IN_PLACE: bool, const FRESH: bool, const SQR: bool, const CONJ: bool, const UNIT: bool, const NEG: bool, const TRACK: bool>(
+    fn add_plain_raw<const IN_PLACE: bool, const FRESH: bool, const SQR: bool, const CONJ: bool, const UNIT: bool, const NEG: bool, const TRACK: bool>(
         acc: &mut [Complex],
         x: &[Complex],
         y: &[Complex],
         scale: f64,
-    ) -> (f64, f64, f64, f64) => add_plain_on
+    ) -> (f64, f64, Dd, f64) => add_plain_on
 );
+
+#[cfg(all(test, feature = "std"))]
+fn add_plain<
+    const IN_PLACE: bool,
+    const FRESH: bool,
+    const SQR: bool,
+    const CONJ: bool,
+    const UNIT: bool,
+    const NEG: bool,
+    const TRACK: bool,
+>(
+    acc: &mut [Complex],
+    x: &[Complex],
+    y: &[Complex],
+    scale: f64,
+) -> (f64, f64, f64, f64) {
+    let (mx, my, sum, msq) = add_plain_raw::<IN_PLACE, FRESH, SQR, CONJ, UNIT, NEG, TRACK>(acc, x, y, scale);
+    (mx, my, sum.hi + sum.lo, msq)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_plain_par<
+    const IN_PLACE: bool,
+    const FRESH: bool,
+    const SQR: bool,
+    const CONJ: bool,
+    const UNIT: bool,
+    const NEG: bool,
+    const TRACK: bool,
+>(
+    acc: &mut [Complex],
+    x: &[Complex],
+    y: &[Complex],
+    scale: f64,
+    tuning: &Tuning,
+    budget: usize,
+) -> (f64, f64, f64, f64) {
+    let workers = par::linear_workers(acc.len(), budget, tuning);
+    let (mx, my, sum, msq) = par::reduce_slab_mut(
+        acc,
+        NORM_BLOCK,
+        workers,
+        |start, a_sub| {
+            let len = a_sub.len();
+            let x_sub = if IN_PLACE { &[] } else { &x[start..start + len] };
+            let y_sub = if SQR { &[] } else { &y[start..start + len] };
+            add_plain_raw::<IN_PLACE, FRESH, SQR, CONJ, UNIT, NEG, TRACK>(a_sub, x_sub, y_sub, scale)
+        },
+        |l, r| (max_nan(l.0, r.0), max_nan(l.1, r.1), l.2.add(r.2), max_nan(l.3, r.3)),
+    );
+    (mx, my, sum.hi + sum.lo, msq)
+}
 
 // -----------------------------------------------------------------------------
 // Compensated double-double stages'-order twist roots (`<= BETA` per factor, `<= BETA_W` combined)
@@ -2092,6 +2305,19 @@ pub(crate) struct RunTwists {
     buf: [MaybeUninit<Complex>; MAX_TWIST_RUN],
 }
 
+// Per-worker cache of the last materialized twist run for parallel `&RunTwists::at_with`.
+pub(crate) struct TwistCursor {
+    filled: usize,
+    buf: [MaybeUninit<Complex>; MAX_TWIST_RUN],
+}
+
+impl TwistCursor {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        TwistCursor { filled: usize::MAX, buf: [MaybeUninit::uninit(); MAX_TWIST_RUN] }
+    }
+}
+
 impl RunTwists {
     // The twists of `n` points for a shift of `d` points, `scale` folded in, in `out`. Built for the
     // backend `by_arch!` dispatches to now, which must read them (`at`).
@@ -2121,33 +2347,54 @@ impl RunTwists {
         self.run
     }
 
+    #[inline(always)]
+    unsafe fn fill_run<V: Lanes>(&self, run_idx: usize, dst: *mut Complex) {
+        let run = self.run;
+        let bases = &self.bases;
+        assert_eq!(bases.lanes, V::N, "twists built for another backend");
+        debug_assert!(bases.prescaled);
+        let p = run_idx * run;
+        let base = bases.base::<V>(p / bases.core, (p % bases.core) / run);
+        let bv = (V::splat(base.re), V::splat(base.im));
+        let tp = self.t_run.as_ptr() as *const Complex;
+        let tf = tp as *const f64;
+        let whole = run - run % V::N;
+        let mut i = 0;
+        while i < whole {
+            let w = cmul((V::load(tf.add(2 * i)), V::load(tf.add(2 * i + V::N))), bv);
+            V::store_complex(dst.add(i), w.0, w.1);
+            i += V::N;
+        }
+        while i < run {
+            *dst.add(i) = *tp.add(i) * base;
+            i += 1;
+        }
+    }
+
     // The twist at position `p` and those after it to the end of its run, valid until the next call.
     #[inline(always)]
     pub(crate) unsafe fn at<V: Lanes>(&mut self, p: usize) -> *const Complex {
         let run = self.run;
-        if p / run != self.filled {
-            let bases = &self.bases;
-            assert_eq!(bases.lanes, V::N, "twists built for another backend");
-            debug_assert!(bases.prescaled);
-            let base = bases.base::<V>(p / bases.core, (p % bases.core) / run);
-            let bv = (V::splat(base.re), V::splat(base.im));
-            let tp = self.t_run.as_ptr() as *const Complex;
-            let tf = tp as *const f64;
-            let oo = self.buf.as_mut_ptr() as *mut Complex;
-            let whole = run - run % V::N;
-            let mut i = 0;
-            while i < whole {
-                let w = cmul((V::load(tf.add(2 * i)), V::load(tf.add(2 * i + V::N))), bv);
-                V::store_complex(oo.add(i), w.0, w.1);
-                i += V::N;
-            }
-            while i < run {
-                *oo.add(i) = *tp.add(i) * base;
-                i += 1;
-            }
-            self.filled = p / run;
+        let run_idx = p / run;
+        if run_idx != self.filled {
+            let dst = self.buf.as_mut_ptr() as *mut Complex;
+            self.fill_run::<V>(run_idx, dst);
+            self.filled = run_idx;
         }
         (self.buf.as_ptr() as *const Complex).add(p % run)
+    }
+
+    // Shared-read variant of `at`, materializing into caller-owned `cursor` (for parallel workers).
+    #[inline(always)]
+    pub(crate) unsafe fn at_with<V: Lanes>(&self, cursor: &mut TwistCursor, p: usize) -> *const Complex {
+        let run = self.run;
+        let run_idx = p / run;
+        if run_idx != cursor.filled {
+            let dst = cursor.buf.as_mut_ptr() as *mut Complex;
+            self.fill_run::<V>(run_idx, dst);
+            cursor.filled = run_idx;
+        }
+        (cursor.buf.as_ptr() as *const Complex).add(p % run)
     }
 }
 
@@ -2161,44 +2408,9 @@ unsafe fn run_twist_test_on<V: Lanes>(twists: &mut RunTwists, p: usize) -> Compl
 #[cfg(test)]
 by_arch!(pub(crate) fn run_twist_test<>(twists: &mut RunTwists, p: usize) -> Complex => run_twist_test_on);
 
-// Shifted in-place (`IN_PLACE`), degree-1 linear (`LINEAR`), or bilinear/square (`!LINEAR`) accumulation:
-// `(max_sq_x, max_sq_y, sum_sq, max_sq)`, the operands' maxima measured only under `!LINEAR && TRACK` (else 0).
-#[inline(always)]
-unsafe fn add_shifted_on<
-    V: Lanes,
-    const LINEAR: bool,
-    const IN_PLACE: bool,
-    const FRESH: bool,
-    const SQR: bool,
-    const TRACK: bool,
->(
-    acc: &mut [Complex],
-    x: &[Complex],
-    y: &[Complex],
-    d: usize,
-    scale: f64,
-    twist_run: usize,
-) -> (f64, f64, f64, f64) {
-    let n = acc.len();
-    let (part, twos) = size_parts(n).expect("valid transform size");
-    let run = twist_run.min(1usize << twos);
-    let mut t_buf = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN];
-    let t_run = &mut t_buf[..run];
-    let mut bases_slot = MaybeUninit::<ShiftBases>::uninit();
-    init_shift_bases(&mut bases_slot, n, part, twos, t_run, d, scale);
-    let bases = bases_slot.assume_init_ref();
-    debug_assert_eq!(bases.lanes, V::N);
-    let tp = t_run.as_ptr() as *const Complex;
-    if bases.prescaled {
-        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, TRACK, true>(acc, x, y, bases, tp, run, scale)
-    } else {
-        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, TRACK, false>(acc, x, y, bases, tp, run, scale)
-    }
-}
-
-// The twisted runs of `add_shifted_on`. `PRESCALED`: `scale` is folded into every base, and a fused
-// `cmadd(p, w)` accumulates (`SHIFT_*`). `!PRESCALED`: the bases have unit modulus and `scale` multiplies
-// `pw = cmul(p, w)`: fresh `pw * s`, accumulate `fma(pw, s, a)` (`SHIFT_POST_*`).
+// The twisted runs `run_range` of a shifted accumulation. `PRESCALED`: `scale` is folded into every
+// base, and a fused `cmadd(p, w)` accumulates (`SHIFT_*`). `!PRESCALED`: the bases have unit modulus
+// and `scale` multiplies `pw = cmul(p, w)`: fresh `pw * s`, accumulate `fma(pw, s, a)` (`SHIFT_POST_*`).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn add_shifted_runs_on<
@@ -2210,130 +2422,227 @@ unsafe fn add_shifted_runs_on<
     const TRACK: bool,
     const PRESCALED: bool,
 >(
-    acc: &mut [Complex],
-    x: &[Complex],
-    y: &[Complex],
+    ap: *mut Complex,
+    xp: *const Complex,
+    yp: *const Complex,
     bases: &ShiftBases,
     tp: *const Complex,
     run: usize,
     scale: f64,
-) -> (f64, f64, f64, f64) {
+    (run_lo, run_hi): (usize, usize),
+) -> (f64, f64, Dd, f64) {
+    debug_assert_eq!(bases.lanes, V::N);
     let step = 2 * V::N;
     let whole2 = run - run % step;
     let whole = run - run % V::N;
     let tf = tp as *const f64;
     let sv = V::splat(scale);
-    let ap = acc.as_mut_ptr();
-    let xp = if IN_PLACE { ap as *const Complex } else { x.as_ptr() };
-    let yp = if LINEAR || SQR { xp } else { y.as_ptr() };
+    let xp = if IN_PLACE { ap as *const Complex } else { xp };
+    let yp = if LINEAR || SQR { xp } else { yp };
+    let rpb = bases.runs_per_block;
+    let rpb_shift = rpb.trailing_zeros();
+    let rpb_mask = rpb - 1;
     // NaN-propagating, so a NaN operand reaches `bound::mul_add_term` (COR-H1).
     use crate::simd::max_nan;
     let mut norm = NormAcc::ZERO;
     let (mut max_x, mut max_y) = (0.0f64, 0.0f64);
-    for b in 0..bases.odd {
-        let block_off = b * bases.core;
-        for h in 0..bases.runs_per_block {
-            let base = bases.base::<V>(b, h);
-            let bv = (V::splat(base.re), V::splat(base.im));
-            let at = block_off + h * run;
-            let (ao, xo, yo) = (ap.add(at), xp.add(at), yp.add(at));
-            let (mut sum_v0, mut sum_v1) = (V::splat(0.0), V::splat(0.0));
-            let (mut max_v0, mut max_v1) = (V::splat(0.0), V::splat(0.0));
-            let (mut mx_v0, mut mx_v1) = (V::splat(0.0), V::splat(0.0));
-            let (mut my_v0, mut my_v1) = (V::splat(0.0), V::splat(0.0));
-            let mut i = 0;
-            macro_rules! step {
-                ($idx:expr, $sum:ident, $max:ident, $mx:ident, $my:ident) => {{
-                    let p = if LINEAR {
-                        V::load_complex(xo.add($idx))
-                    } else {
-                        let xv = V::load_complex(xo.add($idx));
-                        if TRACK {
-                            $mx = $mx.vmax(xv.0.fmadd(xv.0, xv.1.vmul(xv.1)));
-                        }
-                        if SQR {
-                            csqr(xv)
-                        } else {
-                            let yv = V::load_complex(yo.add($idx));
-                            if TRACK {
-                                $my = $my.vmax(yv.0.fmadd(yv.0, yv.1.vmul(yv.1)));
-                            }
-                            cmul(xv, yv)
-                        }
-                    };
-                    let w = cmul((V::load(tf.add(2 * $idx)), V::load(tf.add(2 * $idx + V::N))), bv);
-                    let (re, im) = if !PRESCALED {
-                        combine_scaled::<V, FRESH, false, false>(cmul(p, w), sv, ao.add($idx))
-                    } else if FRESH {
-                        cmul(p, w)
-                    } else {
-                        let a = V::load_complex(ao.add($idx));
-                        (p.1.fnmadd(w.1, p.0.fmadd(w.0, a.0)), p.1.fmadd(w.0, p.0.fmadd(w.1, a.1)))
-                    };
-                    V::store_complex(ao.add($idx), re, im);
-                    let sq = re.fmadd(re, im.vmul(im));
-                    $sum = $sum.vadd(sq);
-                    $max = $max.vmax(sq);
-                }};
-            }
-            while i < whole2 {
-                step!(i, sum_v0, max_v0, mx_v0, my_v0);
-                step!(i + V::N, sum_v1, max_v1, mx_v1, my_v1);
-                i += step;
-            }
-            while i < whole {
-                step!(i, sum_v0, max_v0, mx_v0, my_v0);
-                i += V::N;
-            }
-            norm.fold_vec(sum_v0.vadd(sum_v1), max_v0.vmax(max_v1));
-            if !LINEAR && TRACK {
-                max_x = max_nan(max_x, reduce_max_vec(mx_v0.vmax(mx_v1)));
-                if !SQR {
-                    max_y = max_nan(max_y, reduce_max_vec(my_v0.vmax(my_v1)));
-                }
-            }
-            while i < run {
-                let prod = if LINEAR {
-                    *xo.add(i)
+    for r in run_lo..run_hi {
+        let b = r >> rpb_shift;
+        let h = r & rpb_mask;
+        let base = bases.base::<V>(b, h);
+        let bv = (V::splat(base.re), V::splat(base.im));
+        let at = b * bases.core + h * run;
+        let (ao, xo, yo) = (ap.add(at), xp.add(at), yp.add(at));
+        let (mut sum_v0, mut sum_v1) = (V::splat(0.0), V::splat(0.0));
+        let (mut max_v0, mut max_v1) = (V::splat(0.0), V::splat(0.0));
+        let (mut mx_v0, mut mx_v1) = (V::splat(0.0), V::splat(0.0));
+        let (mut my_v0, mut my_v1) = (V::splat(0.0), V::splat(0.0));
+        let mut i = 0;
+        macro_rules! step {
+            ($idx:expr, $sum:ident, $max:ident, $mx:ident, $my:ident) => {{
+                let p = if LINEAR {
+                    V::load_complex(xo.add($idx))
                 } else {
-                    let xv = *xo.add(i);
+                    let xv = V::load_complex(xo.add($idx));
                     if TRACK {
-                        max_x = max_nan(max_x, xv.norm_sqr());
+                        $mx = $mx.vmax(xv.0.fmadd(xv.0, xv.1.vmul(xv.1)));
                     }
                     if SQR {
-                        let (re, im) = csqr::<f64>((xv.re, xv.im));
-                        Complex { re, im }
+                        csqr(xv)
                     } else {
-                        let yv = *yo.add(i);
+                        let yv = V::load_complex(yo.add($idx));
                         if TRACK {
-                            max_y = max_nan(max_y, yv.norm_sqr());
+                            $my = $my.vmax(yv.0.fmadd(yv.0, yv.1.vmul(yv.1)));
                         }
-                        xv * yv
+                        cmul(xv, yv)
                     }
                 };
-                let pw = prod * (*tp.add(i) * base);
-                let t = if PRESCALED { pw } else { pw.scale(scale) };
-                let out = if FRESH { t } else { *ao.add(i) + t };
-                *ao.add(i) = out;
-                norm.push_scalar(out.norm_sqr());
-                i += 1;
+                let w = cmul((V::load(tf.add(2 * $idx)), V::load(tf.add(2 * $idx + V::N))), bv);
+                let (re, im) = if !PRESCALED {
+                    combine_scaled::<V, FRESH, false, false>(cmul(p, w), sv, ao.add($idx))
+                } else if FRESH {
+                    cmul(p, w)
+                } else {
+                    let a = V::load_complex(ao.add($idx));
+                    (p.1.fnmadd(w.1, p.0.fmadd(w.0, a.0)), p.1.fmadd(w.0, p.0.fmadd(w.1, a.1)))
+                };
+                V::store_complex(ao.add($idx), re, im);
+                let sq = re.fmadd(re, im.vmul(im));
+                $sum = $sum.vadd(sq);
+                $max = $max.vmax(sq);
+            }};
+        }
+        while i < whole2 {
+            step!(i, sum_v0, max_v0, mx_v0, my_v0);
+            step!(i + V::N, sum_v1, max_v1, mx_v1, my_v1);
+            i += step;
+        }
+        while i < whole {
+            step!(i, sum_v0, max_v0, mx_v0, my_v0);
+            i += V::N;
+        }
+        norm.fold_vec(sum_v0.vadd(sum_v1), max_v0.vmax(max_v1));
+        if !LINEAR && TRACK {
+            max_x = max_nan(max_x, reduce_max_vec(mx_v0.vmax(mx_v1)));
+            if !SQR {
+                max_y = max_nan(max_y, reduce_max_vec(my_v0.vmax(my_v1)));
             }
         }
+        while i < run {
+            let prod = if LINEAR {
+                *xo.add(i)
+            } else {
+                let xv = *xo.add(i);
+                if TRACK {
+                    max_x = max_nan(max_x, xv.norm_sqr());
+                }
+                if SQR {
+                    let (re, im) = csqr::<f64>((xv.re, xv.im));
+                    Complex { re, im }
+                } else {
+                    let yv = *yo.add(i);
+                    if TRACK {
+                        max_y = max_nan(max_y, yv.norm_sqr());
+                    }
+                    xv * yv
+                }
+            };
+            let pw = prod * (*tp.add(i) * base);
+            let t = if PRESCALED { pw } else { pw.scale(scale) };
+            let out = if FRESH { t } else { *ao.add(i) + t };
+            *ao.add(i) = out;
+            norm.push_scalar(out.norm_sqr());
+            i += 1;
+        }
     }
-    let (sum_sq, max_sq) = norm.finish();
+    let (sum_sq, max_sq) = norm.into_raw();
     (max_x, if SQR { max_x } else { max_y }, sum_sq, max_sq)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn add_shifted_dispatch_on<
+    V: Lanes,
+    const LINEAR: bool,
+    const IN_PLACE: bool,
+    const FRESH: bool,
+    const SQR: bool,
+    const TRACK: bool,
+>(
+    ap: *mut Complex,
+    xp: *const Complex,
+    yp: *const Complex,
+    bases: &ShiftBases,
+    tp: *const Complex,
+    run: usize,
+    scale: f64,
+    run_range: (usize, usize),
+) -> (f64, f64, Dd, f64) {
+    if bases.prescaled {
+        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, TRACK, true>(ap, xp, yp, bases, tp, run, scale, run_range)
+    } else {
+        add_shifted_runs_on::<V, LINEAR, IN_PLACE, FRESH, SQR, TRACK, false>(ap, xp, yp, bases, tp, run, scale, run_range)
+    }
+}
+
 by_arch!(
-    fn add_shifted<const LINEAR: bool, const IN_PLACE: bool, const FRESH: bool, const SQR: bool, const TRACK: bool>(
-        acc: &mut [Complex],
-        x: &[Complex],
-        y: &[Complex],
-        d: usize,
+    fn add_shifted_runs<const LINEAR: bool, const IN_PLACE: bool, const FRESH: bool, const SQR: bool, const TRACK: bool>(
+        ap: *mut Complex,
+        xp: *const Complex,
+        yp: *const Complex,
+        bases: &ShiftBases,
+        tp: *const Complex,
+        run: usize,
         scale: f64,
-        twist_run: usize,
-    ) -> (f64, f64, f64, f64) => add_shifted_on
+        run_range: (usize, usize),
+    ) -> (f64, f64, Dd, f64) => add_shifted_dispatch_on
 );
+
+#[allow(clippy::too_many_arguments)]
+fn add_shifted_par<
+    const LINEAR: bool,
+    const IN_PLACE: bool,
+    const FRESH: bool,
+    const SQR: bool,
+    const TRACK: bool,
+>(
+    acc: &mut [Complex],
+    x: &[Complex],
+    y: &[Complex],
+    d: usize,
+    scale: f64,
+    tuning: &Tuning,
+    budget: usize,
+) -> (f64, f64, f64, f64) {
+    let n = acc.len();
+    let (part, twos) = size_parts(n).expect("valid transform size");
+    let run = tuning.twist_run.min(1usize << twos);
+    let mut t_buf = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN];
+    let t_run = &mut t_buf[..run];
+    let mut bases_slot = MaybeUninit::<ShiftBases>::uninit();
+    init_shift_bases(&mut bases_slot, n, part, twos, t_run, d, scale);
+    // SAFETY: `init_shift_bases` initializes all fields of `bases_slot` and `t_run[..run]`.
+    let bases = unsafe { bases_slot.assume_init_ref() };
+    let total_runs = bases.odd * bases.runs_per_block;
+    let (ap, xp, yp, tp) = (
+        SendMutPtr(acc.as_mut_ptr()),
+        SendPtr(x.as_ptr()),
+        SendPtr(y.as_ptr()),
+        SendPtr(t_run.as_ptr() as *const Complex),
+    );
+    let workers = par::linear_workers(n, budget, tuning);
+    let (mx, my, sum, msq) = if workers <= 1 || total_runs < 2 {
+        add_shifted_runs::<LINEAR, IN_PLACE, FRESH, SQR, TRACK>(
+            ap.get(),
+            xp.get(),
+            yp.get(),
+            bases,
+            tp.get(),
+            run,
+            scale,
+            (0, total_runs),
+        )
+    } else {
+        par::reduce_range(
+            total_runs,
+            workers,
+            |lo, hi| {
+                add_shifted_runs::<LINEAR, IN_PLACE, FRESH, SQR, TRACK>(
+                    ap.get(),
+                    xp.get(),
+                    yp.get(),
+                    bases,
+                    tp.get(),
+                    run,
+                    scale,
+                    (lo, hi),
+                )
+            },
+            |l, r| (max_nan(l.0, r.0), max_nan(l.1, r.1), l.2.add(r.2), max_nan(l.3, r.3)),
+        )
+    };
+    (mx, my, sum.hi + sum.lo, msq)
+}
 
 // -----------------------------------------------------------------------------
 // SIMD inversion scaling & certified rounding kernels
@@ -2414,6 +2723,35 @@ by_arch!(
         inv_s: f64,
     ) -> (f64, f64) => scale_round_complex_on
 );
+
+fn scale_round_complex_par<const ROUND: bool, const CHECK: bool, const CHECK_ABS: bool>(
+    src: &[Complex],
+    dst: &mut [Complex],
+    inv_s: f64,
+    tuning: &Tuning,
+    budget: usize,
+) -> (f64, f64) {
+    debug_assert_eq!(src.len(), dst.len());
+    let workers = par::linear_workers(src.len(), budget, tuning);
+    par::reduce_slab_mut(
+        dst,
+        PAR_SLAB_ALIGN,
+        workers,
+        |start, out| scale_round_complex::<ROUND, CHECK, CHECK_ABS>(&src[start..start + out.len()], out, inv_s),
+        |l, r| (max_nan(l.0, r.0), max_nan(l.1, r.1)),
+    )
+}
+
+fn scale_real_band_par(src: &[Complex], dst: &mut [f64], inv_s: f64, tuning: &Tuning, budget: usize) {
+    debug_assert_eq!(src.len(), dst.len());
+    let workers = par::linear_workers(src.len(), budget, tuning);
+    par::for_each_slab_mut(dst, PAR_SLAB_ALIGN, workers, |start, out| {
+        let len = out.len();
+        for (d, c) in out.iter_mut().zip(&src[start..start + len]) {
+            *d = c.re * inv_s;
+        }
+    });
+}
 
 // Scale real parts of `src` by `inv_s`, round to nearest-even into `i64`, and when `CHECK`
 // measure `max(|s_re - r_re|, |s_im|)` (NaN if any input is NaN or the scaled value is infinite).
@@ -2520,6 +2858,24 @@ by_arch!(
         inv_s: f64,
     ) -> (f64, f64) => scale_round_i64_on
 );
+
+fn scale_round_i64_par<const CHECK: bool, const CHECK_ABS: bool>(
+    src: &[Complex],
+    dst: &mut [i64],
+    inv_s: f64,
+    tuning: &Tuning,
+    budget: usize,
+) -> (f64, f64) {
+    debug_assert_eq!(src.len(), dst.len());
+    let workers = par::linear_workers(src.len(), budget, tuning);
+    par::reduce_slab_mut(
+        dst,
+        PAR_SLAB_ALIGN,
+        workers,
+        |start, out| scale_round_i64::<CHECK, CHECK_ABS>(&src[start..start + out.len()], out, inv_s),
+        |l, r| (max_nan(l.0, r.0), max_nan(l.1, r.1)),
+    )
+}
 
 // -----------------------------------------------------------------------------
 // Loader / NaN-hygiene tests (the kernels above on every dispatched backend vs scalar)

@@ -2,6 +2,8 @@
 //! convolutions, big-integer products & squares, and limb spectra.
 
 use bigbits_fft::dev::{dyn_fft_table, transform, verify_product_raw, FftBackward, FftForward};
+#[cfg(feature = "rayon")]
+use bigbits_fft::dev::verify_product_raw_tuned;
 use bigbits_fft::{limb, Complex, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning, Verification};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use rand::rngs::StdRng;
@@ -514,6 +516,144 @@ fn bench_product_verify(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(feature = "rayon")]
+fn bench_parallel(c: &mut Criterion) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let t = Tuning::preset(threads);
+
+    {
+        let mut group = c.benchmark_group("complex_fft_par");
+        for n in [8192usize, 65_536, 196_608, 262_144] {
+            let input = make_complex(n);
+            let tw = dyn_fft_table(n);
+            let mut buf = input.clone();
+            group.bench_with_input(BenchmarkId::new("fwd_bwd", n), &n, |b, _| {
+                b.iter(|| {
+                    buf.copy_from_slice(&input);
+                    transform::<FftForward>(black_box(&mut buf), &tw, &t);
+                    transform::<FftBackward>(black_box(&mut buf), &tw, &t);
+                    black_box(&buf);
+                });
+            });
+        }
+        group.finish();
+    }
+
+    {
+        let mut group = c.benchmark_group("product_par");
+        for n in [2048usize, 4096, 8192, 16_384, 65_536] {
+            let a = make_limbs(n, 1);
+            let b_in = make_limbs(n, 2);
+            let ver = if n > Product::MAX_CHECKED_SQUARE_LIMBS { Verification::Bits120 } else { Verification::Exact };
+            let prod = Product::new(n, n, &t).unwrap().with_verification(ver);
+            let mut out = vec![0u64; 2 * n];
+            let mut scr = vec![0u64; prod.scratch_len()];
+            group.bench_with_input(BenchmarkId::new("mul", n), &n, |b, _| {
+                b.iter(|| {
+                    black_box(prod.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut scr).unwrap());
+                });
+            });
+            group.bench_with_input(BenchmarkId::new("sqr", n), &n, |b, _| {
+                b.iter(|| {
+                    black_box(prod.sqr(black_box(&a), black_box(&mut out), &mut scr).unwrap());
+                });
+            });
+        }
+        group.finish();
+    }
+
+    {
+        let mut group = c.benchmark_group("product_lopsided_par");
+        for (la, lb) in [(256usize, 16_384usize), (1000, 15_000), (2048, 30_720)] {
+            let a = make_limbs(la, 5);
+            let b_in = make_limbs(lb, 6);
+            let prod = Product::new(la, lb, &t).unwrap();
+            let mut out = vec![0u64; la + lb];
+            let mut scr = vec![0u64; prod.scratch_len()];
+            group.bench_with_input(BenchmarkId::new("mul", format!("{la}x{lb}")), &(la, lb), |b, _| {
+                b.iter(|| {
+                    black_box(prod.mul(black_box(&a), black_box(&b_in), black_box(&mut out), &mut scr).unwrap());
+                });
+            });
+        }
+        group.finish();
+    }
+
+    {
+        let mut group = c.benchmark_group("product_verify_par");
+        for n in [16_384usize, 65_536] {
+            let a = make_limbs(n, 31);
+            let b_in = make_limbs(n, 37);
+            let prod = Product::new(n, n, &t).unwrap().with_verification(Verification::Bits120);
+            let mut out = vec![0u64; 2 * n];
+            let mut scr = vec![0u64; prod.scratch_len()];
+            prod.mul(&a, &b_in, &mut out, &mut scr).unwrap();
+            let (limbs, top) = (&out[..2 * n - 1], out[2 * n - 1]);
+            group.bench_with_input(BenchmarkId::new("raw_mul_bits120", n), &n, |b, _| {
+                b.iter(|| {
+                    assert!(verify_product_raw_tuned(
+                        black_box(&a),
+                        Some(black_box(&b_in)),
+                        black_box(limbs),
+                        black_box(top),
+                        Verification::Bits120,
+                        &t,
+                    ));
+                });
+            });
+        }
+        group.finish();
+    }
+
+    {
+        let mut group = c.benchmark_group("spectrum_par");
+        for n in [16_384usize, 65_536] {
+            let x: Vec<i64> = (0..n).map(|i| ((i as i64 * 17) % 1000) - 500).collect();
+            let y: Vec<i64> = (0..n).map(|i| ((i as i64 * 31) % 1000) - 500).collect();
+            let plan = SpectrumPlan::new(Shape::Cyclic { n }, &t).unwrap();
+            let w = plan.spectrum_len();
+            let (mut bx, mut by, mut ba) = (vec![Complex::ZERO; w], vec![Complex::ZERO; w], vec![Complex::ZERO; w]);
+            let mut out = vec![0i64; n];
+            group.bench_with_input(BenchmarkId::new("e2e_i64_shifted", n), &n, |b, _| {
+                b.iter(|| {
+                    let sx = plan.forward_i64(black_box(&x), &mut bx);
+                    let sy = plan.forward_i64(black_box(&y), &mut by);
+                    let mut acc = plan.zeroed(&mut ba);
+                    acc.mul_add_shifted(&sx, &sy, 7, 1.0, Sign::Plus);
+                    plan.invert_i64(acc, black_box(&mut out)).unwrap();
+                });
+            });
+        }
+        group.finish();
+    }
+
+    {
+        let mut group = c.benchmark_group("limb_par");
+        for n in [2048usize, 4096, 8192] {
+            let x = make_limbs(n, 41);
+            let y = make_limbs(n, 43);
+            let weight = limb::SpectrumPlan::term_weight(n, n);
+            let plan = limb::SpectrumPlan::new(2 * n, weight, &t).unwrap();
+            let w = plan.spectrum_len();
+            let (mut bx, mut by, mut ba) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+            let mut out = vec![0u64; 2 * n];
+            group.bench_with_input(BenchmarkId::new("e2e_shifted", n), &n, |b, _| {
+                b.iter(|| {
+                    let sx = plan.forward(black_box(&x), &mut bx);
+                    let sy = plan.forward(black_box(&y), &mut by);
+                    let mut acc = plan.zeroed(&mut ba);
+                    acc.mul_add_shifted(&sx, &sy, 64, Sign::Plus);
+                    black_box(plan.invert_carried(acc, 0, black_box(&mut out)).unwrap());
+                });
+            });
+        }
+        group.finish();
+    }
+}
+
+#[cfg(not(feature = "rayon"))]
+fn bench_parallel(_c: &mut Criterion) {}
+
 criterion_group!(
     benches,
     bench_complex_fft,
@@ -526,6 +666,7 @@ criterion_group!(
     bench_spectrum,
     bench_spectrum_lent,
     bench_limb,
-    bench_mt_cached_product
+    bench_mt_cached_product,
+    bench_parallel
 );
 criterion_main!(benches);

@@ -39,7 +39,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-QUICK_STEPS=" test clippy-native clippy-native-nostd doc doc-nostd "
+QUICK_STEPS=" test clippy-native clippy-native-nostd clippy-native-std-norayon doc doc-nostd doc-std-norayon "
 GATE_DIR="$ROOT/target/gate"
 T="$ROOT/target"
 WASM_RUNNER="node --no-warnings scripts/wasi-run.mjs"
@@ -130,15 +130,19 @@ fi
 # --- tests (the commands of CLAUDE.md) ---
 step test -- cargo test
 step test-release -- cargo test --release
+step test-threads -- cargo test --release --test threads
+step test-std-norayon -- cargo test --no-default-features --features std
 step precision -- cargo test --release precision -- --nocapture
 step no_std -- cargo test --no-default-features --test no_std
 step no_heap -- cargo test --test no_heap
+step limb_no_heap -- cargo test --test limb_no_heap
 step doctest -- cargo test --doc
 step api_tour -- cargo run --example api_tour
 
 # --- clippy -D warnings ---
 step clippy-native -- cargo clippy --all-targets -- -D warnings
 step clippy-native-nostd -- cargo clippy --lib --no-default-features -- -D warnings
+step clippy-native-std-norayon -- cargo clippy --all-targets --no-default-features --features std -- -D warnings
 step clippy-x86-darwin --needs-target x86_64-apple-darwin -- \
     cargo clippy --target x86_64-apple-darwin --all-targets -- -D warnings
 step clippy-x86-darwin-nostd --needs-target x86_64-apple-darwin -- \
@@ -164,6 +168,11 @@ step clippy-wasm-simd-nostd --needs-target wasm32-wasip1 -- \
 # --- rustdoc -D warnings ---
 step doc -- env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 step doc-nostd -- env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+step doc-std-norayon -- env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features std
+
+# --- x86-64 inlining audit (by_arch! closure rule: zero out-of-line _mm256_ calls) ---
+step nm-no-avx-closures --needs-cmd "[ \"\$(uname -m)\" = x86_64 ] && command -v nm" -- \
+    bash -euo pipefail -c 'cargo build --release --lib && ! nm "$1/release/libbigbits_fft.rlib" | grep -E "_mm256_"' _ "$T"
 
 # --- WebAssembly under Node's WASI ---
 step test-wasm-simd --needs-target wasm32-wasip1 --needs-cmd "command -v node" -- \

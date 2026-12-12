@@ -1423,16 +1423,23 @@ fn test_any_tuning_gives_the_same_results() {
         assert!(base.named(name).is_some(), "missing named field {name}");
     }
     assert!(base.with_named("nonexistent", Some(1)).is_none());
-    assert_eq!(Tuning::NAMES, ["line"]);
+    assert_eq!(
+        Tuning::NAMES,
+        ["line", "par_pair_from", "par_fft_from", "par_fft_grain", "par_chunk_from", "par_linear_from"]
+    );
     assert!(base.with_named("line", None).is_none());
     assert_eq!(base.with_named("line", Some(256)).unwrap().line(), 256);
     // The crate-only knobs are not reachable by name from outside.
-    for name in ["leaf_log", "prefetch_from", "prefetch_ahead", "twist_run", "tile_ahead", "tile_ask_from"] {
+    for name in ["threads", "leaf_log", "prefetch_from", "prefetch_ahead", "twist_run", "tile_ahead", "tile_ask_from"] {
         assert!(base.with_named(name, Some(1)).is_none() && base.named(name).is_none(), "{name} is public");
     }
     assert_eq!(base.with_any_named("prefetch_from", None).unwrap().prefetch_from, None);
     assert_eq!(format!("{:?}", base.with_line(256)), "Tuning::preset(1).with_line(256)");
     assert_eq!(format!("{:?}", base.with_leaf_log(8)), "Tuning::preset(1) leaf_log=8");
+    let p4 = Tuning::preset(4);
+    assert_eq!(format!("{p4:?}"), "Tuning::preset(4)");
+    assert_eq!(format!("{:?}", p4.with_par_fft_from(Some(16384))), "Tuning::preset(4).with_par_fft_from(Some(16384))");
+    assert_eq!(Tuning::preset(0), Tuning::preset(1));
 
     // Every tuning must produce identical limbs and closely matching spectra/convolutions.
     let (a, b) = (limbs(400, 12), limbs(350, 13));

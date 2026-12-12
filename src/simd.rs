@@ -811,7 +811,25 @@ pub(crate) trait Lanes: Copy {
         false
     }
     #[inline(always)]
-    unsafe fn single_layer_fast<const ZP: bool>(_x: *mut Complex, _h: usize, _tw: *const Complex, _inv: bool) -> bool {
+    unsafe fn single_layer_fast<const ZP: bool>(
+        _x: *mut Complex,
+        _h: usize,
+        _tw: *const Complex,
+        _range: (usize, usize),
+        _inv: bool,
+    ) -> bool {
+        false
+    }
+    // Out-of-place (or in-place) radix-2 pair pass over `len` points (`src[0..2] -> dst[0..2]`,
+    // `tw`, `len` a multiple of 4). Used by tiled `pass_8_range` and out-of-place forward peels.
+    #[inline(always)]
+    unsafe fn pair_fast<const ZP: bool>(
+        _src: [*const Complex; 2],
+        _dst: [*mut Complex; 2],
+        _tw: *const Complex,
+        _len: usize,
+        _inv: bool,
+    ) -> bool {
         false
     }
     // `transform::quad_run`'s butterflies (`src`, `dst`, twiddle rows `w`, `len` a multiple of 4).
@@ -833,6 +851,7 @@ pub(crate) trait Lanes: Copy {
         _q: usize,
         _top_rad2: *const Complex,
         _core_even: *const Complex,
+        _range: (usize, usize),
         _inv: bool,
     ) -> bool {
         false
@@ -882,8 +901,8 @@ pub(crate) trait Lanes: Copy {
     unsafe fn cmul_scale_fast(_a: *mut Complex, _b: *const Complex, _len: usize, _scale: f64) -> bool {
         false
     }
-    // `transform::pass_9` over its whole inner leg `h = leg / 3` (a multiple of `N`), with the op
-    // graph of the generic loop; `false`: no kernel, the caller runs the generic one.
+    // `transform::pass_9` over `range` within its inner leg `h = leg / 3` (endpoints multiples of
+    // `N`), with the op graph of the generic loop; `false`: no kernel, the caller runs the generic one.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn pass_9_fast<const ZP: bool>(
@@ -893,6 +912,7 @@ pub(crate) trait Lanes: Copy {
         _leg: usize,
         _tw: *const Complex,
         _tw_in: *const Complex,
+        _range: (usize, usize),
         _inv: bool,
     ) -> bool {
         false
@@ -1610,14 +1630,21 @@ impl Lanes for Neon {
     // bit-identical to the generic loop, as `quad_fast` is.
     #[cfg(target_feature = "fcma")]
     #[inline(always)]
-    unsafe fn single_layer_fast<const ZP: bool>(x: *mut Complex, h: usize, tw: *const Complex, inv: bool) -> bool {
+    unsafe fn single_layer_fast<const ZP: bool>(
+        x: *mut Complex,
+        h: usize,
+        tw: *const Complex,
+        (from, to): (usize, usize),
+        inv: bool,
+    ) -> bool {
         if !neon_aos_on() {
             return false;
         }
-        debug_assert!(h.is_multiple_of(2) && (!ZP || !inv));
+        debug_assert!(from <= to && to <= h && from.is_multiple_of(2) && to.is_multiple_of(2) && (!ZP || !inv));
         let (a, b, w) = (x as *mut f64, x.add(h) as *mut f64, tw as *const f64);
-        let mut o = 0;
-        while o < 2 * h {
+        let mut o = 2 * from;
+        let end = 2 * to;
+        while o < end {
             neon_radix2::<ZP>(a.add(o), b.add(o), w.add(o), inv);
             neon_radix2::<ZP>(a.add(o + 2), b.add(o + 2), w.add(o + 2), inv);
             o += 4;
@@ -1633,15 +1660,19 @@ impl Lanes for Neon {
         q: usize,
         top_rad2: *const Complex,
         core_even: *const Complex,
+        (from, to): (usize, usize),
         inv: bool,
     ) -> bool {
         if !neon_aos_on() {
             return false;
         }
-        debug_assert!(q >= 4 && q.is_multiple_of(4) && (!ZP || !inv));
+        debug_assert!(
+            q >= 4 && q.is_multiple_of(4) && from <= to && to <= q && from.is_multiple_of(2) && to.is_multiple_of(2) && (!ZP || !inv)
+        );
         let (x, r, w, s) = (x as *mut f64, top_rad2 as *const f64, core_even.add(q - 4) as *const f64, 2 * q);
-        let mut o = 0;
-        while o < s {
+        let mut o = 2 * from;
+        let end = 2 * to;
+        while o < end {
             if !inv {
                 neon_top8_fwd::<ZP>(x.add(o), r.add(o), w.add(o), s);
             } else {
@@ -1764,18 +1795,22 @@ impl Lanes for Neon {
         leg: usize,
         tw: *const Complex,
         tw_in: *const Complex,
+        (from, to): (usize, usize),
         inv: bool,
     ) -> bool {
         if !neon_aos_on() {
             return false;
         }
         let h = leg / 3;
-        debug_assert!(h * 3 == leg && h.is_multiple_of(2) && (!ZP || (!inv && total == len)));
+        debug_assert!(
+            h * 3 == leg && h.is_multiple_of(2) && from <= to && to <= h && from.is_multiple_of(2) && to.is_multiple_of(2)
+                && (!ZP || (!inv && total == len))
+        );
         let mut block = 0;
         while block < total {
             let base = buf.add(block);
-            let mut j = 0;
-            while j < h {
+            let mut j = from;
+            while j < to {
                 let (p, w, w_in) = (base.add(j) as *mut f64, tw.add(j) as *const f64, tw_in.add(j) as *const f64);
                 if !inv {
                     neon_pass9_step::<false, ZP>(p, w, w_in, 2 * h);
@@ -3122,15 +3157,17 @@ unsafe fn avx2_pass9_loop<const ZP: bool>(
     leg: usize,
     tw: *const Complex,
     tw_in: *const Complex,
+    (from, to): (usize, usize),
     inv: bool,
 ) {
     let s = 2 * (leg / 3);
     let (w, w_in) = (tw as *const f64, tw_in as *const f64);
+    let (start, end) = (2 * from, 2 * to);
     let mut block = 0;
     while block < total {
         let base = buf.add(block) as *mut f64;
-        let mut off = 0;
-        while off < s {
+        let mut off = start;
+        while off < end {
             avx2_pass9_step::<false, ZP>(base.add(off), (w.add(off), w_in.add(off)), s, inv);
             avx2_pass9_step::<true, ZP>(base.add(off + 4), (w.add(off + 4), w_in.add(off + 4)), s, inv);
             off += 8;
@@ -3420,6 +3457,60 @@ macro_rules! impl_avx2_lanes {
 #[cfg(target_arch = "x86_64")]
 impl_avx2_lanes!(Avx2NoFma);
 
+// Shared interleaved AoS radix-2 pair loop for `Avx2::{single_layer_fast, pair_fast}`.
+// Processes two pairs (64 B of twiddles) per iteration, as in `quad_fast`: the first reads its
+// twiddles via two load-port `vmovddup`s inside one 64 B cache line (`len` a multiple of 4,
+// twiddle sub-tables 64-byte aligned), while the second uses the single 32 B load (`SAFE = true`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_pair_aos<const IN_PLACE: bool, const ZP: bool>(
+    src: [*const Complex; 2],
+    dst: [*mut Complex; 2],
+    tw: *const Complex,
+    len: usize,
+    inv: bool,
+) {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn step<const SAFE: bool, const IN_PLACE: bool, const ZP: bool>(
+        (sa, sb): (*const f64, *const f64),
+        (da, db): (*mut f64, *mut f64),
+        wp: *const f64,
+        inv: bool,
+    ) {
+        let a = _mm256_loadu_pd(sa);
+        if ZP {
+            if !IN_PLACE {
+                _mm256_storeu_pd(da, a);
+            }
+            _mm256_storeu_pd(db, avx2_cmul_aos::<SAFE>(a, wp, false));
+            return;
+        }
+        let b = _mm256_loadu_pd(sb);
+        if !inv {
+            _mm256_storeu_pd(da, _mm256_add_pd(a, b));
+            _mm256_storeu_pd(db, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(a, b), wp, false));
+        } else {
+            let bw = avx2_cmul_aos::<SAFE>(b, wp, true);
+            _mm256_storeu_pd(da, _mm256_add_pd(a, bw));
+            _mm256_storeu_pd(db, _mm256_sub_pd(a, bw));
+        }
+    }
+
+    let (sa, sb) = (src[0] as *const f64, src[1] as *const f64);
+    let (da, db) = (dst[0] as *mut f64, dst[1] as *mut f64);
+    let tw_f = tw as *const f64;
+    let end = 2 * len;
+    let mut off = 0;
+    while off < end {
+        step::<false, IN_PLACE, ZP>((sa.add(off), sb.add(off)), (da.add(off), db.add(off)), tw_f.add(off), inv);
+        let off2 = off + 4;
+        step::<true, IN_PLACE, ZP>((sa.add(off2), sb.add(off2)), (da.add(off2), db.add(off2)), tw_f.add(off2), inv);
+        off += 8;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 impl_avx2_lanes!(Avx2, {
     const HAS_FMA: bool = true;
@@ -3478,44 +3569,33 @@ impl_avx2_lanes!(Avx2, {
     fn fnmadd(self, b: Self, c: Self) -> Self {
         unsafe { Avx2(core::arch::x86_64::_mm256_fnmadd_pd(self.0, b.0, c.0)) }
     }
-    // Interleaved AoS radix-2 top layer (zero split loads; `ZP` writes `b = a * w`).
+    // Interleaved AoS radix-2 top layer (zero split loads; `ZP` writes `b = a * w` in place).
     #[inline(always)]
-    unsafe fn single_layer_fast<const ZP: bool>(x: *mut Complex, h: usize, tw: *const Complex, inv: bool) -> bool {
-        use core::arch::x86_64::*;
-        debug_assert!(h >= 4 && h.is_multiple_of(4) && (!ZP || !inv));
-
-        #[inline(always)]
-        unsafe fn step<const SAFE: bool, const ZP: bool>(ap: *mut f64, bp: *mut f64, wp: *const f64, inv: bool) {
-            let a = _mm256_loadu_pd(ap);
-            if ZP {
-                _mm256_storeu_pd(bp, avx2_cmul_aos::<SAFE>(a, wp, false));
-                return;
-            }
-            let b = _mm256_loadu_pd(bp);
-            if !inv {
-                _mm256_storeu_pd(ap, _mm256_add_pd(a, b));
-                _mm256_storeu_pd(bp, avx2_cmul_aos::<SAFE>(_mm256_sub_pd(a, b), wp, false));
-            } else {
-                let bw = avx2_cmul_aos::<SAFE>(b, wp, true);
-                _mm256_storeu_pd(ap, _mm256_add_pd(a, bw));
-                _mm256_storeu_pd(bp, _mm256_sub_pd(a, bw));
-            }
-        }
-
-        let (a, b, tw_f, end) = (x as *mut f64, x.add(h) as *mut f64, tw as *const f64, 2 * h);
-        let mut off = 0;
-        // Two pairs (64 B of twiddles) per iteration, as in `quad_fast`. The first reads its
-        // twiddles as two load-port `vmovddup`s of `wp` and `wp + 1`: `f64`s `off..off + 5`, inside
-        // the table (`end` is a multiple of 8) and, since `top_rad2` starts on a 64-byte boundary
-        // like every twiddle sub-table, lent or cached, inside one cache line. The second keeps
-        // the single 32 B load, as its `wp + 1` would cross into the next line and, on the last
-        // pair, run past the table.
-        while off < end {
-            step::<false, ZP>(a.add(off), b.add(off), tw_f.add(off), inv);
-            let off2 = off + 4;
-            step::<true, ZP>(a.add(off2), b.add(off2), tw_f.add(off2), inv);
-            off += 8;
-        }
+    unsafe fn single_layer_fast<const ZP: bool>(
+        x: *mut Complex,
+        h: usize,
+        tw: *const Complex,
+        (from, to): (usize, usize),
+        inv: bool,
+    ) -> bool {
+        debug_assert!(
+            h >= 4 && h.is_multiple_of(4) && from <= to && to <= h && from.is_multiple_of(4) && to.is_multiple_of(4) && (!ZP || !inv)
+        );
+        let (a, b) = (x.add(from), x.add(h + from));
+        avx2_pair_aos::<true, ZP>([a, b], [a, b], tw.add(from), to - from, inv);
+        true
+    }
+    // Interleaved AoS radix-2 pair pass (`src -> dst`, bit-identical to `single_layer_fast`).
+    #[inline(always)]
+    unsafe fn pair_fast<const ZP: bool>(
+        src: [*const Complex; 2],
+        dst: [*mut Complex; 2],
+        tw: *const Complex,
+        len: usize,
+        inv: bool,
+    ) -> bool {
+        debug_assert!(len >= 4 && len.is_multiple_of(4) && (!ZP || !inv));
+        avx2_pair_aos::<false, ZP>(src, dst, tw, len, inv);
         true
     }
     // Interleaved AoS radix-4 butterflies (`vfmaddsub`/`vfmsubadd` + load-port `vmovddup`).
@@ -3596,10 +3676,13 @@ impl_avx2_lanes!(Avx2, {
         q: usize,
         top_rad2: *const Complex,
         core_even: *const Complex,
+        (from, to): (usize, usize),
         inv: bool,
     ) -> bool {
         use core::arch::x86_64::*;
-        debug_assert!(q >= 4 && q.is_multiple_of(4) && (!ZP || !inv));
+        debug_assert!(
+            q >= 4 && q.is_multiple_of(4) && from <= to && to <= q && from.is_multiple_of(4) && to.is_multiple_of(4) && (!ZP || !inv)
+        );
         type Four = (__m256d, __m256d, __m256d, __m256d);
 
         // `quad_fast`'s forward step on `(x0, x1, x2, x3)`, stored at `p`.
@@ -3686,8 +3769,9 @@ impl_avx2_lanes!(Avx2, {
         let sign = avx2_i_sign(inv);
         let stride = 2 * q;
         let ptrs = (x as *mut f64, top_rad2 as *const f64, core_even.add(q - 4) as *const f64);
-        let mut off = 0;
-        while off < stride {
+        let mut off = 2 * from;
+        let end = 2 * to;
+        while off < end {
             step::<false, ZP>(ptrs, stride, off, sign, inv);
             step::<true, ZP>(ptrs, stride, off + 4, sign, inv);
             off += 8;
@@ -3815,10 +3899,14 @@ impl_avx2_lanes!(Avx2, {
         leg: usize,
         tw: *const Complex,
         tw_in: *const Complex,
+        range: (usize, usize),
         inv: bool,
     ) -> bool {
-        debug_assert!(leg.is_multiple_of(3) && (leg / 3).is_multiple_of(4) && (!ZP || (!inv && total == len)));
-        avx2_pass9_loop::<ZP>(buf, total, len, leg, tw, tw_in, inv);
+        debug_assert!(
+            leg.is_multiple_of(3) && (leg / 3).is_multiple_of(4) && range.0 <= range.1 && range.1 <= leg / 3
+                && range.0.is_multiple_of(4) && range.1.is_multiple_of(4) && (!ZP || (!inv && total == len))
+        );
+        avx2_pass9_loop::<ZP>(buf, total, len, leg, tw, tw_in, range, inv);
         true
     }
 });

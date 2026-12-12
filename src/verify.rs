@@ -37,6 +37,9 @@
 
 use core::sync::atomic::Ordering;
 
+use super::par;
+use super::Tuning;
+
 // Lower bound on the count of primes in `[2^62, 2^63)` from Rosser & Schoenfeld (1962), Cor. 1.
 const POOL_SIZE_LOG2: u32 = 56;
 // Refuse lengths with `< 1` worst-case bit of protection per prime (`r_max >= 2^55`, >279 PB of limbs).
@@ -245,6 +248,20 @@ impl Xoshiro256PlusPlus {
         let s2 = splitmix64(&mut sm0);
         let s3 = splitmix64(&mut sm1);
         let mut s = [s0, s1, s2, s3];
+        if s == [0; 4] {
+            s[0] = 0x9e37_79b9_7f4a_7c15;
+        }
+        Self { s }
+    }
+
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    fn from_seed(mut seed: u64) -> Self {
+        let mut s = [
+            splitmix64(&mut seed),
+            splitmix64(&mut seed),
+            splitmix64(&mut seed),
+            splitmix64(&mut seed),
+        ];
         if s == [0; 4] {
             s[0] = 0x9e37_79b9_7f4a_7c15;
         }
@@ -478,7 +495,6 @@ fn witness_passes(mut x: u64, one_m: u64, neg_one_m: u64, s: u32, p: u64, p_inv:
     false
 }
 
-#[cfg(all(test, feature = "std"))]
 #[inline(always)]
 fn mont_pow(mut base: u64, mut exp: u64, one_m: u64, p: u64, p_inv: u64) -> u64 {
     let mut acc = one_m;
@@ -662,9 +678,14 @@ fn sample_prime_params<R: FnMut() -> u64>(next_u64: &mut R) -> (u64, u64, u64, u
     }
 }
 
-// Draw `out.len()` independent uniform primes from `[2^62, 2^63)` using `Xoshiro256PlusPlus`,
-// screening 3 trial-filtered candidates in parallel through base-2 Miller-Rabin.
-fn sample_primes_xoshiro(rng: &mut Xoshiro256PlusPlus, out: &mut [PrimeFolder]) {
+// Shared 3-way base-2 Miller-Rabin screening loop over `Xoshiro256PlusPlus`, feeding each
+// verified prime's `(p, p_inv, r1, r2)` to `on_prime` until `done()` is true or `on_prime` returns `false`.
+#[inline(always)]
+fn sample_primes_loop(
+    rng: &mut Xoshiro256PlusPlus,
+    mut done: impl FnMut() -> bool,
+    mut on_prime: impl FnMut(u64, u64, u64, u64) -> bool,
+) {
     let mut next_filtered = || -> u64 {
         loop {
             let cand = POOL_BASE | (rng.next_u64() & POOL_MASK) | 1;
@@ -673,8 +694,7 @@ fn sample_primes_xoshiro(rng: &mut Xoshiro256PlusPlus, out: &mut [PrimeFolder]) 
             }
         }
     };
-    let mut filled = 0;
-    while filled < out.len() {
+    while !done() {
         let ps = [next_filtered(), next_filtered(), next_filtered()];
         let pinvs = [mont_inv(ps[0]), mont_inv(ps[1]), mont_inv(ps[2])];
         let r1s = [r1_for_pool_prime(ps[0]), r1_for_pool_prime(ps[1]), r1_for_pool_prime(ps[2])];
@@ -686,6 +706,9 @@ fn sample_primes_xoshiro(rng: &mut Xoshiro256PlusPlus, out: &mut [PrimeFolder]) 
         let ds = [(ps[0] - 1) >> ss[0], (ps[1] - 1) >> ss[1], (ps[2] - 1) >> ss[2]];
         let xs = mont_pow2_x3(ps, pinvs, r1s, ds);
         for i in 0..3 {
+            if done() {
+                return;
+            }
             let p = ps[i];
             let one_m = r1s[i];
             let neg_one_m = p - one_m;
@@ -693,15 +716,74 @@ fn sample_primes_xoshiro(rng: &mut Xoshiro256PlusPlus, out: &mut [PrimeFolder]) 
                 if let Some((p, p_inv, r1, r2)) =
                     finish_sinclair_bases(p, pinvs[i], one_m, neg_one_m, ss[i], ds[i])
                 {
-                    out[filled].init(p, p_inv, r1, r2);
-                    filled += 1;
-                    if filled == out.len() {
-                        break;
+                    if !on_prime(p, p_inv, r1, r2) {
+                        return;
                     }
                 }
             }
         }
     }
+}
+
+// Draw `out.len()` independent uniform primes from `[2^62, 2^63)` using `Xoshiro256PlusPlus`,
+// screening 3 trial-filtered candidates in parallel through base-2 Miller-Rabin.
+fn sample_primes_xoshiro(rng: &mut Xoshiro256PlusPlus, out: &mut [PrimeFolder]) {
+    let n_need = out.len();
+    if n_need == 0 {
+        return;
+    }
+    let mut filled = 0;
+    sample_primes_loop(
+        rng,
+        || false,
+        |p, p_inv, r1, r2| {
+            out[filled].init(p, p_inv, r1, r2);
+            filled += 1;
+            filled < n_need
+        },
+    );
+}
+
+// Parallel pool prime sampling: `w` workers run independent `Xoshiro256PlusPlus` streams and
+// `mont_pow2_x3` / `finish_sinclair_bases`, claiming output slots lock-free via `AtomicUsize`
+// (avoiding the `H_k` static-assignment tail) and initializing each `PrimeFolder` in parallel.
+fn sample_primes_xoshiro_par(rng: &mut Xoshiro256PlusPlus, out: &mut [PrimeFolder], workers: usize) {
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    {
+        let n_need = out.len();
+        let w = workers.min(n_need).min(4);
+        if w >= 2 && n_need >= 2 {
+            let mut seeds = [0u64; 4];
+            for slot in &mut seeds[..w] {
+                *slot = rng.next_u64();
+            }
+            let filled = core::sync::atomic::AtomicUsize::new(0);
+            let out_p = par::SendMutPtr(out.as_mut_ptr());
+            par::for_each_range(w, w, |wi, _, _| {
+                let mut local_rng = Xoshiro256PlusPlus::from_seed(seeds[wi]);
+                sample_primes_loop(
+                    &mut local_rng,
+                    || filled.load(Ordering::Relaxed) >= n_need,
+                    |p, p_inv, r1, r2| {
+                        let idx = filled.fetch_add(1, Ordering::Relaxed);
+                        if idx < n_need {
+                            // SAFETY: `fetch_add(1)` grants exclusive ownership of `out[idx]`
+                            // (`idx < n_need`); `par::for_each_range` joins all workers before
+                            // `out` is read by `fold_all`.
+                            unsafe { (*out_p.get().add(idx)).init(p, p_inv, r1, r2) };
+                            idx + 1 < n_need
+                        } else {
+                            false
+                        }
+                    },
+                );
+            });
+            debug_assert!(filled.load(Ordering::Relaxed) >= n_need);
+            return;
+        }
+    }
+    let _ = workers;
+    sample_primes_xoshiro(rng, out);
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -711,6 +793,7 @@ fn sample_prime(next_u64: &mut dyn FnMut() -> u64) -> u64 {
 
 // --- L1-striped multi-prime blocked precomputed-power Montgomery folder ---
 
+#[repr(align(64))]
 struct PrimeFolder {
     p: u64,
     p_inv: u64,
@@ -901,6 +984,131 @@ fn fold_batch(folders: &[PrimeFolder], limbs: &[u64], top: Option<u64>, out: &mu
     }
 }
 
+// Partial residue accumulator for one contiguous interval of a buffer's `BLOCK_LIMBS`-limb units.
+#[derive(Clone, Copy)]
+struct BufFold {
+    res: [u64; MAX_BATCH],
+    // Full `BLOCK_LIMBS` blocks covered (meaningful whenever another higher chunk merges above this).
+    blocks: usize,
+    present: bool,
+}
+
+impl BufFold {
+    const EMPTY: Self = BufFold { res: [0; MAX_BATCH], blocks: 0, present: false };
+}
+
+#[derive(Clone, Copy)]
+struct AllFold {
+    c: BufFold,
+    a: BufFold,
+    b: BufFold,
+}
+
+#[inline(always)]
+fn fold_unit_slice(
+    folders: &[PrimeFolder],
+    limbs: &[u64],
+    top: Option<u64>,
+    units: usize,
+    lo: usize,
+    hi: usize,
+) -> BufFold {
+    if lo >= hi {
+        return BufFold::EMPTY;
+    }
+    let start = lo * BLOCK_LIMBS;
+    let end = (hi * BLOCK_LIMBS).min(limbs.len());
+    let is_top = hi == units;
+    let mut res = [0u64; MAX_BATCH];
+    fold_batch(folders, &limbs[start..end], if is_top { top } else { None }, &mut res);
+    BufFold { res, blocks: hi - lo, present: true }
+}
+
+#[inline(always)]
+fn merge_buf_fold(folders: &[PrimeFolder], left: BufFold, right: BufFold) -> BufFold {
+    if !left.present {
+        return right;
+    }
+    if !right.present {
+        return left;
+    }
+    let mut res = [0u64; MAX_BATCH];
+    for (j, f) in folders.iter().enumerate() {
+        // `f.w[BLOCK_LIMBS - 1] = R^(BLOCK_LIMBS + 1) mod p` is the Montgomery form of `R^BLOCK_LIMBS`.
+        // Raising it to `left.blocks` gives `R^(left.blocks * BLOCK_LIMBS + 1) mod p`, so
+        // `mont_mul(right, shift_m) = right * R^(left.blocks * BLOCK_LIMBS) mod p`.
+        let shift_m = mont_pow(f.w[BLOCK_LIMBS - 1], left.blocks as u64, f.r1, f.p, f.p_inv);
+        res[j] = add_mod(mont_mul(right.res[j], shift_m, f.p, f.p_inv), left.res[j], f.p);
+    }
+    BufFold { res, blocks: left.blocks + right.blocks, present: true }
+}
+
+// Fold `(C, A, B)` across `folders` in one parallel `reduce_range` pass when worthwhile, else serially.
+fn fold_all(
+    folders: &[PrimeFolder],
+    limbs: &[u64],
+    top: u64,
+    a: &[u64],
+    b: Option<&[u64]>,
+    tuning: &Tuning,
+) -> ([u64; MAX_BATCH], [u64; MAX_BATCH], [u64; MAX_BATCH]) {
+    let batch = folders.len();
+    let total_limbs = limbs.len() + a.len() + b.map_or(0, <[u64]>::len);
+    let budget = par::effective_threads(tuning);
+    let workers = par::linear_workers(total_limbs.saturating_mul(batch), budget, tuning);
+    let nc = limbs.len().div_ceil(BLOCK_LIMBS).max(1);
+    let na = a.len().div_ceil(BLOCK_LIMBS);
+    let nb = b.map_or(0, |b| b.len().div_ceil(BLOCK_LIMBS));
+    let total_units = nc + na + nb;
+    if workers <= 1 || total_units < 2 {
+        let (mut res_c, mut res_a, mut res_b) = ([0u64; MAX_BATCH], [0u64; MAX_BATCH], [0u64; MAX_BATCH]);
+        // Fold `C` first while `limbs` is still hot in L2/L3 right after `scale_and_accumulate`.
+        fold_batch(folders, limbs, Some(top), &mut res_c);
+        fold_batch(folders, a, None, &mut res_a);
+        if let Some(b) = b {
+            fold_batch(folders, b, None, &mut res_b);
+        } else {
+            res_b[..batch].copy_from_slice(&res_a[..batch]);
+        }
+        return (res_c, res_a, res_b);
+    }
+    let ab_off = nc + na;
+    let combined = par::reduce_range(
+        total_units,
+        workers,
+        |lo, hi| {
+            let c = fold_unit_slice(folders, limbs, Some(top), nc, lo.min(nc), hi.min(nc));
+            let a_fold = fold_unit_slice(
+                folders,
+                a,
+                None,
+                na,
+                lo.saturating_sub(nc).min(na),
+                hi.saturating_sub(nc).min(na),
+            );
+            let b_fold = match b {
+                Some(b) => fold_unit_slice(
+                    folders,
+                    b,
+                    None,
+                    nb,
+                    lo.saturating_sub(ab_off).min(nb),
+                    hi.saturating_sub(ab_off).min(nb),
+                ),
+                None => BufFold::EMPTY,
+            };
+            AllFold { c, a: a_fold, b: b_fold }
+        },
+        |l, r| AllFold {
+            c: merge_buf_fold(folders, l.c, r.c),
+            a: merge_buf_fold(folders, l.a, r.a),
+            b: merge_buf_fold(folders, l.b, r.b),
+        },
+    );
+    let res_b = if b.is_some() { combined.b.res } else { combined.a.res };
+    (combined.c.res, combined.a.res, res_b)
+}
+
 // Verify `C == A * B` (with `C = limbs + top * 2^(64 * limbs.len())`, total candidate width
 // `orig_la + orig_lb = limbs.len() + 1`) under `verification`.
 //
@@ -915,8 +1123,9 @@ fn verify_product_with<F: FnMut(&mut [PrimeFolder])>(
     top: u64,
     mut remaining: usize,
     fill_batch: &mut F,
+    tuning: &Tuning,
 ) -> bool {
-    // Fixed stack storage for up to `MAX_BATCH` prime folders (~3.3 KiB, zero heap allocations).
+    // Fixed stack storage for up to `MAX_BATCH` cache-line-aligned prime folders (~3.5 KiB, zero heap).
     let mut built = [const {
         PrimeFolder { p: 0, p_inv: 0, r1: 0, w: [0; BLOCK_LIMBS + 1] }
     }; MAX_BATCH];
@@ -924,15 +1133,7 @@ fn verify_product_with<F: FnMut(&mut [PrimeFolder])>(
         let batch = remaining.min(MAX_BATCH);
         fill_batch(&mut built[..batch]);
         let batch_folders = &built[..batch];
-        let (mut res_c, mut res_a, mut res_b) = ([0u64; MAX_BATCH], [0u64; MAX_BATCH], [0u64; MAX_BATCH]);
-        // Fold `C` first while `limbs` is still hot in L2/L3 right after `scale_and_accumulate`.
-        fold_batch(batch_folders, limbs, Some(top), &mut res_c);
-        fold_batch(batch_folders, a, None, &mut res_a);
-        if let Some(b) = b {
-            fold_batch(batch_folders, b, None, &mut res_b);
-        } else {
-            res_b[..batch].copy_from_slice(&res_a[..batch]);
-        }
+        let (res_c, res_a, res_b) = fold_all(batch_folders, limbs, top, a, b, tuning);
         for j in 0..batch {
             let f = &batch_folders[j];
             // `(res_a * res_b * R^-1) * R^2 * R^-1 mod p == res_a * res_b mod p`, using `w[0] == r2`.
@@ -956,6 +1157,7 @@ pub(crate) fn verify_product(
     orig_lens: (usize, usize),
     verification: Verification,
     custom_rng: Option<&mut dyn FnMut() -> u64>,
+    tuning: &Tuning,
 ) -> bool {
     let (orig_la, orig_lb) = orig_lens;
     debug_assert_eq!(limbs.len() + 1, orig_la + orig_lb);
@@ -966,17 +1168,48 @@ pub(crate) fn verify_product(
         return true;
     }
     match custom_rng {
-        Some(f) => verify_product_with(a, b, limbs, top, remaining, &mut |slots| {
-            let mut rng = || f();
-            for slot in slots {
-                let (p, p_inv, r1, r2) = sample_prime_params(&mut rng);
-                slot.init(p, p_inv, r1, r2);
-            }
-        }),
+        Some(f) => verify_product_with(
+            a,
+            b,
+            limbs,
+            top,
+            remaining,
+            &mut |slots| {
+                let mut rng = || f();
+                for slot in slots {
+                    let (p, p_inv, r1, r2) = sample_prime_params(&mut rng);
+                    slot.init(p, p_inv, r1, r2);
+                }
+            },
+            tuning,
+        ),
         None => {
-            let mut rng = Xoshiro256PlusPlus::from_call_entropy();
-            verify_product_with(a, b, limbs, top, remaining, &mut |slots| {
-                sample_primes_xoshiro(&mut rng, slots);
+            let budget = par::effective_threads(tuning);
+            let total_limbs = limbs.len() + a.len() + b.map_or(0, <[u64]>::len);
+            let fold_workers = par::linear_workers(total_limbs.saturating_mul(remaining.min(MAX_BATCH)), budget, tuning);
+            let sample_workers = if budget >= 2
+                && remaining >= 2
+                && tuning.par_linear_from.is_some()
+                && (fold_workers >= 2 || remaining >= 3)
+            {
+                budget
+            } else {
+                1
+            };
+            let want_enter = fold_workers >= 2 || sample_workers >= 2;
+            par::enter(want_enter, || {
+                let mut rng = Xoshiro256PlusPlus::from_call_entropy();
+                verify_product_with(
+                    a,
+                    b,
+                    limbs,
+                    top,
+                    remaining,
+                    &mut |slots| {
+                        sample_primes_xoshiro_par(&mut rng, slots, sample_workers);
+                    },
+                    tuning,
+                )
             })
         }
     }
@@ -984,7 +1217,7 @@ pub(crate) fn verify_product(
 
 /// Not API (`dev`): run probabilistic prime residue verification directly over `a`, `b` (`None`
 /// for squaring) and carried candidate `(limbs, top)` (`limbs.len() + 1 == a.len() + b.len()`),
-/// for benchmarking verifier throughput in isolation.
+/// for benchmarking verifier throughput in isolation (single-threaded preset).
 pub fn verify_product_raw(
     a: &[u64],
     b: Option<&[u64]>,
@@ -992,9 +1225,21 @@ pub fn verify_product_raw(
     top: u64,
     verification: Verification,
 ) -> bool {
+    verify_product_raw_tuned(a, b, limbs, top, verification, &Tuning::preset(1))
+}
+
+/// Not API (`dev`): [`verify_product_raw`] using `tuning` (for multithreaded verifier benchmarks).
+pub fn verify_product_raw_tuned(
+    a: &[u64],
+    b: Option<&[u64]>,
+    limbs: &[u64],
+    top: u64,
+    verification: Verification,
+    tuning: &Tuning,
+) -> bool {
     let (orig_la, orig_lb) = (a.len(), b.map_or(a.len(), <[u64]>::len));
     let (ta, tb) = (crate::product::trim(a), b.map(crate::product::trim));
-    verify_product(ta, tb, limbs, top, (orig_la, orig_lb), verification, None)
+    verify_product(ta, tb, limbs, top, (orig_la, orig_lb), verification, None, tuning)
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -1173,6 +1418,7 @@ mod tests {
             prod[i + b.len()] = carry as u64;
         }
         let top = prod.pop().unwrap();
+        let t = Tuning::preset(1);
         for tier in [
             Verification::Bits40,
             Verification::Bits80,
@@ -1180,14 +1426,14 @@ mod tests {
             Verification::Bits160,
             Verification::Bits200,
         ] {
-            assert!(verify_product(&a, Some(&b), &prod, top, (a.len(), b.len()), tier, None));
+            assert!(verify_product(&a, Some(&b), &prod, top, (a.len(), b.len()), tier, None, &t));
             // Single-bit flip in low, mid, high, and top limbs must be caught.
             for idx in [0, 31, 32, 100, prod.len() - 1] {
                 let mut bad = prod.clone();
                 bad[idx] ^= 1u64 << 37;
-                assert!(!verify_product(&a, Some(&b), &bad, top, (a.len(), b.len()), tier, None));
+                assert!(!verify_product(&a, Some(&b), &bad, top, (a.len(), b.len()), tier, None, &t));
             }
-            assert!(!verify_product(&a, Some(&b), &prod, top ^ 1, (a.len(), b.len()), tier, None));
+            assert!(!verify_product(&a, Some(&b), &prod, top ^ 1, (a.len(), b.len()), tier, None, &t));
         }
 
         // Crafted difference divisible by one forced prime `p` passes 1 draw of `p`, fails when a
@@ -1205,9 +1451,9 @@ mod tests {
         // Force RNG to draw `p` on draw 1, `q` on draw 2.
         let mut seq = [p & POOL_MASK, q & POOL_MASK].into_iter();
         let mut mock = || seq.next().unwrap();
-        assert!(verify_product(&a, Some(&b), &bad, bad_top, (a.len(), b.len()), Verification::Bits40, Some(&mut mock)));
+        assert!(verify_product(&a, Some(&b), &bad, bad_top, (a.len(), b.len()), Verification::Bits40, Some(&mut mock), &t));
         let mut seq2 = [p & POOL_MASK, q & POOL_MASK].into_iter();
         let mut mock2 = || seq2.next().unwrap();
-        assert!(!verify_product(&a, Some(&b), &bad, bad_top, (a.len(), b.len()), Verification::Bits80, Some(&mut mock2)));
+        assert!(!verify_product(&a, Some(&b), &bad, bad_top, (a.len(), b.len()), Verification::Bits80, Some(&mut mock2), &t));
     }
 }

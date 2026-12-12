@@ -57,6 +57,7 @@ struct Opts {
     rounds: usize,
     batch_ns: f64,
     verify_rounds: usize,
+    threads: usize,
     name: Option<String>,
     out: Option<String>,
     table: Option<String>,
@@ -77,6 +78,7 @@ fn parse_opts(args: &[String]) -> Opts {
         rounds: 5,
         batch_ns: 8e6,
         verify_rounds: 7,
+        threads: 1,
         name: None,
         out: None,
         table: None,
@@ -94,6 +96,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--rounds" => o.rounds = number(i).max(1),
             "--batch-ms" => o.batch_ns = value(i).parse::<f64>().unwrap_or_else(|_| usage()) * 1e6,
             "--verify-rounds" => o.verify_rounds = number(i).max(1),
+            "--threads" => o.threads = number(i).max(1),
             "--name" => o.name = Some(value(i)),
             "--out" => o.out = Some(value(i)),
             "--table" => o.table = Some(value(i)),
@@ -153,7 +156,17 @@ impl Case {
 
     // As `new`, a `mul` in `chunks` (`(chunk_digits, c)`) when given.
     fn chunked(len_a: usize, len_b: Option<usize>, digits: usize, chunks: Option<(usize, usize)>) -> Result<Case, FftError> {
-        let plan = product_forced(len_a, len_b.unwrap_or(len_a), digits, chunks, &Tuning::default())?;
+        Case::chunked_with(len_a, len_b, digits, chunks, &Tuning::default())
+    }
+
+    fn chunked_with(
+        len_a: usize,
+        len_b: Option<usize>,
+        digits: usize,
+        chunks: Option<(usize, usize)>,
+        tuning: &Tuning,
+    ) -> Result<Case, FftError> {
+        let plan = product_forced(len_a, len_b.unwrap_or(len_a), digits, chunks, tuning)?;
         let out = vec![0u64; len_a + len_b.unwrap_or(len_a)];
         let scratch = vec![0u64; plan.scratch_len()];
         Ok(Case { plan, a: limbs(len_a, 1), b: len_b.map(|lb| limbs(lb, 2)), out, scratch })
@@ -419,6 +432,7 @@ fn cost_of(table: &ProductCostTable, size: usize) -> f64 {
 // percent, and its prediction no more than `CHUNK_MARGIN_PCT` percent above the measured.
 fn chunk_check(table: &ProductCostTable, o: &Opts) -> (Vec<String>, bool) {
     let planner = table.planner();
+    let tuning = Tuning::preset(o.threads);
     let margin = ProductCostTable::CHUNK_MARGIN_PCT as f64 / 100.0;
     let shapes = [
         (100, 800), (64, 960), (100, 10_000), (256, 16_384), (1000, 8000), (1000, 15_000), (1, 100_000),
@@ -427,13 +441,16 @@ fn chunk_check(table: &ProductCostTable, o: &Opts) -> (Vec<String>, bool) {
     let (mut lines, mut holds, mut worst) = (Vec::new(), true, 0.0f64);
     for (la, lb) in shapes.into_iter().filter(|&(la, lb)| la + lb <= o.hi) {
         let Some(digits) = planner.digits(la, lb) else { continue };
-        let Some((chunk_digits, c)) = planner.chunks(la, lb, digits) else {
-            lines.push(format!("{la} x {lb} on {} limbs: whole (the model does not chunk it)", digits / 4));
+        let Some((chunk_digits, c)) = planner.chunks_with(la, lb, digits, &tuning) else {
+            lines.push(format!("{la} x {lb} on {} limbs ({}t): whole (the model does not chunk it)", digits / 4, o.threads));
             continue;
         };
         let n = lb.div_ceil(c);
         let predicted = cost_of(table, digits / 4) / (cost_of(table, chunk_digits / 4) * (1 + 3 * n) as f64 / 4.0);
-        let mut cases = [Case::new(la, Some(lb), digits).unwrap(), Case::chunked(la, Some(lb), digits, Some((chunk_digits, c))).unwrap()];
+        let mut cases = [
+            Case::chunked_with(la, Some(lb), digits, None, &tuning).unwrap(),
+            Case::chunked_with(la, Some(lb), digits, Some((chunk_digits, c)), &tuning).unwrap(),
+        ];
         let mut best = [f64::INFINITY; 2];
         for round in 0..o.verify_rounds {
             for side in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
@@ -442,12 +459,17 @@ fn chunk_check(table: &ProductCostTable, o: &Opts) -> (Vec<String>, bool) {
         }
         let measured = best[0] / best[1];
         let optimism = predicted / measured - 1.0;
-        let ok = measured > 1.0 + margin / 2.0 && optimism <= margin;
+        let ok = if o.threads == 1 {
+            measured > 1.0 + margin / 2.0 && optimism <= margin
+        } else {
+            measured > 1.0 + margin / 2.0
+        };
         holds &= ok;
         worst = worst.max(optimism);
         let line = format!(
-            "{la} x {lb} on {} limbs: {n} chunks of {c} on {} limbs; whole / chunked predicted {predicted:.2}, measured {measured:.2} ({:.0} -> {:.0} ns), model {:+.1}%{}",
+            "{la} x {lb} on {} limbs ({}t): {n} chunks of {c} on {} limbs; whole / chunked predicted_1t {predicted:.2}, measured {measured:.2} ({:.0} -> {:.0} ns), model {:+.1}%{}",
             digits / 4,
+            o.threads,
             chunk_digits / 4,
             best[0],
             best[1],

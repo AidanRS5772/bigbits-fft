@@ -272,6 +272,22 @@ limbs untouched) or after it from the measured rounding (the limbs then unspecif
 
 Past them, and for every `Unproven`, use an NTT.
 
+## Multithreading (`rayon`)
+
+With the default `rayon` feature (a no-op on `wasm32`, or omitted via `--no-default-features --features std`
+for zero-dependency `std`), pass `Tuning::preset(threads)` (`threads >= 2`) to parallelize across the
+caller's active `rayon` thread pool:
+
+- **`Tuning::default()` (`Tuning::preset(1)`)** is strictly single-threaded: it never touches `rayon`,
+  never initializes a thread pool, and allocates nothing on lent plans.
+- **Outer work first, then inside transforms**: `Product::mul` and `Convolution::mul` run both forward
+  transforms in parallel (`par_pair_from`), lopsided chunked products partition chunks into contiguous
+  parallel bands inside the caller's `scratch` (`par_chunk_from`), single large FFTs peel cache-line-aligned
+  top slabs and run depth-first thread-local sub-blocks (`par_fft_from`, `par_fft_grain`), and linear
+  pre-/post-transform passes (`decompose`, `recombine`, `scale_and_accumulate`, `verify`, `Spectrum` ops)
+  scale past `par_linear_from`.
+- **Bit-identical**: every output is bit-identical across thread counts (`1, 2, 3, 4, ...`).
+
 ## Static callers & `no_std`
 
 With `default-features = false`, the crate is `#![no_std]` with **zero dependencies** and zero heap
@@ -349,8 +365,11 @@ cargo test --release
 cargo test --release precision -- --nocapture  # prints how close each step comes to its bound
 cargo test --test no_heap
 cargo test --no-default-features --test no_std
+cargo test --no-default-features --features std
+cargo test --release --test threads
 cargo test --doc
 cargo run --example api_tour
+cargo run --release --example tune_threads -- scaling
 cargo bench --bench fft
 CARGO_TARGET_WASM32_WASIP1_RUNNER="node --no-warnings scripts/wasi-run.mjs" \
   RUSTFLAGS="-C target-feature=+simd128" cargo test --release --target wasm32-wasip1 --lib

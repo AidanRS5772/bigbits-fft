@@ -10,12 +10,19 @@ publish = false
 
 [dependencies]
 
+# Multithreading on the caller's active rayon pool (`rayon` feature; omitted on WebAssembly).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { version = "1.12", optional = true }
+
 [features]
-default = ["std"]
+default = ["std", "rayon"]
 # The standard library, and with it the heap and the process's cached twiddle tables (`Product::new`,
 # `Convolution::new`, `SpectrumPlan::new`, and spectra in a `Vec`). Without it the crate is `no_std`
 # with no dependency: every plan is made on tables the caller lends (`new_in`).
 std = []
+# Multithreading via `rayon` on the caller's active pool (`Tuning::preset(threads)` for `threads >= 2`).
+# Automatically a single-threaded no-op on `wasm32` and whenever `Tuning::preset(1)` is used.
+rayon = ["std", "dep:rayon"]
 
 [dev-dependencies]
 rand = "0.8.5"
@@ -42,3 +49,7 @@ required-features = ["std"]
 [[example]]
 name = "cost_sweep"
 required-features = ["std"]
+
+[[example]]
+name = "tune_threads"
+required-features = ["rayon"]

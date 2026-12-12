@@ -1547,6 +1547,16 @@ impl CostPlanner {
         search_chunk_plan(short, long, digits, &self.0)
     }
 
+    /// Like [`chunks`](Self::chunks), using `tuning`'s thread budget and parallel thresholds.
+    #[cfg(feature = "std")]
+    pub fn chunks_with(&self, short: usize, long: usize, digits: usize, tuning: &crate::Tuning) -> Option<(usize, usize)> {
+        if !may_chunk(short, long, &self.0) {
+            return None;
+        }
+        let budget = crate::par::effective_threads(tuning);
+        search_chunk_plan_par(short, long, digits, &self.0, tuning, budget)
+    }
+
     /// Where a pair's plan may change along a limb sum, on any table: for pairs of `limbs` limbs in
     /// all, `len_a` from 1 to `limbs / 2`, the ascending `len_a` at which a new run starts (1 first,
     /// empty when `limbs < 2`). Every table plans each run on one size, least or moved: a plan
@@ -1725,6 +1735,21 @@ pub(crate) const fn chunk_scratch_words(chunk_digits: usize, short: usize) -> us
     chunk_digits.next_multiple_of(8) + chunk_digits + short
 }
 
+// Maximum parallel chunk-band workers whose `(zc_i, save_i, tail_i)` slots fit alongside `zs`
+// inside a plan's `2 * digits` words of scratch without heap allocation.
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) const fn chunk_par_capacity(chunk_digits: usize, short: usize, digits: usize) -> usize {
+    let z_stride = chunk_digits.next_multiple_of(8);
+    let s_stride = short.next_multiple_of(8);
+    let slot = z_stride + 2 * s_stride;
+    let avail = 2 * digits;
+    if avail <= z_stride || slot == 0 {
+        return 0;
+    }
+    (avail - z_stride) / slot
+}
+
 // Whether chunks of `c` limbs on `size` limbs, of `K^2 = k_sq`, are guaranteed by a `short`-limb
 // operand, and their scratch fits a plan of `digits`.
 #[cfg(feature = "std")]
@@ -1835,6 +1860,95 @@ pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize, 
             if total < best_cost && chunk_fits(short, c, size, e.k_sq, digits) {
                 (best, best_cost) = ((4 * size, c), total);
             }
+        }
+        at += 1;
+    }
+    if best.0 != 0 { Some(best) } else { None }
+}
+
+// Analytic single-FFT speedup factor in 1/256ths (`256` == 1.0x) for `search_chunk_plan_par`.
+#[cfg(feature = "std")]
+#[inline(always)]
+fn est_fft_speedup_q8(points: usize, budget: usize, tuning: &crate::Tuning) -> u128 {
+    let w = crate::par::fft_workers(points, budget, tuning);
+    if w <= 1 {
+        return 256;
+    }
+    let w = w as u128;
+    (256 * w * 100) / (100 + 12 * (w - 1))
+}
+
+// Thread-aware `search_chunk_plan`: delegates identically to `search_chunk_plan` when `budget <= 1`,
+// and when `budget >= 2` models band-parallel wave quantization (`ceil(K / W)`), zero-allocation
+// scratch capacity (`chunk_par_capacity`), serial short-forward Amdahl cost, and whole-product
+// parallel speedup. Every candidate still passes `chunk_fits` (100% guaranteed exact a priori).
+#[cfg(feature = "std")]
+#[inline(never)]
+pub(crate) fn search_chunk_plan_par(
+    short: usize,
+    long: usize,
+    digits: usize,
+    costs: &ProductCosts,
+    tuning: &crate::Tuning,
+    budget: usize,
+) -> Option<(usize, usize)> {
+    if budget <= 1 {
+        return search_chunk_plan(short, long, digits, costs);
+    }
+    let (part, twos) = size_parts(digits / 4)?;
+    let whole = costs.cost(part, twos as u32) as u128;
+    if whole == 0 {
+        return None;
+    }
+    let m_whole = digits / 2;
+    let s_full = est_fft_speedup_q8(m_whole, budget, tuning);
+    let whole_wall = if crate::par::may_pair(m_whole, budget, tuning) {
+        let s_half = est_fft_speedup_q8(m_whole, budget / 2, tuning);
+        // Two forwards run in parallel (each at `s_half` -> 1 quarter / `s_half` wall time),
+        // followed by recombine + backward + scale (~2 quarters / `s_full`).
+        (whole * 256) / s_half + (2 * whole * 256) / s_full
+    } else {
+        (4 * whole * 256) / s_full
+    };
+    let (mut best, mut best_cost) = ((0usize, 0usize), whole_wall * (100 - CHUNK_MARGIN_PCT) / 100);
+    let (sizes, count) = (&costs.chunk_sizes, costs.chunk_count);
+    let (mut at, mut hi) = (0, count);
+    while at < hi {
+        let mid = (at + hi) / 2;
+        if sizes[mid].size as usize <= short {
+            at = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    while at < count {
+        let e = sizes[at];
+        let size = e.size as usize;
+        if size >= short + long {
+            break;
+        }
+        let c = size - short;
+        let chunk_digits = 4 * size;
+        let mc = 2 * size;
+        let k = long.div_ceil(c);
+        let cost = e.per_limb as u128 * size as u128;
+        let s_short = est_fft_speedup_q8(mc, budget, tuning);
+        let short_wall = (cost * 256) / s_short;
+        let w_fit = chunk_par_capacity(chunk_digits, short, digits);
+        let can_par = crate::par::may_chunk_par(k, mc, m_whole, w_fit, budget, tuning);
+        let chunks_wall = if can_par {
+            let w = budget.min(k).min(w_fit);
+            let inner_budget = (budget / w).max(1);
+            let s_inner = est_fft_speedup_q8(mc, inner_budget, tuning);
+            let waves = k.div_ceil(w) as u128;
+            // +5% seam/barrier margin for band-parallel execution.
+            (3 * cost * waves * 256 * 105) / (s_inner * 100)
+        } else {
+            (3 * cost * k as u128 * 256) / s_short
+        };
+        let total = short_wall + chunks_wall;
+        if total < best_cost && chunk_fits(short, c, size, e.k_sq, digits) {
+            (best, best_cost) = ((chunk_digits, c), total);
         }
         at += 1;
     }
