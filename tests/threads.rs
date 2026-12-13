@@ -867,8 +867,9 @@ fn peeled_pass16_pass8_and_oop_convolution_bit_identical() {
     let _guard = RAYON_LOCK.read().unwrap();
     let t1 = Tuning::preset(1);
 
-    // Explicitly cover peeled Pass16 (even log2) and Pass8 (odd log2) on realistic preset sizes.
-    for &n in &[65_536usize, 131_072usize] {
+    // Explicitly cover peeled Pass16 (even log2), TopPass8 (131,072 on AArch64), and Pass8
+    // (odd log2 above TopPass8 reach on AArch64 at 524,288) on realistic preset sizes.
+    for &n in &[65_536usize, 131_072usize, 524_288usize] {
         let tw = dyn_fft_table(n);
         let input = make_complex(n, n as u64 + 91);
         let mut want_f = input.clone();
@@ -886,12 +887,13 @@ fn peeled_pass16_pass8_and_oop_convolution_bit_identical() {
     }
 
     // Explicitly cover out-of-place Stage 0 in Convolution (exact-cutoff ZP, non-ZP Pass16/Pass8,
-    // and shorter-than-cutoff linear fallback + parallel linear output copy).
+    // TopPass8 on AArch64 at 32,768, and shorter-than-cutoff linear fallback + parallel linear output copy).
     let oop_cases = [
         (Shape::Linear { a: 4096, b: 4096 }, 4096usize, 4096usize),
         (Shape::Linear { a: 4096, b: 4096 }, 3000, 3000),
         (Shape::Cyclic { n: 4096 }, 4096, 4096),
         (Shape::Cyclic { n: 8192 }, 8192, 8192),
+        (Shape::Cyclic { n: 32_768 }, 32_768, 32_768),
     ];
     for (shape, la, lb) in oop_cases {
         let x = make_complex(la, 1701 + la as u64);
