@@ -803,9 +803,22 @@ struct PrimeFolder {
     // `w[j] = R^(j + 2) mod p` for `j = 0..=BLOCK_LIMBS`; `w[BLOCK_LIMBS]` carries the Horner
     // accumulator across consecutive blocks.
     w: [u64; BLOCK_LIMBS + 1],
+    // 21-bit limb splits of `w[..BLOCK_LIMBS]` grouped 4 limbs per row (`[w0[0..4], w1[0..4],
+    // w2[0..4]]`, each `< 2^21`) for baseline ARMv8 NEON `vld2q_u32` + `vmlal_u32` folding.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    w_neon: [[u32; 12]; BLOCK_LIMBS / 4],
 }
 
 impl PrimeFolder {
+    const EMPTY: Self = Self {
+        p: 0,
+        p_inv: 0,
+        r1: 0,
+        w: [0; BLOCK_LIMBS + 1],
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        w_neon: [[0; 12]; BLOCK_LIMBS / 4],
+    };
+
     fn init(&mut self, p: u64, p_inv: u64, r1: u64, r2: u64) {
         const { assert!(BLOCK_LIMBS >= 4 && BLOCK_LIMBS.is_multiple_of(4)) };
         self.p = p;
@@ -836,6 +849,23 @@ impl PrimeFolder {
             i += 4;
         }
         self.w[BLOCK_LIMBS] = mont_mul(c0, step4, p, p_inv);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            const MASK21: u64 = (1u64 << 21) - 1;
+            let mut g = 0;
+            while g < BLOCK_LIMBS / 4 {
+                let base = 4 * g;
+                let mut k = 0;
+                while k < 4 {
+                    let wj = self.w[base + k];
+                    self.w_neon[g][k] = (wj & MASK21) as u32;
+                    self.w_neon[g][4 + k] = ((wj >> 21) & MASK21) as u32;
+                    self.w_neon[g][8 + k] = (wj >> 42) as u32;
+                    k += 1;
+                }
+                g += 1;
+            }
+        }
     }
 
     #[cfg(all(test, feature = "std"))]
@@ -843,7 +873,7 @@ impl PrimeFolder {
         let p_inv = mont_inv(p);
         let r1 = r1_for_pool_prime(p);
         let r2 = r2_for_pool_prime(r1, p, p_inv);
-        let mut folder = Self { p: 0, p_inv: 0, r1: 0, w: [0; BLOCK_LIMBS + 1] };
+        let mut folder = Self::EMPTY;
         folder.init(p, p_inv, r1, r2);
         folder
     }
@@ -867,6 +897,7 @@ impl PrimeFolder {
         ((t2 + (m2 as u128) * (p as u128)) >> 64) as u64
     }
 
+    #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
     #[inline(always)]
     fn fold_block(&self, block: &[u64; BLOCK_LIMBS], acc: u64) -> u64 {
         let w = &self.w;
@@ -898,6 +929,7 @@ impl PrimeFolder {
         self.reduce_2step(n0, n1, s2 + u64::from(c1))
     }
 
+    #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
     #[inline(always)]
     fn fold_blocks_inner(&self, blocks: &[[u64; BLOCK_LIMBS]], mut acc: u64) -> u64 {
         let mut b = blocks.len();
@@ -908,12 +940,81 @@ impl PrimeFolder {
         acc
     }
 
+    // Baseline ARMv8 NEON 3x21-bit block folder: splits each 64-bit limb into `(lo32, hi32)` via
+    // `vld2q_u32` and multiplies against pre-split 21-bit weights (`< 2^21`) via 12 independent
+    // `umlal`/`umlal2` accumulators (`< 2^59 < 2^64` across all 64 limbs, zero inner carries).
+    // Recombines exact 192-bit `(lo, mid, hi)` identically to `fold_block` before `reduce_2step`.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    unsafe fn fold_blocks_neon(&self, blocks: &[[u64; BLOCK_LIMBS]], mut acc: u64) -> u64 {
+        use core::arch::aarch64::*;
+        const MASK54: u64 = (1u64 << 54) - 1;
+        let mut b = blocks.len();
+        while b > 0 {
+            b -= 1;
+            let x_ptr = blocks[b].as_ptr() as *const u32;
+            let w_ptr = self.w_neon.as_ptr() as *const u32;
+            let z = vdupq_n_u64(0);
+            let (mut lo0a, mut lo0b, mut lo1a, mut lo1b, mut lo2a, mut lo2b) = (z, z, z, z, z, z);
+            let (mut hi0a, mut hi0b, mut hi1a, mut hi1b, mut hi2a, mut hi2b) = (z, z, z, z, z, z);
+            let mut g = 0;
+            while g < BLOCK_LIMBS / 4 {
+                let x = vld2q_u32(x_ptr.add(8 * g));
+                let wp = w_ptr.add(12 * g);
+                let w0 = vld1q_u32(wp);
+                let w1 = vld1q_u32(wp.add(4));
+                let w2 = vld1q_u32(wp.add(8));
+                let xlo_l = vget_low_u32(x.0);
+                let xhi_l = vget_low_u32(x.1);
+                lo0a = vmlal_u32(lo0a, xlo_l, vget_low_u32(w0));
+                lo0b = vmlal_high_u32(lo0b, x.0, w0);
+                lo1a = vmlal_u32(lo1a, xlo_l, vget_low_u32(w1));
+                lo1b = vmlal_high_u32(lo1b, x.0, w1);
+                lo2a = vmlal_u32(lo2a, xlo_l, vget_low_u32(w2));
+                lo2b = vmlal_high_u32(lo2b, x.0, w2);
+                hi0a = vmlal_u32(hi0a, xhi_l, vget_low_u32(w0));
+                hi0b = vmlal_high_u32(hi0b, x.1, w0);
+                hi1a = vmlal_u32(hi1a, xhi_l, vget_low_u32(w1));
+                hi1b = vmlal_high_u32(hi1b, x.1, w1);
+                hi2a = vmlal_u32(hi2a, xhi_l, vget_low_u32(w2));
+                hi2b = vmlal_high_u32(hi2b, x.1, w2);
+                g += 1;
+            }
+            let r01 = vpaddq_u64(vaddq_u64(lo0a, lo0b), vaddq_u64(lo1a, lo1b));
+            let r23 = vpaddq_u64(vaddq_u64(lo2a, lo2b), vaddq_u64(hi0a, hi0b));
+            let r45 = vpaddq_u64(vaddq_u64(hi1a, hi1b), vaddq_u64(hi2a, hi2b));
+            let (s_lo0, s_lo1) = (vgetq_lane_u64::<0>(r01), vgetq_lane_u64::<1>(r01));
+            let (s_lo2, s_hi0) = (vgetq_lane_u64::<0>(r23), vgetq_lane_u64::<1>(r23));
+            let (s_hi1, s_hi2) = (vgetq_lane_u64::<0>(r45), vgetq_lane_u64::<1>(r45));
+            let t01 = (s_lo0 as u128)
+                + ((s_lo1 as u128) << 21)
+                + ((s_lo2 as u128) << 42)
+                + ((s_hi0 as u128) << 32)
+                + ((s_hi1 as u128) << 53);
+            let (sum1, c1) = t01.overflowing_add(((s_hi2 & MASK54) as u128) << 74);
+            let hi1 = (s_hi2 >> 54) + u64::from(c1);
+            let carry = (acc as u128) * (self.w[BLOCK_LIMBS] as u128);
+            let (sum, c2) = sum1.overflowing_add(carry);
+            acc = self.reduce_2step(sum as u64, (sum >> 64) as u64, hi1 + u64::from(c2));
+        }
+        acc
+    }
+
     // Keep out-of-line so LLVM gives the 64-limb inner loop a dedicated spill-free register frame
-    // and reads `self.w` directly from L1. Blocks stream descending via Block-Horner, eliminating
+    // and reads weights directly from L1. Blocks stream descending via Block-Horner, eliminating
     // all per-block and per-stripe power tracking.
     #[inline(never)]
     fn fold_blocks(&self, blocks: &[[u64; BLOCK_LIMBS]], acc: u64) -> u64 {
-        self.fold_blocks_inner(blocks, acc)
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: baseline ARMv8 NEON is mandatory on `aarch64`, and `w_neon` holds exact
+            // 21-bit splits of `self.w[..BLOCK_LIMBS]` (`< 2^63`).
+            unsafe { self.fold_blocks_neon(blocks, acc) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            self.fold_blocks_inner(blocks, acc)
+        }
     }
 
     #[cfg(all(
@@ -1129,10 +1230,8 @@ fn verify_product_with<F: FnMut(&mut [PrimeFolder])>(
     fill_batch: &mut F,
     tuning: &Tuning,
 ) -> bool {
-    // Fixed stack storage for up to `MAX_BATCH` cache-line-aligned prime folders (~3.5 KiB, zero heap).
-    let mut built = [const {
-        PrimeFolder { p: 0, p_inv: 0, r1: 0, w: [0; BLOCK_LIMBS + 1] }
-    }; MAX_BATCH];
+    // Fixed stack storage for up to `MAX_BATCH` cache-line-aligned prime folders (zero heap).
+    let mut built = [PrimeFolder::EMPTY; MAX_BATCH];
     while remaining > 0 {
         let batch = remaining.min(MAX_BATCH);
         fill_batch(&mut built[..batch]);
@@ -1400,6 +1499,13 @@ mod tests {
                     for (j, &p) in primes.iter().enumerate() {
                         let want = fold_naive(buf, top, p);
                         assert_eq!(got[j], want, "len={len} top={top:?} p={p:#x}");
+                    }
+                }
+                let (blocks, _) = buf.as_chunks::<BLOCK_LIMBS>();
+                if !blocks.is_empty() {
+                    for f in &folders {
+                        let acc = f.p.saturating_add(7);
+                        assert_eq!(f.fold_blocks(blocks, acc), f.fold_blocks_inner(blocks, acc));
                     }
                 }
             }
