@@ -48,9 +48,10 @@ const MAX_R_MAX: u128 = 1u128 << (POOL_SIZE_LOG2 - 1);
 const POOL_BASE: u64 = 1u64 << 62;
 const POOL_MASK: u64 = (1u64 << 62) - 1;
 
-// Precomputed-power block width (520 bytes/prime) and L1-hot streaming stripe (4 KiB = 8 blocks).
+// Precomputed-power block width (520 bytes/prime) and L1-hot streaming stripe (8 KiB on AArch64,
+// 4 KiB elsewhere).
 const BLOCK_LIMBS: usize = 64;
-const STRIPE_BLOCKS: usize = 8; // 512 limbs = 4 KiB
+const STRIPE_BLOCKS: usize = if cfg!(target_arch = "aarch64") { 16 } else { 8 };
 // Maximum primes fused in one pass over memory: 6 * 560 B = 3.3 KiB (~10% of a 32 KiB L1D cache),
 // covering `Bits40`..`Bits200` in a single memory pass through `MAX_VERIFIABLE_SQUARE_LIMBS`.
 const MAX_BATCH: usize = 6;
@@ -793,7 +794,8 @@ fn sample_prime(next_u64: &mut dyn FnMut() -> u64) -> u64 {
 
 // --- L1-striped multi-prime blocked precomputed-power Montgomery folder ---
 
-#[repr(align(64))]
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 struct PrimeFolder {
     p: u64,
     p_inv: u64,
@@ -882,13 +884,13 @@ impl PrimeFolder {
             *s2 += u64::from(c1);
         }
         let (mut s0, mut s1, mut s2) = (0u64, 0u64, 0u64);
-        let mut i = 0;
-        while i < BLOCK_LIMBS {
-            add_pair(&mut s0, &mut s1, &mut s2, block[i], w[i], block[i + 1], w[i + 1]);
-            add_pair(&mut s0, &mut s1, &mut s2, block[i + 2], w[i + 2], block[i + 3], w[i + 3]);
-            add_pair(&mut s0, &mut s1, &mut s2, block[i + 4], w[i + 4], block[i + 5], w[i + 5]);
-            add_pair(&mut s0, &mut s1, &mut s2, block[i + 6], w[i + 6], block[i + 7], w[i + 7]);
-            i += 8;
+        let (x_chunks, _) = block.as_chunks::<8>();
+        let (w_chunks, _) = w[..BLOCK_LIMBS].as_chunks::<8>();
+        for (xc, wc) in x_chunks.iter().zip(w_chunks.iter()) {
+            add_pair(&mut s0, &mut s1, &mut s2, xc[0], wc[0], xc[1], wc[1]);
+            add_pair(&mut s0, &mut s1, &mut s2, xc[2], wc[2], xc[3], wc[3]);
+            add_pair(&mut s0, &mut s1, &mut s2, xc[4], wc[4], xc[5], wc[5]);
+            add_pair(&mut s0, &mut s1, &mut s2, xc[6], wc[6], xc[7], wc[7]);
         }
         let carry = (acc as u128) * (w[BLOCK_LIMBS] as u128);
         let (n0, c0) = s0.overflowing_add(carry as u64);
@@ -898,8 +900,10 @@ impl PrimeFolder {
 
     #[inline(always)]
     fn fold_blocks_inner(&self, blocks: &[[u64; BLOCK_LIMBS]], mut acc: u64) -> u64 {
-        for block in blocks.iter().rev() {
-            acc = self.fold_block(block, acc);
+        let mut b = blocks.len();
+        while b > 0 {
+            b -= 1;
+            acc = self.fold_block(&blocks[b], acc);
         }
         acc
     }
