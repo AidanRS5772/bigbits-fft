@@ -1626,7 +1626,7 @@ impl Lanes for Neon {
         }
         true
     }
-    // The odd-log2 top radix-2 layer, one complex per register (`neon_radix2`):
+    // The odd-log2 top radix-2 layer, one complex per register (`neon_radix2_io`):
     // bit-identical to the generic loop, as `quad_fast` is.
     #[cfg(target_feature = "fcma")]
     #[inline(always)]
@@ -1645,8 +1645,35 @@ impl Lanes for Neon {
         let mut o = 2 * from;
         let end = 2 * to;
         while o < end {
-            neon_radix2::<ZP>(a.add(o), b.add(o), w.add(o), inv);
-            neon_radix2::<ZP>(a.add(o + 2), b.add(o + 2), w.add(o + 2), inv);
+            neon_radix2_io::<true, ZP>(a.add(o), b.add(o), a.add(o), b.add(o), w.add(o), inv);
+            neon_radix2_io::<true, ZP>(a.add(o + 2), b.add(o + 2), a.add(o + 2), b.add(o + 2), w.add(o + 2), inv);
+            o += 4;
+        }
+        true
+    }
+    // Out-of-place (or in-place) radix-2 pair pass, one complex per register (`neon_radix2_io`):
+    // bit-identical to `single_layer_fast` and the generic `pair_run` loop.
+    #[cfg(target_feature = "fcma")]
+    #[inline(always)]
+    unsafe fn pair_fast<const ZP: bool>(
+        src: [*const Complex; 2],
+        dst: [*mut Complex; 2],
+        tw: *const Complex,
+        len: usize,
+        inv: bool,
+    ) -> bool {
+        if !neon_aos_on() {
+            return false;
+        }
+        debug_assert!(len >= 2 && len.is_multiple_of(2) && (!ZP || !inv));
+        let (sa, sb) = (src[0] as *const f64, src[1] as *const f64);
+        let (da, db) = (dst[0] as *mut f64, dst[1] as *mut f64);
+        let w = tw as *const f64;
+        let mut o = 0;
+        let end = 2 * len;
+        while o < end {
+            neon_radix2_io::<false, ZP>(sa.add(o), sb.add(o), da.add(o), db.add(o), w.add(o), inv);
+            neon_radix2_io::<false, ZP>(sa.add(o + 2), sb.add(o + 2), da.add(o + 2), db.add(o + 2), w.add(o + 2), inv);
             o += 4;
         }
         true
@@ -2046,25 +2073,35 @@ unsafe fn neon_pair(a: f64, b: f64) -> F64x2 {
     core::arch::aarch64::vld1q_f64([a, b].as_ptr())
 }
 
-// `transform::single_layer`'s step on the points at `a`, `b` with twiddle `w`: forward `dif2`
-// (`ZP`: `b = a w`, `a` kept), backward `dit2`.
+// `transform::single_layer` / `pair_run`'s step on the points at `(sa, sb) -> (da, db)` with
+// twiddle `w`: forward `dif2` (`ZP`: `db = sa * w`, `da = sa` when out-of-place), backward `dit2`.
 #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
 #[inline(always)]
-unsafe fn neon_radix2<const ZP: bool>(a: *mut f64, b: *mut f64, w: *const f64, inv: bool) {
+unsafe fn neon_radix2_io<const IN_PLACE: bool, const ZP: bool>(
+    sa: *const f64,
+    sb: *const f64,
+    da: *mut f64,
+    db: *mut f64,
+    w: *const f64,
+    inv: bool,
+) {
     use core::arch::aarch64::*;
-    let (x, w) = (vld1q_f64(a), vld1q_f64(w));
+    let (x, w) = (vld1q_f64(sa), vld1q_f64(w));
     if ZP {
-        vst1q_f64(b, neon_cmul::<false>(x, w));
+        if !IN_PLACE {
+            vst1q_f64(da, x);
+        }
+        vst1q_f64(db, neon_cmul::<false>(x, w));
         return;
     }
-    let y = vld1q_f64(b);
+    let y = vld1q_f64(sb);
     if !inv {
-        vst1q_f64(a, vaddq_f64(x, y));
-        vst1q_f64(b, neon_cmul::<false>(vsubq_f64(x, y), w));
+        vst1q_f64(da, vaddq_f64(x, y));
+        vst1q_f64(db, neon_cmul::<false>(vsubq_f64(x, y), w));
     } else {
         let yw = neon_cmul::<true>(y, w);
-        vst1q_f64(a, vaddq_f64(x, yw));
-        vst1q_f64(b, vsubq_f64(x, yw));
+        vst1q_f64(da, vaddq_f64(x, yw));
+        vst1q_f64(db, vsubq_f64(x, yw));
     }
 }
 
