@@ -2552,3 +2552,41 @@ fn test_chunked_products_on_every_backend() {
     }
     cap_lanes(usize::MAX);
 }
+
+#[test]
+fn test_topology_detection_and_target_presets() {
+    use crate::par::{fast_cores, parse_cpu_list_count, parse_decimal_u32, should_steal_for};
+
+    // Linux sysfs parsers (stack-only, zero-heap).
+    assert_eq!(parse_decimal_u32(b"1024\n"), Some(1024));
+    assert_eq!(parse_decimal_u32(b"  512 "), Some(512));
+    assert_eq!(parse_decimal_u32(b""), None);
+    assert_eq!(parse_decimal_u32(b"abc"), None);
+    assert_eq!(parse_cpu_list_count(b"0-15\n"), 16);
+    assert_eq!(parse_cpu_list_count(b"0-7,16-23\n"), 16);
+    assert_eq!(parse_cpu_list_count(b"0,2,4,6"), 4);
+    assert_eq!(parse_cpu_list_count(b""), 0);
+
+    // Homogeneous CPUs never over-decompose; heterogeneous CPUs steal above `fast_cores` or > half pool.
+    assert!(!should_steal_for(4, 8, usize::MAX));
+    assert!(!should_steal_for(8, 8, usize::MAX));
+    assert!(!should_steal_for(1, 8, 4));
+    assert!(!should_steal_for(2, 4, 4));
+    assert!(should_steal_for(4, 4, 4));
+    assert!(should_steal_for(2, 8, 4));
+    assert!(!should_steal_for(4, 8, 8));
+    assert!(should_steal_for(4, 16, 8));
+
+    // Host fast-core probe is positive and stable across repeated calls.
+    let fast = fast_cores();
+    assert!(fast >= 1 && fast == fast_cores());
+
+    // Apple Silicon gets 128 B lines & 64 KiB leaves; all other targets (including Linux AArch64)
+    // get 64 B lines & 16 KiB leaves.
+    let t = Tuning::preset(1);
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        assert_eq!((t.line(), t.leaf_log), (128, 12));
+    } else {
+        assert_eq!((t.line(), t.leaf_log), (64, 10));
+    }
+}

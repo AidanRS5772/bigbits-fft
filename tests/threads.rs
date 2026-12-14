@@ -917,3 +917,57 @@ fn peeled_pass16_pass8_and_oop_convolution_bit_identical() {
         }
     }
 }
+
+#[test]
+fn preset_pair_and_peel_slack_bit_identical() {
+    let _guard = RAYON_LOCK.read().unwrap();
+    let t1 = Tuning::preset(1);
+
+    // Cover the pair-only regime (`par_pair_from = 16_384 < par_fft_from = 32_768`) and the
+    // `m = 32,768` TopPass8 + Pass4 peel-slack regime under production `Tuning::preset(t)`.
+    for &n in &[4096usize, 6000, 8192] {
+        let a = make_limbs(n, 701 + n as u64);
+        let b = make_limbs(n, 702 + n as u64);
+        let p1 = Product::new(n, n, &t1).unwrap();
+        let mut scr1 = vec![DIRTY; p1.scratch_len()];
+        let mut want_mul = vec![DIRTY; 2 * n];
+        let mut want_sqr = vec![DIRTY; 2 * n];
+        p1.mul(&a, &b, &mut want_mul, &mut scr1).unwrap();
+        p1.sqr(&a, &mut want_sqr, &mut scr1).unwrap();
+        for &threads in &[2usize, 4, 6, 8] {
+            for tp in [Tuning::preset(threads), Tuning::preset(threads).with_par_fft_grain(4096)] {
+                let pp = Product::new(n, n, &tp).unwrap();
+                let mut scr = vec![DIRTY; pp.scratch_len()];
+                let mut got_mul = vec![DIRTY; 2 * n];
+                let mut got_sqr = vec![DIRTY; 2 * n];
+                pp.mul(&a, &b, &mut got_mul, &mut scr).unwrap();
+                pp.sqr(&a, &mut got_sqr, &mut scr).unwrap();
+                assert_eq!(got_mul, want_mul, "preset mul n={n} t={threads} grain={}", tp.par_fft_grain());
+                assert_eq!(got_sqr, want_sqr, "preset sqr n={n} t={threads} grain={}", tp.par_fft_grain());
+            }
+        }
+    }
+
+    // Cover standalone 32,768-point FFT and 16,384/32,768 cyclic convolutions under presets.
+    for &n in &[16_384usize, 32_768] {
+        let x = make_complex(n, 901 + n as u64);
+        let y = make_complex(n, 902 + n as u64);
+        let c1 = Convolution::new(Shape::Cyclic { n }, &t1).unwrap();
+        let mut scr1 = vec![Complex::ZERO; c1.scratch_len()];
+        let mut want_mul = vec![Complex::ZERO; n];
+        let mut want_sqr = vec![Complex::ZERO; n];
+        c1.mul(&x, &y, &mut want_mul, &mut scr1);
+        c1.sqr(&x, &mut want_sqr, &mut scr1);
+        for &threads in &[2usize, 4, 6, 8] {
+            let tp = Tuning::preset(threads);
+            let cp = Convolution::new(Shape::Cyclic { n }, &tp).unwrap();
+            let mut scr = vec![Complex::ZERO; cp.scratch_len()];
+            let mut got_mul = vec![Complex::ZERO; n];
+            let mut got_sqr = vec![Complex::ZERO; n];
+            cp.mul(&x, &y, &mut got_mul, &mut scr);
+            cp.sqr(&x, &mut got_sqr, &mut scr);
+            assert_complex_bit_eq(&got_mul, &want_mul, &format!("preset conv mul n={n} t={threads}"));
+            assert_complex_bit_eq(&got_sqr, &want_sqr, &format!("preset conv sqr n={n} t={threads}"));
+        }
+    }
+}

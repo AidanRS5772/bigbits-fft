@@ -1527,8 +1527,8 @@ fn product_core<const ERR: bool>(
     debug_assert_eq!(scratch.as_ptr() as usize % ALIGN, 0, "product scratch not on a 64-byte boundary");
     let want_enter = custom_rng.is_none()
         && budget >= 2
-        && (par::may_pair(m, budget, tuning)
-            || par::fft_workers(m, budget, tuning) >= 2
+        && ((b.is_some() && par::may_pair(m, budget, tuning))
+            || par::fft_workers_for(m, budget, tuning, true) >= 2
             || par::linear_workers(3 * limbs.len(), budget, tuning) >= 2);
     let mut run_body = |custom_rng: Option<&mut dyn FnMut() -> u64>| -> Result<(u64, f64), FftError> {
         let (za, zb_buf) = as_complex_mut(&mut scratch[..2 * digits]).split_at_mut(m);
@@ -1536,7 +1536,10 @@ fn product_core<const ERR: bool>(
         // Past the guarantee: both operands decomposed (unpadded) with their exact digit norms.
         let check = if !ERR && !guaranteed {
             let (norm_a, norm_b) = match b {
-                Some(b) if par::may_pair(m, budget, tuning) && par::linear_workers(a.len() + b.len(), budget, tuning) >= 2 => {
+                Some(b)
+                    if par::may_pair(m, budget, tuning)
+                        && par::linear_workers(2 * (a.len() + b.len()), budget, tuning) >= 2 =>
+                {
                     let (ta, tb) = (budget / 2, budget - budget / 2);
                     par::join(
                         true,
@@ -1617,6 +1620,7 @@ fn chunking(short: usize, long: usize, digits: usize, tuning: &Tuning, budget: u
         digits,
         budget,
         pool,
+        par_pair_from: tuning.par_pair_from,
         par_chunk_from: tuning.par_chunk_from,
         par_fft_from: tuning.par_fft_from,
         par_fft_grain: tuning.par_fft_grain,
@@ -1641,6 +1645,7 @@ struct ChunkKey {
     digits: usize,
     budget: usize,
     pool: usize,
+    par_pair_from: Option<usize>,
     par_chunk_from: Option<usize>,
     par_fft_from: Option<usize>,
     par_fft_grain: usize,
@@ -1654,6 +1659,7 @@ impl ChunkKey {
         digits: 0,
         budget: 0,
         pool: 0,
+        par_pair_from: None,
         par_chunk_from: None,
         par_fft_from: None,
         par_fft_grain: 0,
@@ -2171,6 +2177,9 @@ fn product_transform<const ERR: bool>(
 ) -> Result<(u64, f64), FftError> {
     let m = za.len();
     let budget = par::effective_threads(tuning);
+    // When only 2-way forward pairing (`may_pair`) is active below `par_fft_from`, cap linear
+    // passes to the 2 threads already warmed by the pair instead of waking extra sleeping workers.
+    let linear_budget = if par::fft_workers_for(m, budget, tuning, true) >= 2 { budget } else { budget.min(2) };
     let packed = Packed::new(m, tw);
     let decomposed = !matches!(check, CheckPlan::None);
     let roots = exact_roots(tw, m);
@@ -2187,11 +2196,11 @@ fn product_transform<const ERR: bool>(
                 forward_packed_par(&packed, a, za, decomposed, tuning, budget);
                 forward_packed_par(&packed, b, zb_buf, decomposed, tuning, budget);
             }
-            recombine_par::<false>(za, zb_buf, rec_tw, &roots, tuning, budget);
+            recombine_par::<false>(za, zb_buf, rec_tw, &roots, tuning, linear_budget);
         }
         None => {
             forward_packed_par(&packed, a, za, decomposed, tuning, budget);
-            recombine_par::<true>(za, &[], rec_tw, &roots, tuning, budget);
+            recombine_par::<true>(za, &[], rec_tw, &roots, tuning, linear_budget);
         }
     }
     packed.backward_par(za, tuning, budget);
@@ -2201,16 +2210,16 @@ fn product_transform<const ERR: bool>(
     }
     match check {
         CheckPlan::None => {
-            let (top, _) = scale_and_accumulate_par::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0, tuning, budget);
+            let (top, _) = scale_and_accumulate_par::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0, tuning, linear_budget);
             Ok((top, 0.0))
         }
         CheckPlan::Formal(bound) if bound < 0.5 => {
-            let (top, _) = scale_and_accumulate_par::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0, tuning, budget);
+            let (top, _) = scale_and_accumulate_par::<SCALE_PLAIN>(za, scale, limbs, &mut 0.0, tuning, linear_budget);
             Ok((top, 0.0))
         }
         CheckPlan::Formal(bound) => {
             let mut dist = 0.0;
-            let (top, top_carry) = scale_and_accumulate_par::<SCALE_DIST>(za, scale, limbs, &mut dist, tuning, budget);
+            let (top, top_carry) = scale_and_accumulate_par::<SCALE_DIST>(za, scale, limbs, &mut dist, tuning, linear_budget);
             if bound + dist < 1.0 {
                 return Ok((top, 0.0));
             }
@@ -2230,7 +2239,7 @@ fn product_transform<const ERR: bool>(
         }
         CheckPlan::Probabilistic => {
             let mut max_raw = 0.0;
-            let (top, top_carry) = scale_and_accumulate_par::<SCALE_GUARD>(za, scale, limbs, &mut max_raw, tuning, budget);
+            let (top, top_carry) = scale_and_accumulate_par::<SCALE_GUARD>(za, scale, limbs, &mut max_raw, tuning, linear_budget);
             let scaled_max = max_raw * (1.0 / scale as f64);
             if !scaled_max.is_finite() || scaled_max >= MAX_SAFE_COEF || top_carry != 0 {
                 return Err(FftError::VerificationFailed { len_a: orig_lens.0, len_b: orig_lens.1 });

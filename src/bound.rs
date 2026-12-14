@@ -1870,7 +1870,7 @@ pub(crate) const fn search_chunk_plan(short: usize, long: usize, digits: usize, 
 #[cfg(feature = "std")]
 #[inline(always)]
 fn est_fft_speedup_q8(points: usize, budget: usize, tuning: &crate::Tuning) -> u128 {
-    let w = crate::par::fft_workers(points, budget, tuning);
+    let w = crate::par::fft_workers_for(points, budget, tuning, true);
     if w <= 1 {
         return 256;
     }

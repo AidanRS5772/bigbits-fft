@@ -15,19 +15,272 @@ use crate::Tuning;
 /// Maximum worker fan-out supported by stack-resident per-worker scratch arrays (zero heap).
 pub(crate) const MAX_WORKERS: usize = 64;
 
-/// Over-decomposition factor for dynamic work stealing on heterogeneous Apple Silicon (4P+4E)
+/// Over-decomposition factor for dynamic work stealing on heterogeneous (P+E / big.LITTLE)
 /// rayon pools: splitting into finer stealable leaves keeps fast P-cores busy instead of stalling
 /// barriers on ~2.5-3x slower E-core stragglers, with zero heap allocation and deterministic merges.
-const STEAL_OVER: usize = if cfg!(all(target_arch = "aarch64", target_os = "macos")) { 4 } else { 1 };
+const STEAL_OVER: usize = 4;
+
+/// Whether this target uses Apple Silicon's 2x higher `par_linear_from` preset (`65_536` vs
+/// `32_768`), used only to keep `linear_workers` grain normalization consistent with `preset.rs`.
+const IS_APPLE_ARM: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
+
+/// Number of fast (P-core) hardware threads on heterogeneous CPUs, or `usize::MAX` on homogeneous
+/// machines. Cached once in an atomic with zero heap allocations:
+/// - **macOS** (`aarch64` & `x86_64`): `sysctlbyname` (`hw.nperflevels`,
+///   `hw.perflevel0.logicalcpu` / `hw.perflevel0.physicalcpu`).
+/// - **x86-64** (non-macOS): CPUID leaf `0x07` EDX bit 15 (`HYBRID`); on Linux counts P-core
+///   threads from `/sys/devices/cpu_core/cpus`, else defaults conservatively to `4`.
+/// - **Linux non-x86-64** (e.g., ARM big.LITTLE): scans `/sys/devices/system/cpu/cpu{i}/cpu_capacity`.
+/// - **Other / non-rayon / `wasm32`**: `usize::MAX` (homogeneous).
+#[inline(always)]
+pub(crate) fn fast_cores() -> usize {
+    #[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static CACHED: AtomicUsize = AtomicUsize::new(0);
+        let v = CACHED.load(Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+        let detected = detect_fast_cores();
+        CACHED.store(detected, Ordering::Relaxed);
+        detected
+    }
+    #[cfg(not(all(feature = "rayon", not(target_arch = "wasm32"))))]
+    {
+        usize::MAX
+    }
+}
+
+/// Whether an active rayon pool of `pool` threads is expected to include slow (E / LITTLE) cores.
+#[inline(always)]
+pub(crate) fn pool_has_slow_cores(pool: usize) -> bool {
+    pool > fast_cores()
+}
+
+#[cfg(all(feature = "rayon", not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+fn detect_fast_cores() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(levels) = macos_sysctl_u32(c"hw.nperflevels") {
+            if levels >= 2 {
+                let fast = macos_sysctl_u32(c"hw.perflevel0.logicalcpu")
+                    .or_else(|| macos_sysctl_u32(c"hw.perflevel0.physicalcpu"))
+                    .unwrap_or(4) as usize;
+                return fast.clamp(1, usize::MAX - 1);
+            }
+            return usize::MAX;
+        }
+        if cfg!(target_arch = "aarch64") { 4 } else { usize::MAX }
+    }
+    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    {
+        if x86_64_is_hybrid() {
+            #[cfg(target_os = "linux")]
+            if let Some(n) = linux_x86_pcore_threads() {
+                return n.clamp(1, usize::MAX - 1);
+            }
+            return 4;
+        }
+        usize::MAX
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "x86_64"), target_os = "linux"))]
+    {
+        linux_arm_fast_cores()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "x86_64"), not(target_os = "linux")))]
+    {
+        usize::MAX
+    }
+}
+
+#[cfg(all(feature = "rayon", target_os = "macos"))]
+fn macos_sysctl_u32(name: &core::ffi::CStr) -> Option<u32> {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const core::ffi::c_char,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const core::ffi::c_void,
+            newlen: usize,
+        ) -> core::ffi::c_int;
+    }
+    let mut val: u32 = 0;
+    let mut len = core::mem::size_of::<u32>();
+    // SAFETY: `name` is NUL-terminated; `oldp` points to `len` writable bytes; `newp` is null.
+    let rc = unsafe {
+        sysctlbyname(name.as_ptr(), (&mut val as *mut u32).cast(), &mut len, core::ptr::null(), 0)
+    };
+    if rc == 0 && len == core::mem::size_of::<u32>() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(feature = "rayon", not(target_os = "macos"), target_arch = "x86_64"))]
+#[allow(unused_unsafe)]
+fn x86_64_is_hybrid() -> bool {
+    if cfg!(target_env = "sgx") {
+        return false;
+    }
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    // SAFETY: every x86-64 CPU supports CPUID; subleaf (7, 0) exists whenever leaf 0 EAX >= 7.
+    let most = unsafe { __cpuid(0).eax };
+    if most < 7 {
+        return false;
+    }
+    let edx = unsafe { __cpuid_count(7, 0).edx };
+    edx & (1 << 15) != 0
+}
+
+#[cfg(all(feature = "rayon", target_os = "linux", not(target_arch = "wasm32")))]
+fn read_sysfs_stack(path_nul: &[u8], buf: &mut [u8]) -> Option<usize> {
+    extern "C" {
+        fn open(path: *const core::ffi::c_char, oflag: core::ffi::c_int, ...) -> core::ffi::c_int;
+        fn read(fd: core::ffi::c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
+        fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+    }
+    debug_assert!(path_nul.last() == Some(&0));
+    // SAFETY: `path_nul` is NUL-terminated; `O_RDONLY == 0` on Linux; `buf` is valid for `buf.len()`.
+    let fd = unsafe { open(path_nul.as_ptr().cast(), 0) };
+    if fd < 0 {
+        return None;
+    }
+    let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe { close(fd) };
+    if n > 0 { Some(n as usize) } else { None }
+}
+
+#[cfg(any(
+    all(test, feature = "std"),
+    all(feature = "rayon", target_os = "linux", not(target_arch = "x86_64"), not(target_arch = "wasm32"))
+))]
+pub(crate) fn parse_decimal_u32(bytes: &[u8]) -> Option<u32> {
+    let mut val: u32 = 0;
+    let mut any = false;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+            any = true;
+        } else if any || !b.is_ascii_whitespace() {
+            break;
+        }
+    }
+    any.then_some(val)
+}
+
+#[cfg(any(all(test, feature = "std"), all(feature = "rayon", target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn parse_cpu_list_count(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+            break;
+        }
+        let mut a = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            a = a.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'-' {
+            i += 1;
+            let mut b = 0usize;
+            let mut has_b = false;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                b = b.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
+                i += 1;
+                has_b = true;
+            }
+            if has_b && b >= a {
+                total = total.saturating_add(b - a + 1);
+            }
+        } else {
+            total = total.saturating_add(1);
+        }
+    }
+    total
+}
+
+#[cfg(all(feature = "rayon", target_os = "linux", target_arch = "x86_64"))]
+fn linux_x86_pcore_threads() -> Option<usize> {
+    let mut buf = [0u8; 128];
+    let n = read_sysfs_stack(b"/sys/devices/cpu_core/cpus\0", &mut buf)?;
+    let count = parse_cpu_list_count(&buf[..n]);
+    (count > 0).then_some(count)
+}
+
+#[cfg(all(feature = "rayon", target_os = "linux", not(target_arch = "x86_64"), not(target_arch = "wasm32")))]
+fn linux_arm_fast_cores() -> usize {
+    let mut caps = [0u32; MAX_WORKERS];
+    let mut seen = 0usize;
+    let mut min_cap = u32::MAX;
+    let mut max_cap = 0u32;
+    let mut missing_run = 0usize;
+    let mut path = [0u8; 64];
+    let prefix = b"/sys/devices/system/cpu/cpu";
+    let suffix = b"/cpu_capacity\0";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut val_buf = [0u8; 32];
+    for cpu in 0..MAX_WORKERS {
+        let mut pos = prefix.len();
+        if cpu >= 10 {
+            path[pos] = b'0' + (cpu / 10) as u8;
+            pos += 1;
+        }
+        path[pos] = b'0' + (cpu % 10) as u8;
+        pos += 1;
+        path[pos..pos + suffix.len()].copy_from_slice(suffix);
+        let len = pos + suffix.len();
+        if let Some(n) = read_sysfs_stack(&path[..len], &mut val_buf) {
+            if let Some(cap) = parse_decimal_u32(&val_buf[..n]) {
+                if cap > 0 {
+                    caps[seen] = cap;
+                    seen += 1;
+                    min_cap = min_cap.min(cap);
+                    max_cap = max_cap.max(cap);
+                    missing_run = 0;
+                    continue;
+                }
+            }
+        }
+        missing_run += 1;
+        if cpu >= 8 && missing_run >= 4 {
+            break;
+        }
+    }
+    if seen >= 2 && (min_cap as u64) * 5 < (max_cap as u64) * 4 {
+        let fast = caps[..seen]
+            .iter()
+            .filter(|&&c| (c as u64) * 4 >= (max_cap as u64) * 3)
+            .count();
+        fast.clamp(1, usize::MAX - 1)
+    } else {
+        usize::MAX
+    }
+}
+
+#[inline(always)]
+pub(crate) const fn should_steal_for(workers: usize, pool: usize, fast: usize) -> bool {
+    if fast == usize::MAX || workers < 2 {
+        return false;
+    }
+    pool > fast || workers.saturating_mul(2) > pool
+}
 
 /// Whether `workers` on the active rayon pool should over-decompose for heterogeneous work
-/// stealing. Only activates on Apple Silicon when `workers` already uses more than half the pool
-/// (e.g., `6t`/`8t` on an 8-core M1 or `4t` on a 4-thread pool), so smaller explicit thread caps
-/// (`Tuning::preset(2)` or `Tuning::preset(4)` on an 8-thread pool) stay bounded to `workers`
-/// tasks instead of waking idle E-cores.
+/// stealing. Activates on heterogeneous (P+E / big.LITTLE) CPUs whenever E-cores are present in
+/// the pool (`pool > fast_cores()`, protecting explicit lower caps like `Tuning::preset(4)` inside
+/// an 8-thread heterogeneous pool as well as graduated sub-budgets) or whenever `workers` already
+/// uses more than half the pool (`workers * 2 > pool`). Always `false` on homogeneous CPUs.
 #[inline(always)]
 pub(crate) fn should_steal(workers: usize) -> bool {
-    STEAL_OVER > 1 && workers >= 2 && workers.saturating_mul(2) > pool_threads()
+    should_steal_for(workers, pool_threads(), fast_cores())
 }
 
 /// Task count for dynamic work stealing over `count` work units with `workers` budget, explicit
@@ -37,7 +290,7 @@ pub(crate) fn should_steal(workers: usize) -> bool {
 #[inline(always)]
 pub(crate) fn steal_tasks_if(count: usize, workers: usize, min_grain: usize, steal: bool) -> usize {
     let w = workers.min(count).clamp(1, MAX_WORKERS);
-    if !steal || STEAL_OVER <= 1 || w <= 1 {
+    if !steal || w <= 1 {
         return w;
     }
     let max_by_grain = count / min_grain.max(1);
@@ -104,15 +357,28 @@ pub(crate) fn in_worker_pool() -> bool {
 }
 
 /// Graduated worker count for a single FFT of `n` complex points under `budget` and `t`.
+///
+/// Cold standalone FFTs (`!in_worker_pool()`) use the full `par_fft_grain` per worker to amortize
+/// pool wakeup and barrier cost, while transforms running inside an already-entered `par::enter`
+/// scope (`Product`/`Convolution`) use half the grain so medium transforms saturate all workers.
 #[inline(always)]
 pub(crate) fn fft_workers(n: usize, budget: usize, t: &Tuning) -> usize {
+    if budget <= 1 {
+        return 1;
+    }
+    fft_workers_for(n, budget, t, in_worker_pool())
+}
+
+#[inline(always)]
+pub(crate) fn fft_workers_for(n: usize, budget: usize, t: &Tuning, in_pool: bool) -> usize {
     if budget <= 1 {
         return 1;
     }
     let Some(from) = t.par_fft_from else {
         return 1;
     };
-    let min_n = if !in_worker_pool() && pool_threads() > 8 {
+    let pool = pool_threads();
+    let min_n = if !in_pool && (pool > 8 || pool_has_slow_cores(pool)) {
         from.saturating_add(from / 3)
     } else {
         from
@@ -120,7 +386,8 @@ pub(crate) fn fft_workers(n: usize, budget: usize, t: &Tuning) -> usize {
     if n < min_n {
         return 1;
     }
-    (n / t.par_fft_grain).max(2).min(budget)
+    let grain = if in_pool { (t.par_fft_grain / 2).max(1) } else { t.par_fft_grain.max(1) };
+    (n / grain).max(2).min(budget)
 }
 
 /// Graduated worker count for a linear pre-/post-transform pass of `weighted_work` normalized units
@@ -137,7 +404,7 @@ pub(crate) fn linear_workers(weighted_work: usize, budget: usize, t: &Tuning) ->
         return 1;
     };
     let min_work = if in_worker_pool() {
-        (from / if STEAL_OVER > 1 { 4 } else { 2 }).max(1)
+        (from / if IS_APPLE_ARM { 4 } else { 2 }).max(1)
     } else if pool_threads() > 8 {
         from.saturating_add(from / 2)
     } else {
@@ -146,7 +413,7 @@ pub(crate) fn linear_workers(weighted_work: usize, budget: usize, t: &Tuning) ->
     if weighted_work < min_work {
         return 1;
     }
-    let grain = (from / if STEAL_OVER > 1 { 8 } else { 4 }).max(1);
+    let grain = (from / if IS_APPLE_ARM { 8 } else { 4 }).max(1);
     (weighted_work / grain).clamp(2, budget)
 }
 
@@ -185,9 +452,22 @@ const PAR_PAIR_L3_CAP: usize = 262_144;
 /// Whether two independent forward transforms of `points` complex points should run in parallel.
 #[inline(always)]
 pub(crate) fn may_pair(points: usize, budget: usize, t: &Tuning) -> bool {
-    budget >= 2
-        && t.par_pair_from.is_some_and(|from| points >= from)
-        && !(points >= PAR_PAIR_L3_CAP && fft_workers(points, budget, t) >= 4)
+    if budget < 2 {
+        return false;
+    }
+    let Some(from) = t.par_pair_from else {
+        return false;
+    };
+    // On heterogeneous pools with slow cores (`pool_threads() > fast_cores()`), pairing two
+    // indivisible serial FFTs below `par_fft_from` exposes a 2-way barrier to a ~2.8x E-core
+    // straggler with zero work-stealing recourse; require `par_fft_from` so paired transforms can
+    // steal work across cores, while keeping `par_pair_from` active on P-core-only / homogeneous pools.
+    let min_points = if pool_has_slow_cores(pool_threads()) {
+        from.max(t.par_fft_from.unwrap_or(from))
+    } else {
+        from
+    };
+    points >= min_points && !(points >= PAR_PAIR_L3_CAP && fft_workers(points, budget, t) >= 4)
 }
 
 /// Enter the active rayon worker pool once for a multi-stage parallel operation when `parallel` is

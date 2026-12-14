@@ -217,8 +217,9 @@ tuning! {
         /// Minimum transform length (complex points) from which a single FFT parallelizes its top
         /// stages and thread-local sub-blocks. `None`: never.
         par_fft_from, with_par_fft_from: Option<usize> = |v| within_opt(v, 256, 1 << 30);
-        /// Target minimum complex points per worker thread / depth-first sub-block (256 to 2^24).
-        /// Drives graduated worker count `W = (n / par_fft_grain).min(budget)` and depth-first cutoff.
+        /// Target minimum complex points per worker thread (256 to 2^24).
+        /// Drives graduated worker count `W = (n / par_fft_grain).min(budget)` (halved inside
+        /// multi-FFT parallel scopes).
         par_fft_grain, with_par_fft_grain: usize = |v| within(v, 256, 1 << 24);
         /// Minimum total complex points across chunks (`num_chunks * chunk_points`) from which
         /// chunked lopsided `Product::mul` runs chunk bands in parallel. `None`: never.

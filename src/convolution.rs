@@ -141,8 +141,8 @@ fn convolve_raw_into(
         }
     };
     let want_enter = budget >= 2
-        && (par::may_pair(n, budget, tuning)
-            || par::fft_workers(n, budget, tuning) >= 2
+        && ((b.is_some() && par::may_pair(n, budget, tuning))
+            || par::fft_workers_for(n, budget, tuning, true) >= 2
             || par::linear_workers(n, budget, tuning) >= 2);
     let active_budget = if want_enter { budget } else { 1 };
     par::enter(want_enter, || {
