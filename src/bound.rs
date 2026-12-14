@@ -1875,7 +1875,15 @@ fn est_fft_speedup_q8(points: usize, budget: usize, tuning: &crate::Tuning) -> u
         return 256;
     }
     let w = w as u128;
-    (256 * w * 100) / (100 + 12 * (w - 1))
+    // On Apple Silicon, macOS barrier overhead makes small parallel FFTs ramp smoothly from ~1x at
+    // `par_fft_from` toward the 12% Amdahl curve at large transforms (`>= 262k`).
+    let serial_pct = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        let from = tuning.par_fft_from.unwrap_or(points).min(points) as u128;
+        12 + (88 * from) / (points as u128).max(1)
+    } else {
+        12
+    };
+    (256 * w * 100) / (100 + serial_pct * (w - 1))
 }
 
 // Thread-aware `search_chunk_plan`: delegates identically to `search_chunk_plan` when `budget <= 1`,
