@@ -254,7 +254,7 @@ pub(crate) fn decompose_packed_par<const NORM: bool>(
         return r;
     }
     let groups = buf.len() / 4;
-    let w = workers.min(groups).clamp(1, MAX_WORKERS);
+    let w = par::steal_tasks(groups, workers, 128);
     let mut starts = [0usize; MAX_WORKERS + 1];
     for (i, slot) in starts[..w].iter_mut().enumerate() {
         *slot = ((groups as u128 * i as u128) / w as u128) as usize * 4;
@@ -963,7 +963,7 @@ unsafe fn recombine_to_par<
     let ranges = &ranges[..n_ranges];
     let (dst_p, za_p, zb_p, tw_p) = (SendMutPtr(dst), SendPtr(za), SendPtr(zb), SendPtr(tp));
     let s = scales.0;
-    par::for_each_range(total_slabs, workers, |_, lo, hi| {
+    par::for_each_range_grain(total_slabs, workers, 32, |_, lo, hi| {
         let mut local = [RecSlice::EMPTY; MAX_REC_SLICES];
         let mut n_local = 0usize;
         let mut base = 0usize;
@@ -1254,7 +1254,7 @@ fn scale_limbs_par<const MODE: u8>(
     let coefs_p = SendPtr(coefs);
     let out_p = SendMutPtr(out.as_mut_ptr());
     let res_p = SendMutPtr(results.as_mut_ptr());
-    let used = par::for_each_range(groups, workers, |wi, lo, hi| {
+    let used = par::for_each_range_grain(groups, workers, 64, |wi, lo, hi| {
         let start = lo * 8;
         let end = if hi == groups { n_out } else { hi * 8 };
         let mut c = 0i64;

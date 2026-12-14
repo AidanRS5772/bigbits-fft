@@ -2623,9 +2623,10 @@ fn add_shifted_par<
             (0, total_runs),
         )
     } else {
-        par::reduce_range(
+        par::reduce_range_grain(
             total_runs,
             workers,
+            32,
             |lo, hi| {
                 add_shifted_runs::<LINEAR, IN_PLACE, FRESH, SQR, TRACK>(
                     ap.get(),

@@ -2364,8 +2364,9 @@ impl PeeledStage {
 }
 
 #[inline(always)]
-fn want_more_blocks(blocks: usize, workers: usize) -> bool {
-    blocks < workers || (!blocks.is_multiple_of(workers) && blocks < 2 * workers)
+fn want_more_blocks(blocks: usize, workers: usize, steal: bool) -> bool {
+    let target = if steal { workers.saturating_mul(2) } else { workers };
+    blocks < target || (!blocks.is_multiple_of(workers) && blocks < 2 * workers)
 }
 
 #[inline(always)]
@@ -2410,27 +2411,31 @@ impl PeelPlan {
     }
 
     fn plan_pow2(&mut self, workers: usize, caps: BackendCaps, min_subblock: usize, t: &Tuning) {
+        let steal = par::should_steal(par::effective_threads(t));
+        let balance_min = min_subblock.max(1usize << leaf_log(t));
+        let effective_min = |blocks: usize| if blocks >= workers { balance_min } else { min_subblock };
         if !self.block_len.trailing_zeros().is_multiple_of(2)
-            && want_more_blocks(self.blocks, workers)
+            && want_more_blocks(self.blocks, workers, steal)
             && self.count < MAX_PEELED
         {
             let half = self.block_len / 2;
             let near_leaf = half.trailing_zeros() <= leaf_log(t) + caps.top_radix8_reach;
             let use_top8 =
                 caps.top_radix8 && self.block_len / 8 >= min_q(caps.lanes).max(caps.top_radix8_min_q) && near_leaf;
+            let min_sub = effective_min(self.blocks);
             if use_top8 {
                 let q = self.block_len / 8;
-                if !can_peel_cols(self.blocks, q, q, caps.lanes, min_subblock) {
+                if !can_peel_cols(self.blocks, q, q, caps.lanes, min_sub) {
                     return;
                 }
                 self.push(PeeledKind::TopPass8, 8, q);
-            } else if want_more_blocks(self.blocks * 2, workers)
+            } else if want_more_blocks(self.blocks * 2, workers, steal)
                 && self.block_len >= 128
-                && can_peel_cols(self.blocks, self.block_len / 8, self.block_len / 8, caps.lanes, min_subblock)
+                && can_peel_cols(self.blocks, self.block_len / 8, self.block_len / 8, caps.lanes, min_sub)
             {
                 self.push(PeeledKind::Pass8, 8, self.block_len / 8);
             } else {
-                if !can_peel_cols(self.blocks, half, half, caps.lanes, min_subblock) {
+                if !can_peel_cols(self.blocks, half, half, caps.lanes, min_sub) {
                     return;
                 }
                 self.push(PeeledKind::SingleLayer, 2, half);
@@ -2438,20 +2443,21 @@ impl PeelPlan {
         }
         while self.block_len.trailing_zeros().is_multiple_of(2)
             && self.block_len >= 64
-            && want_more_blocks(self.blocks, workers)
+            && want_more_blocks(self.blocks, workers, steal)
             && self.count < MAX_PEELED
         {
+            let min_sub = effective_min(self.blocks);
             // Fuse two consecutive peeled Pass4 stages into one L1-skewed Pass16 sweep (halving DRAM
             // sweeps and barriers on large transforms).
-            if self.block_len >= 256 && want_more_blocks(self.blocks * 4, workers) {
+            if self.block_len >= 256 && want_more_blocks(self.blocks * 4, workers, steal) {
                 let q16 = self.block_len / 16;
-                if can_peel_cols(self.blocks, q16, q16, caps.lanes, min_subblock) {
+                if can_peel_cols(self.blocks, q16, q16, caps.lanes, effective_min(self.blocks * 4)) {
                     self.push(PeeledKind::Pass16, 16, q16);
                     continue;
                 }
             }
             let q = self.block_len / 4;
-            if !can_peel_cols(self.blocks, q, q, caps.lanes, min_subblock) {
+            if !can_peel_cols(self.blocks, q, q, caps.lanes, min_sub) {
                 break;
             }
             self.push(PeeledKind::Pass4, 4, q);
@@ -2474,7 +2480,8 @@ fn run_peeled_stage_io<D: FftDir>(
     let total_slabs = stage.blocks * slab_count;
     let ptr = SendMutPtr(buf.as_mut_ptr());
     let src_ptr = src_opt.unwrap_or(SendPtr(buf.as_ptr()));
-    par::for_each_range(total_slabs, workers, |_, lo, hi| {
+    let steal = par::should_steal(par::effective_threads(t));
+    par::for_each_range_grain_if(total_slabs, workers, 8, steal, |_, lo, hi| {
         let mut cur = lo;
         while cur < hi {
             let blk = cur / slab_count;
@@ -2536,14 +2543,15 @@ fn run_peeled_plan<D: FftDir>(
     workers: usize,
     run_sub: impl Fn(&mut [Complex]) + Send + Sync,
 ) {
+    let steal = par::should_steal(par::effective_threads(t));
     par::enter(true, || {
         if !D::INV {
             for &stage in plan.stages() {
                 run_peeled_stage::<D>(buf, stage, top_rad2, core_even, t, workers);
             }
-            par::for_each_chunk_mut(buf, plan.block_len, workers, run_sub);
+            par::for_each_chunk_mut(buf, plan.block_len, workers, steal, run_sub);
         } else {
-            par::for_each_chunk_mut(buf, plan.block_len, workers, run_sub);
+            par::for_each_chunk_mut(buf, plan.block_len, workers, steal, run_sub);
             for &stage in plan.stages().iter().rev() {
                 run_peeled_stage::<D>(buf, stage, top_rad2, core_even, t, workers);
             }
@@ -2597,12 +2605,13 @@ pub(crate) fn core_2_forward_oop_par(
     }
     let (r2, ce) = (SendPtr(top_rad2.as_ptr()), SendPtr(core_even.as_ptr()));
     let src_p = SendPtr(src.as_ptr());
+    let steal = par::should_steal(par::effective_threads(t));
     par::enter(true, || {
         run_peeled_stage_io::<super::twiddles::FftForward>(Some(src_p), dst, stages[0], r2, ce, t, workers);
         for &stage in &stages[1..] {
             run_peeled_stage::<super::twiddles::FftForward>(dst, stage, r2, ce, t, workers);
         }
-        par::for_each_chunk_mut(dst, plan.block_len, workers, |blk| {
+        par::for_each_chunk_mut(dst, plan.block_len, workers, steal, |blk| {
             core_2::<super::twiddles::FftForward>(blk, top_rad2, core_even, t, false)
         });
     });
@@ -2650,8 +2659,9 @@ pub(crate) fn transform_with_tables_par<D: FftDir>(
     let caps = backend_caps(Some(tables), buf.as_ptr());
     let min_subblock = (t.par_fft_grain / 4).max(64);
     let mut plan = PeelPlan::new(n, !D::INV && zp);
+    let steal = par::should_steal(par::effective_threads(t));
     let mut start_stage = 0;
-    while start_stage < MAX_STAGES && want_more_blocks(plan.blocks, workers) && plan.count < MAX_PEELED {
+    while start_stage < MAX_STAGES && want_more_blocks(plan.blocks, workers, steal) && plan.count < MAX_PEELED {
         let (radix, _len, leg, tw) = tables.outer[start_stage];
         if radix == 0 {
             break;

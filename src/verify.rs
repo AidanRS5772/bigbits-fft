@@ -1178,9 +1178,10 @@ fn fold_all(
         return (res_c, res_a, res_b);
     }
     let ab_off = nc + na;
-    let combined = par::reduce_range(
+    let combined = par::reduce_range_grain(
         total_units,
         workers,
+        16,
         |lo, hi| {
             let c = fold_unit_slice(folders, limbs, Some(top), nc, lo.min(nc), hi.min(nc));
             let a_fold = fold_unit_slice(

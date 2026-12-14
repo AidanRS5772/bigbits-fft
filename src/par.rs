@@ -15,6 +15,43 @@ use crate::Tuning;
 /// Maximum worker fan-out supported by stack-resident per-worker scratch arrays (zero heap).
 pub(crate) const MAX_WORKERS: usize = 64;
 
+/// Over-decomposition factor for dynamic work stealing on heterogeneous Apple Silicon (4P+4E)
+/// rayon pools: splitting into finer stealable leaves keeps fast P-cores busy instead of stalling
+/// barriers on ~2.5-3x slower E-core stragglers, with zero heap allocation and deterministic merges.
+const STEAL_OVER: usize = if cfg!(all(target_arch = "aarch64", target_os = "macos")) { 4 } else { 1 };
+
+/// Whether `workers` on the active rayon pool should over-decompose for heterogeneous work
+/// stealing. Only activates on Apple Silicon when `workers` already uses more than half the pool
+/// (e.g., `6t`/`8t` on an 8-core M1 or `4t` on a 4-thread pool), so smaller explicit thread caps
+/// (`Tuning::preset(2)` or `Tuning::preset(4)` on an 8-thread pool) stay bounded to `workers`
+/// tasks instead of waking idle E-cores.
+#[inline(always)]
+pub(crate) fn should_steal(workers: usize) -> bool {
+    STEAL_OVER > 1 && workers >= 2 && workers.saturating_mul(2) > pool_threads()
+}
+
+/// Task count for dynamic work stealing over `count` work units with `workers` budget, explicit
+/// `steal` opt-in (derived from `should_steal(effective_threads(t))` so `par::pair` sub-budgets
+/// inherit full-pool stealing while explicit lower thread caps stay bounded), and at least
+/// `min_grain` units per over-decomposed task, clamped to `[1, MAX_WORKERS]`.
+#[inline(always)]
+pub(crate) fn steal_tasks_if(count: usize, workers: usize, min_grain: usize, steal: bool) -> usize {
+    let w = workers.min(count).clamp(1, MAX_WORKERS);
+    if !steal || STEAL_OVER <= 1 || w <= 1 {
+        return w;
+    }
+    let max_by_grain = count / min_grain.max(1);
+    w.saturating_mul(STEAL_OVER).min(max_by_grain).max(w).min(count).clamp(1, MAX_WORKERS)
+}
+
+/// Task count for dynamic work stealing over `count` work units with `workers` budget and at least
+/// `min_grain` units per over-decomposed task, clamped to `[1, MAX_WORKERS]`.
+#[inline(always)]
+pub(crate) fn steal_tasks(count: usize, workers: usize, min_grain: usize) -> usize {
+    let w = workers.min(count).clamp(1, MAX_WORKERS);
+    steal_tasks_if(count, w, min_grain, should_steal(w))
+}
+
 /// Cache-line-safe complex-point alignment for parallel slab splits (16 `Complex` = 256 bytes:
 /// multiple of 64 B x86 lines, 128 B Apple Silicon lines, and max SIMD width 8).
 pub(crate) const PAR_SLAB_ALIGN: usize = 16;
@@ -185,15 +222,49 @@ where
 
 /// Partition `0..count` into `w = workers.min(count).clamp(1, MAX_WORKERS)` balanced contiguous
 /// ranges and run `f(worker_idx, lo, hi)` on each, returning the actual worker count `w` used.
+#[cfg(any(feature = "std", all(feature = "rayon", not(target_arch = "wasm32"))))]
 #[inline(always)]
 pub(crate) fn for_each_range<F>(count: usize, workers: usize, f: F) -> usize
+where
+    F: Fn(usize, usize, usize) + Sync,
+{
+    for_each_range_tasks(count, workers.min(count).clamp(1, MAX_WORKERS), f)
+}
+
+/// Like [`for_each_range`], over-decomposing up to `STEAL_OVER * workers` tasks (each at least
+/// `min_grain` units, clamped to `MAX_WORKERS`) when `steal` is enabled.
+#[inline(always)]
+pub(crate) fn for_each_range_grain_if<F>(count: usize, workers: usize, min_grain: usize, steal: bool, f: F) -> usize
 where
     F: Fn(usize, usize, usize) + Sync,
 {
     if count == 0 {
         return 0;
     }
-    let w = workers.min(count).clamp(1, MAX_WORKERS);
+    for_each_range_tasks(count, steal_tasks_if(count, workers, min_grain, steal), f)
+}
+
+/// Like [`for_each_range`], over-decomposing up to `STEAL_OVER * workers` tasks (each at least
+/// `min_grain` units, clamped to `MAX_WORKERS`) for dynamic work stealing on heterogeneous pools.
+#[inline(always)]
+pub(crate) fn for_each_range_grain<F>(count: usize, workers: usize, min_grain: usize, f: F) -> usize
+where
+    F: Fn(usize, usize, usize) + Sync,
+{
+    if count == 0 {
+        return 0;
+    }
+    for_each_range_tasks(count, steal_tasks(count, workers, min_grain), f)
+}
+
+#[inline(always)]
+fn for_each_range_tasks<F>(count: usize, w: usize, f: F) -> usize
+where
+    F: Fn(usize, usize, usize) + Sync,
+{
+    if count == 0 {
+        return 0;
+    }
     if w <= 1 {
         f(0, 0, count);
         return 1;
@@ -232,10 +303,34 @@ where
     F: Fn(usize, usize) -> T + Sync,
     M: Fn(T, T) -> T + Sync,
 {
+    reduce_range_tasks(count, workers.min(count).clamp(1, MAX_WORKERS), f, merge)
+}
+
+/// Like [`reduce_range`], over-decomposing up to `STEAL_OVER * workers` tasks (each at least
+/// `min_grain` units, clamped to `MAX_WORKERS`) for dynamic work stealing on heterogeneous pools.
+#[inline(always)]
+pub(crate) fn reduce_range_grain<T, F, M>(count: usize, workers: usize, min_grain: usize, f: F, merge: M) -> T
+where
+    T: Send,
+    F: Fn(usize, usize) -> T + Sync,
+    M: Fn(T, T) -> T + Sync,
+{
     if count == 0 {
         return f(0, 0);
     }
-    let w = workers.min(count).clamp(1, MAX_WORKERS);
+    reduce_range_tasks(count, steal_tasks(count, workers, min_grain), f, merge)
+}
+
+#[inline(always)]
+fn reduce_range_tasks<T, F, M>(count: usize, w: usize, f: F, merge: M) -> T
+where
+    T: Send,
+    F: Fn(usize, usize) -> T + Sync,
+    M: Fn(T, T) -> T + Sync,
+{
+    if count == 0 {
+        return f(0, 0);
+    }
     if w <= 1 {
         return f(0, count);
     }
@@ -269,9 +364,9 @@ where
 }
 
 /// Run `f` on every `chunk_len`-sized sub-slice of `buf` (`buf.len()` a multiple of `chunk_len`),
-/// fanning out up to `workers` tasks via recursive `rayon::join`.
+/// fanning out up to `STEAL_OVER * workers` tasks via recursive `rayon::join` when `steal` is set.
 #[inline(always)]
-pub(crate) fn for_each_chunk_mut<T, F>(buf: &mut [T], chunk_len: usize, workers: usize, f: F)
+pub(crate) fn for_each_chunk_mut<T, F>(buf: &mut [T], chunk_len: usize, workers: usize, steal: bool, f: F)
 where
     T: Send,
     F: Fn(&mut [T]) + Sync,
@@ -281,7 +376,7 @@ where
     if blocks == 0 {
         return;
     }
-    let w = workers.min(blocks).clamp(1, MAX_WORKERS);
+    let w = steal_tasks_if(blocks, workers, 1, steal);
     if w <= 1 {
         for blk in buf.chunks_exact_mut(chunk_len) {
             f(blk);
@@ -315,8 +410,9 @@ where
     }
 }
 
-/// Partition `buf` into up to `workers` contiguous slices aligned to `slab` elements (keeping any
-/// trailing `< slab` remainder attached to the final slice) and run `f(start_idx, slice)` on each.
+/// Partition `buf` into up to `STEAL_OVER * workers` contiguous slices aligned to `slab` elements
+/// (keeping any trailing `< slab` remainder attached to the final slice) and run
+/// `f(start_idx, slice)` on each.
 #[inline(always)]
 pub(crate) fn for_each_slab_mut<T, F>(buf: &mut [T], slab: usize, workers: usize, f: F)
 where
@@ -325,7 +421,8 @@ where
 {
     debug_assert!(slab > 0);
     let slabs = buf.len() / slab;
-    let w = workers.min(slabs).clamp(1, MAX_WORKERS);
+    let min_slabs = 1024usize.div_ceil(slab).max(1);
+    let w = steal_tasks(slabs, workers, min_slabs);
     if w <= 1 || slabs < 2 {
         f(0, buf);
         return;
@@ -351,9 +448,9 @@ where
     f(0, buf);
 }
 
-/// Partition `buf` into up to `workers` contiguous slices aligned to `slab` elements (keeping any
-/// trailing `< slab` remainder attached to the final slice), run `f(start_idx, slice) -> R` on
-/// each, and reduce left-to-right via `merge`.
+/// Partition `buf` into up to `STEAL_OVER * workers` contiguous slices aligned to `slab` elements
+/// (keeping any trailing `< slab` remainder attached to the final slice), run
+/// `f(start_idx, slice) -> R` on each, and reduce left-to-right via `merge`.
 #[inline(always)]
 pub(crate) fn reduce_slab_mut<T, R, F, M>(buf: &mut [T], slab: usize, workers: usize, f: F, merge: M) -> R
 where
@@ -364,7 +461,8 @@ where
 {
     debug_assert!(slab > 0);
     let slabs = buf.len() / slab;
-    let w = workers.min(slabs).clamp(1, MAX_WORKERS);
+    let min_slabs = 1024usize.div_ceil(slab).max(1);
+    let w = steal_tasks(slabs, workers, min_slabs);
     if w <= 1 || slabs < 2 {
         return f(0, buf);
     }
