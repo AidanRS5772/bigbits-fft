@@ -26,27 +26,26 @@ const PRESET_1: Tuning = Tuning {
 
 // Target preset for `threads` threads: `0` and `1` stay strictly single-threaded (`PRESET_1`);
 // `2+` enable graduated rayon parallelism (grain-based, so one tuned set scales smoothly across
-// every core count). Empirically tuned on x86-64 AVX2+FMA via `examples/tune_threads.rs`:
-//   - `par_fft_grain = 4096`: sweet spot across 2t, 6t, and 12t (1.00–1.05x of best from 32K–192K).
-//   - `par_fft_from = Some(24_576)`: crossover with >= 6% margin on both 6t and 12t pools (zero
-//     regression at <= 16,384 points).
-//   - `par_pair_from = Some(32_768)`: 2-way forward join wins cleanly (+7–16%) from 32,768 points
-//     across 2t, 6t, and 12t (warm and cold pools).
-//   - `par_chunk_from = Some(6144)`: band-parallel lopsided chunking wins +38–74% from ~6K total
-//     chunk points across 2t–12t.
-//   - `par_linear_from = Some(32_768)`: linear pre-/post-transform passes & prime verification win
-//     +64–75% at 32K and up to 3.3x at 128K with zero regression on smaller transforms.
+// every core count). Empirically tuned via `examples/tune_threads.rs`:
+//   - x86-64 / Linux: `par_fft_from = 24_576`, `par_fft_grain = 4096`, `par_pair_from = 32_768`,
+//     `par_chunk_from = 6144`, `par_linear_from = 32_768`.
+//   - Apple Silicon (macOS AArch64): higher single-core NEON+FCMA speed and macOS `pthread_cond`
+//     wakeup latency shift small-size crossovers upward (`par_fft_from = 32_768`,
+//     `par_chunk_from = 20_480`, `par_linear_from = 65_536`), keeping `m = 32,768` multi-FFT
+//     `Product`/`Convolution`/`limb::Spectrum` parallel while eliminating <= 24k FFT, 6k chunk,
+//     32k linear, and 16k `Bits40` verify regressions.
 pub(crate) const fn preset(threads: usize) -> Tuning {
     if threads <= 1 {
         return PRESET_1;
     }
+    const IS_APPLE_ARM: bool = cfg!(all(target_arch = "aarch64", target_os = "macos"));
     Tuning {
         threads,
         par_pair_from: Some(32_768),
-        par_fft_from: Some(24_576),
+        par_fft_from: Some(if IS_APPLE_ARM { 32_768 } else { 24_576 }),
         par_fft_grain: 4096,
-        par_chunk_from: Some(6144),
-        par_linear_from: Some(32_768),
+        par_chunk_from: Some(if IS_APPLE_ARM { 20_480 } else { 6144 }),
+        par_linear_from: Some(if IS_APPLE_ARM { 65_536 } else { 32_768 }),
         ..PRESET_1
     }
 }

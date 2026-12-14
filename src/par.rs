@@ -137,7 +137,7 @@ pub(crate) fn linear_workers(weighted_work: usize, budget: usize, t: &Tuning) ->
         return 1;
     };
     let min_work = if in_worker_pool() {
-        (from / 2).max(1)
+        (from / if STEAL_OVER > 1 { 4 } else { 2 }).max(1)
     } else if pool_threads() > 8 {
         from.saturating_add(from / 2)
     } else {
@@ -146,7 +146,7 @@ pub(crate) fn linear_workers(weighted_work: usize, budget: usize, t: &Tuning) ->
     if weighted_work < min_work {
         return 1;
     }
-    let grain = (from / 4).max(1);
+    let grain = (from / if STEAL_OVER > 1 { 8 } else { 4 }).max(1);
     (weighted_work / grain).clamp(2, budget)
 }
 
