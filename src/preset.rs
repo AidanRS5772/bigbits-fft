@@ -21,7 +21,7 @@ const PRESET_1: Tuning = Tuning {
     threads: 1,
     par_pair_from: None,
     par_fft_from: None,
-    par_fft_grain: 16_384,
+    par_fft_grain: if IS_APPLE_ARM { 16_384 } else { 8_192 },
     par_chunk_from: None,
     par_linear_from: None,
 };
@@ -29,25 +29,26 @@ const PRESET_1: Tuning = Tuning {
 // Target preset for `threads` threads: `0` and `1` stay strictly single-threaded (`PRESET_1`);
 // `2+` enable graduated rayon parallelism (grain-based, so one tuned set scales smoothly across
 // every core count). Empirically tuned via `examples/tune_threads.rs`:
-//   - Outer 2-way pairing (`par_pair_from = 16_384`) opens one step below single-FFT splitting
-//     (`par_fft_from`): two independent forward FFTs need only one barrier on disjoint buffers and
-//     use 2 workers.
-//   - `par_fft_grain = 16_384` keeps standalone 32,768-point FFTs capped at 2 workers while
-//     in-pool multi-FFT calls (`par::enter`) use half the grain (`8,192`) to saturate all workers
-//     from 65,536 points up.
-//   - x86-64 / Linux: `par_fft_from = 24_576`, `par_chunk_from = 6144`, `par_linear_from = 32_768`.
+//   - x86-64 / Linux (and generic non-Apple targets): `par_pair_from = 24_576`,
+//     `par_fft_from = 24_576`, `par_fft_grain = 8_192`, `par_chunk_from = 6144`,
+//     `par_linear_from = 32_768`. Keeping `par_pair_from` at `24_576` avoids cold-pool wakeup
+//     and warm `conv_cyclic 16384` regressions at 16,384 points, while `par_fft_grain = 8_192`
+//     lets standalone 32,768- and 65,536-point FFTs scale across 4–6 physical cores.
 //   - Apple Silicon (macOS AArch64): higher single-core NEON+FCMA speed and macOS `pthread_cond`
-//     wakeup latency shift small-size crossovers upward (`par_fft_from = 32_768`,
-//     `par_chunk_from = 20_480`, `par_linear_from = 65_536`).
+//     wakeup latency shift single-FFT/chunk/linear crossovers upward (`par_fft_from = 32_768`,
+//     `par_chunk_from = 20_480`, `par_linear_from = 65_536`), while outer 2-way pairing opens
+//     one step earlier (`par_pair_from = 16_384`, guarded above `fast_cores()` in `par::may_pair`)
+//     and `par_fft_grain = 16_384` caps standalone 32,768-point FFTs at 2 workers (halved to
+//     `8_192` inside `par::enter` scopes).
 pub(crate) const fn preset(threads: usize) -> Tuning {
     if threads <= 1 {
         return PRESET_1;
     }
     Tuning {
         threads,
-        par_pair_from: Some(16_384),
+        par_pair_from: Some(if IS_APPLE_ARM { 16_384 } else { 24_576 }),
         par_fft_from: Some(if IS_APPLE_ARM { 32_768 } else { 24_576 }),
-        par_fft_grain: 16_384,
+        par_fft_grain: if IS_APPLE_ARM { 16_384 } else { 8_192 },
         par_chunk_from: Some(if IS_APPLE_ARM { 20_480 } else { 6144 }),
         par_linear_from: Some(if IS_APPLE_ARM { 65_536 } else { 32_768 }),
         ..PRESET_1

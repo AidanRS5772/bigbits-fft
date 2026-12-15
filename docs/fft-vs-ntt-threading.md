@@ -1,4 +1,4 @@
-> **Status (2026-12-14): Implemented across `bigbits-fft` and `bigbits-ntt` (verified on Apple M1; Intel i7-8750H x86-64 benchmark verification still pending).** Baseline benchmarks were collected on Apple M1 (`4P + 4E` cores, 8 GB unified memory, Apple M1 Metal GPU) against `bigbits-fft` (`267a32f`) and `bigbits-ntt` (local HEAD with `wgpu`). Post-implementation M1 verification results are recorded in §9. **No public API or public `Tuning` fields were added or changed in either crate.**
+> **Status (2026-12-14): Implemented and verified across both Apple M1 (`aarch64-apple-darwin`) and Intel Core i7-8750H (`x86_64-unknown-linux-gnu`) for `bigbits-fft` and `bigbits-ntt`.** Baseline benchmarks were collected on Apple M1 (`4P + 4E` cores, 8 GB unified memory, Apple M1 Metal GPU) against `bigbits-fft` (`267a32f`) and `bigbits-ntt` (local HEAD with `wgpu`). Post-implementation Apple M1 results are recorded in §9.2–9.3 and Intel i7-8750H x86-64 verification & crossover results in §9.4. **No public API or public `Tuning` fields were added or changed in either crate.**
 
 # Parallel `bigbits-fft` vs. `bigbits-ntt`: Crossover Analysis & General-Hardware Threading Plan
 
@@ -196,14 +196,14 @@ Before finalizing Part A (`bigbits-fft`) and Part B (`bigbits-ntt`), validate on
 - [x] **Correctness gates (Apple M1 / cross-target):**
   - `bigbits-fft`: `scripts/gate.sh` — **28/28 PASS** (native debug/release, `threads`, `no_heap`, `limb_no_heap`, `no_std`, `std` without rayon, `precision`, doctests, `api_tour`, all 12 clippy targets, 3 rustdoc checks, WASI SIMD, Rosetta x86-64 scalar & AVX2+FMA).
   - `bigbits-ntt`: native debug/release, `no_heap`, `no_std`, `files`, `api_tour`, `NTT_FUZZ=3000 test_any_tuning`, Rosetta x86-64 (scalar, `ROSETTA_ADVERTISE_AVX=1`, `+avx2`), WASI `+simd128`, clippy `-D warnings` across all 10 targets/feature sets, and rustdoc `-D warnings` (`default` & `files,wgpu`). *(Metal GPU tests compiled clean; live Metal execution requires non-sandboxed GPU access.)*
-- [ ] **Correctness gates (Intel i7-8750H x86-64 Linux):**
-  - `bigbits-fft`: `cargo test --release` generic, native, `+avx2` + `examples/tune_threads.rs`.
-  - `bigbits-ntt`: `cargo test --release`, `examples/tune.rs --only pool,cuts --threads 1,2,4,6,12`, and Vulkan GPU device tests.
+- [x] **Correctness gates (Intel i7-8750H x86-64 Linux):**
+  - `bigbits-fft`: full native debug/release, `threads`, `no_heap`, `limb_no_heap`, `no_std`, `--features std`, doctests, `api_tour`, compile-time `target-cpu=native` & `+avx2` release tests, clippy/rustdoc `-D warnings` (all host & cross targets), `nm-no-avx-closures`, and WASI `+simd128` tests — **100% PASS, 0 warnings**.
+  - `bigbits-ntt`: full native debug/release (`test_graduated_pool_budget_and_bit_identity`), `no_heap`, `no_std`, `files`, doctests, `api_tour`, live Intel UHD Graphics 630 Vulkan GPU tests (30-bit & 60-bit, 22/22 PASS), `NTT_FUZZ=3000 test_any_tuning`, `target-cpu=native`, and clippy/rustdoc `-D warnings` (host + `files,wgpu` + `aarch64` + `wasm32`) — **100% PASS, 0 warnings**.
 - [x] **Monotonicity check (Apple M1):**
   - On homogeneous P-cores (`1t, 2t, 4t`): zero regressions past noise (`≤ 2–3%`) across `fft_fwd`, `conv_cyclic`, `Product::mul`/`sqr`, and `SpectrumPlan`.
   - On full heterogeneous `8t` pool (plus `pool8 preset(4)`): zero regressions below `1t` both warm and cold (`200 µs` pause), the `32,768`-pt (`8K`-limb) FFT `4t → 8t` cliff is fixed (`248.7 → 179.8 µs` mul, `218.0 → 161.9 µs` sqr), and the `4,096`-limb NTT `sqr` `4t → 8t` serial-fallback cliff is fixed (`139.2 → 105.4 µs` warm, `149.0 → 109.9 µs` cold).
-- [ ] **Monotonicity & combined FFT vs. NTT re-sweep (Intel i7-8750H):**
-  - Re-run `tune_threads`, `examples/tune --only pool,cuts --threads 1,2,4,6,12`, and the combined `fft-vs-ntt` sweep on i7-8750H to verify x86-64 presets and update §6 Part C for x86-64.
+- [x] **Monotonicity & combined FFT vs. NTT re-sweep (Intel i7-8750H):**
+  - Re-ran `tune_threads` (`scaling`, `cold-check --pause-ms 2`, `tune`), `bigbits-ntt` `examples/tune` (4-mode cold/warm/inside across all 8 work kinds, two-pass `--only pool`, `scripts/preset-check.sh`), and the combined `fft-vs-ntt` sweep (`1, 2, 4, 6, 12` threads, bit-identical verified); finalized x86-64 presets and recorded x86-64 crossovers in §9.4.
 
 ---
 
@@ -214,16 +214,18 @@ Before finalizing Part A (`bigbits-fft`) and Part B (`bigbits-ntt`), validate on
 1. **`bigbits-fft` (Part A):**
    - Decoupled `PeelPlan` `min_subblock` from `par_fft_grain` (`peel_min_subblock(t) = ((1 << leaf_log(t)) / 4).max(64)` = `1,024` on Apple Silicon, `256` on generic AArch64 and x86-64).
    - Scoped Apple Silicon's 128-byte cache line and 64 KiB `leaf_log = 12` to `aarch64-apple-darwin` (`IS_APPLE_ARM`), giving generic/Linux AArch64 (Graviton, Ampere, Cortex-A) 64-byte lines and 16 KiB `leaf_log = 10` leaves (`src/preset.rs`).
-   - Raised preset `par_fft_grain` from `4,096` to `16,384` and lowered `par_pair_from` from `Some(32,768)` to `Some(16,384)` (`src/preset.rs`).
+   - Raised preset `par_fft_grain` from `4,096` to `16,384` on Apple Silicon and `8,192` on `!IS_APPLE_ARM` (x86-64 / generic), and set `par_pair_from` to `Some(16,384)` on Apple Silicon and `Some(24,576)` on `!IS_APPLE_ARM` (`src/preset.rs`).
    - Added zero-heap runtime heterogeneous-topology detection (`fast_cores()` / `pool_has_slow_cores()`, `src/par.rs`): queries macOS `sysctlbyname` (`hw.nperflevels`, `hw.perflevel0.logicalcpu`), x86-64 CPUID leaf `0x07` EDX[15] (`HYBRID`, plus Linux `/sys/devices/cpu_core/cpus`), and Linux ARM `/sys/devices/system/cpu/cpu*/cpu_capacity`, returning `usize::MAX` on homogeneous CPUs.
    - Split `fft_workers` / `fft_workers_for(n, budget, t, in_pool)` (`src/par.rs`): cold standalone transforms use `par_fft_grain` (plus `+from/3` cold guard on wide `> 8t` or heterogeneous `pool > fast_cores()` pools), while in-pool transforms inside `Product`/`Convolution` use `(par_fft_grain / 2).max(1)`.
    - Enabled `should_steal` (`STEAL_OVER = 4`) on heterogeneous CPUs whenever `pool > fast_cores()` (or `workers * 2 > pool`), fixing `pool8 preset(4)`, M1 Pro/Max/Ultra P-core thresholds, and hybrid Intel/ARM pools; guarded `may_pair` on `pool_has_slow_cores(pool)` to require `from.max(par_fft_from)` so 2-way indivisible pairs don't stall on slow cores.
    - Enforced leaf-block work-stealing slack in `PeelPlan::plan_pow2` (`min_blocks = workers.max(pool_threads()) * 2` when stealing) and `leaf_pass_schedule` (`src/transform.rs`), plus gated `may_pair` on `b.is_some()` and capped `linear_budget = budget.min(2)` in pair-only `Product` calls (`src/product.rs`, `src/convolution.rs`).
 2. **`bigbits-ntt` (Part B):**
-   - Replaced binary `Tuning::on_pool: bool` with crate-private `pool_budget: usize` (`1` = serial, `2..` = graduated task cap, `usize::MAX` = full-pool work-stealing) computed in `pool_budget_for` / `pool_budget_for_topology(floor, work, pool_max, fast_cores)` (`src/lib.rs`) and threaded through `primes32`/`primes32_sqr`/`join3`/`halves`/`each_block`/`each_stretch`/`each_facing`/`carry_stretches`/`run_chunk_groups` and lent table builds (`src/transform.rs`, `src/convolution.rs`, `src/spectrum.rs`, `src/twiddles.rs`).
-   - Unified runtime heterogeneous-topology detection with `bigbits-fft` (`fast_cores()` via macOS `sysctlbyname`, x86-64 CPUID `HYBRID` + Linux `/sys/devices/cpu_core/cpus`, and Linux ARM `cpu_capacity`): `pool_budget_for` scales logical workers as `(work * 4) / floor` (`1× floor → 4` workers on homogeneous `8–64+`-thread pools, avoiding thread stampedes), and whenever `pool_max > fast_cores()` multiplies by `STEAL_OVER = 4` (promoting to `usize::MAX` at `tasks >= 2 * pool_max`) so slow cores never stall fast cores with indivisible quarters.
+   - Replaced binary `Tuning::on_pool: bool` with crate-private `pool_budget: usize` (`1` = serial, `2..` = graduated task cap, `usize::MAX` = full-pool work-stealing) computed in `pool_budget_for(floor, work, pool_max)` (`src/lib.rs`) and threaded through `primes32`/`primes32_sqr`/`join3`/`halves`/`each_block`/`each_stretch`/`each_facing`/`carry_stretches`/`run_chunk_groups` and lent table builds (`src/transform.rs`, `src/convolution.rs`, `src/spectrum.rs`, `src/twiddles.rs`).
+   - Native x86-64 12t SMT validation showed bare homogeneous graduation (`4..10` indivisible tasks) regressed `+14%` to `+61%` on `conv`/`square` and `+64%` to `+158%` on `spectrum` (due to SMT sibling collisions, idle cores, and uneven 3/6-prime integer splits), and even 16–20 tasks left `+9.5%` to `+18.9%` `spectrum` regressions. `pool_budget_for` now applies universal `STEAL_OVER = 4` on `w = (work * 6) / floor` (opening at `6 * 4 = 24` stealable tasks divisible by 2, 3, 4, 6, 8, and 12; promoting to `usize::MAX` once `w >= pool_max` or `tasks >= 2 * pool_max`). This promotes `2–12`-thread pools (M1 `2t/4t/8t` and i7 `2t/4t/6t/12t` alike) cleanly at `1× floor`, bounds wide `16–64+`-thread servers smoothly without wakeup storms, and removes all platform-specific `unsafe` topology probing from `bigbits-ntt`.
    - Scoped M1's 128-byte cache line (`line = 128`) to `aarch64-apple-darwin`, giving generic/Linux AArch64 (`aarch64_generic`) and `wasm32` standard 64-byte cache lines (`src/preset.rs`).
-   - Included the 30-bit multi-prime CRT pass (`3/8` of a forward transform, matching measured NEON cost) in `Plan::work` (`src/convolution.rs`), and updated M1 preset rows (`src/preset.rs`): `2t` `36,864`/`19,200`, `4t` `49,152`/`27,648`, `8t` `96,000`/`64,512` (keeping `device_from: None` in all presets).
+   - Included the 30-bit multi-prime CRT pass (`3/8` of a forward transform) in `Plan::work` (`src/convolution.rs`), and updated preset rows (`src/preset.rs`, keeping `device_from: None` everywhere):
+     - Apple M1: `2t` `36,864`/`19,200`, `4t` `49,152`/`27,648`, `8t` `96,000`/`64,512`.
+     - Intel i7-8750H (`x86_64`): `2t` `73,728`/`25,920`, `4t` `73,728`/`25,920`, `6t` `61,440`/`25,920`, `12t` `73,728`/`30,720` (`split_from = 8,192` on `12t`).
 
 ### 9.2 Key Before vs. After Wins on Apple M1
 
@@ -245,3 +247,35 @@ Before finalizing Part A (`bigbits-fft`) and Part B (`bigbits-ntt`), validate on
 - **1-thread:** unchanged (`bigbits-fft` wins balanced `mul`/`sqr` across its `262,143`-limb range under `Bits120`; `bigbits-ntt` takes over past that or when deterministic exactness is required past `15,809` limbs).
 - **`2t` & `4t` P-core pools:** `par_pair_from = 16,384` narrows NTT's `4,096–6,000`-limb pocket from `1.65–1.89×` down to `1.03–1.32×` (`mul`), while `bigbits-fft` holds `8,192–49,152` limbs (`mul`) and `8,192–98,304` limbs (`sqr`); `bigbits-ntt` takes over permanently from **`65,536` limbs (`mul`)** and **`131,072` limbs (`sqr`)** on `4t`, and from **`2,048` limbs** for limb spectra (`1.41–1.99×`).
 - **`6t` & `8t` full M1 pools:** `bigbits-ntt` wins the `4,096–6,000`-limb pocket (`1.39–2.07×` `mul`, `1.06–1.74×` `sqr`), is essentially tied at `8K–32K` (`0.93–1.06×`), and leads permanently from **`49,152` limbs (`mul`, `1.05–1.31×`)** and **`65,536–98,304` limbs (`sqr`, `1.03–1.14×`)** as well as limb spectra from `4,096` limbs (`1.53–2.46×`). Metal GPU guidance in §3.2 and §6 Part C is unchanged (`with_device_from(Some(262_143))`–`Some(393_215)` sustained, `Some(786_431)` intermittent).
+
+### 9.4 Intel Core i7-8750H (x86-64 Linux AVX2+FMA) Verification & Crossover Summary
+
+Measured on an idle **Intel Core i7-8750H** (`6c/12t` AVX2+FMA, 9 MiB L3, `no_turbo=1`, `performance` governor, AC power, Intel UHD Graphics 630 Mesa Vulkan):
+
+#### Key x86-64 Refinements & Wins (Initial Handoff → Final Verified)
+
+| Workload | Threads / Mode | Initial (`b7b65ad` / `71b6337`) | Final Verified | Delta |
+|---|---|---:|---:|---:|
+| `fft` `Product::mul 4,096` (`m=16,384`) | `2t / 6t / 12t` cold (`2 ms`) | `0.79× / 0.82× / 0.80×` (`461–483 µs`) | **`1.00× / 0.98× / 0.98×`** (`382–388 µs`) | **-18% to -21% cold regression eliminated** |
+| `fft` `conv_cyclic 16,384` | `4t / 6t / 12t` warm | `0.89× / 0.92× / 0.96×` | **`0.96–0.98×`** (serial) | **warm regressions eliminated** |
+| `fft` `fft_fwd 65,536` | `12t` warm | `371.6 µs` (`1.38×`) | **`304.1 µs`** (`1.68×`) | **-18%** (`par_fft_grain = 8,192`) |
+| `fft` `Product::mul 8,192` | `6t / 12t` warm | `423.2 / 364.3 µs` | **`391.2 / 318.7 µs`** (`1.91× / 2.35×`) | **-8% / -13%** (`12t` cold `1.55× → 1.70×`) |
+| `fft` `Product::sqr 8,192` | `6t / 12t` warm | `349.5 / 364.7 µs` | **`322.9 / 243.0 µs`** (`1.61× / 2.13×`) | **-8% / -33%** |
+| `fft` `limb_e2e 8,192` | `6t / 12t` warm | `868.6 / 854.8 µs` | **`786.4 / 645.3 µs`** (`1.17× / 1.43×`) | **-9% / -25%** |
+| `ntt` `30-bit spectrum 49,152` | `12t` cold (`200 µs`) / warm | `1.15×` / `1.60×` (`budget=4`) | **`2.89×` / `4.56×`** (`budget=MAX`) | **+151% to +185% speedup** |
+| `ntt` `30-bit conv 32,768` | `12t` cold (`200 µs`) | `373 µs` (`1.22×`, `budget=4`) | **`252 µs`** (`1.81×`, `budget=MAX`) | **-32%** |
+| `ntt` `Product 32,768` limbs | `2t / 4t / 6t / 12t` warm | — | **`1.81× / 3.40× / 4.31× / 5.03×`** | **0 pooled regressions `> 2%` across all 4 modes & `preset-check.sh`** |
+
+#### Measured Combined FFT vs. NTT Crossovers on Intel i7-8750H (CPU, Thin LTO, `Bits120` on FFT)
+
+Every `(size, thread_count)` verified bit-for-bit identical between `bigbits-fft` and `bigbits-ntt`:
+
+- **1-thread (`1t`):** `bigbits-fft` wins across its entire `262,143`-limb range under `Bits120` (`1.26–1.84×` balanced `mul`, `1.21–1.90×` `sqr`, `1.08–2.96×` lopsided, `1.35–1.59×` limb spectra); `bigbits-ntt` takes over past `262,143` limbs or whenever deterministic exactness is required past `15,809` limbs.
+- **2-thread (`2t`):** `bigbits-fft` holds balanced `mul` through `98,304` limbs (`1.03–1.85×`), `sqr` through `262,143` limbs (except `131,072` `NTT 1.20×`), lopsided (`1.03–2.44×`), and limb spectra (`1.24–1.63×`); `bigbits-ntt` takes over balanced `mul` from **`131,072` limbs (`1.01–1.14×`)**.
+- **4-thread (`4t`):** `bigbits-ntt` wins the `4,096`-limb pocket (`1.42×` `mul`, `1.54×` `sqr`, while FFT stays serial at `m=16,384` to protect cold calls); `bigbits-fft` holds `6,000–49,152` limbs (`mul`, `1.02–1.44×`), `6,000–131,072` limbs (`sqr`, `1.07–1.52×`), lopsided `short ≤ 4,096` (`1.68–2.82×`), and limb spectra through `8,192` (`1.18–1.62×`). `bigbits-ntt` takes over permanently from **`65,536` limbs (`mul`, `1.05–1.32×`)**, **`196,608` limbs (`sqr`, `1.16–1.24×`)**, and `16,384×131,072` lopsided (`1.19×`).
+- **6-thread & 12-thread (`6t`, `12t`):**
+  - `bigbits-ntt` wins the `4,096–6,000`-limb pocket (`1.83–2.00×` at `4,096`, `1.23–1.28×` at `6,000` `mul`; `1.40–1.89×` at `4,096`, `1.12–1.30×` at `6,000` `sqr`).
+  - Balanced `mul`: on `6t`, `bigbits-ntt` leads from `4,096` onward (`1.08–1.64×`); on `12t`, `bigbits-fft` holds `8,192–16,384` (`1.04–1.17×`) and `bigbits-ntt` leads permanently from **`32,768` limbs onward (`1.20–1.62×`)**.
+  - Balanced `sqr`: `bigbits-fft` holds `8,192–65,536` limbs (`1.01–1.32×` on `12t`), and `bigbits-ntt` leads permanently from **`98,304` limbs onward (`1.17–1.51×`)**.
+  - Lopsided: `bigbits-fft` dominates `short ≤ 4,096` (`1.34–2.82×`), and `bigbits-ntt` takes over at **`16,384×131,072` (`1.38–1.57×`)**.
+  - Limb spectra (1-term e2e): `bigbits-fft` wins `1,024–4,096` limbs (`1.39–1.67×`), and `bigbits-ntt` takes over at **`8,192` limbs (`1.23–1.38×`)**.
