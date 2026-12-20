@@ -4261,6 +4261,103 @@ impl Lanes for Avx512 {
         }
         true
     }
+    // --- O2: Fused AoS 512-bit radix-16 leaf (4 complex/ZMM, replaces narrow_run<8>) ---
+    #[inline(always)]
+    unsafe fn leaf_16_fast(x: *mut Complex, n: usize, inv: bool) -> bool {
+        use core::arch::x86_64::*;
+        use super::transform::{COS_PI_8, SIN_PI_8, SQRT1_2 as R};
+        debug_assert!(n.is_multiple_of(16));
+
+        #[inline(always)]
+        unsafe fn xor_sign(v: __m512d, s: __m512i) -> __m512d {
+            _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(v), s))
+        }
+        #[inline(always)]
+        unsafe fn wi_alt4(i0: f64, i1: f64, i2: f64, i3: f64, inv: bool) -> __m512d {
+            let (a, b, c, d) = if inv { (-i0, -i1, -i2, -i3) } else { (i0, i1, i2, i3) };
+            _mm512_set_pd(d, -d, c, -c, b, -b, a, -a)
+        }
+        #[inline(always)]
+        unsafe fn cmul_k(z: __m512d, wr: __m512d, wi: __m512d) -> __m512d {
+            _mm512_fmadd_pd(z, wr, _mm512_mul_pd(_mm512_permute_pd::<0x55>(z), wi))
+        }
+        #[inline(always)]
+        unsafe fn pair4_fwd(
+            a: __m512d,
+            b: __m512d,
+            sign_hi: __m512i,
+            (idx_odd_rot, idx_fwd_lo, idx_fwd_hi): (__m512i, __m512i, __m512i),
+        ) -> (__m512d, __m512d) {
+            let a0 = _mm512_shuffle_f64x2::<0x44>(a, b);
+            let a1 = _mm512_shuffle_f64x2::<0xEE>(a, b);
+            let (s0, d0) = (_mm512_add_pd(a0, a1), _mm512_sub_pd(a0, a1));
+            let v0 = _mm512_shuffle_f64x2::<0x88>(s0, d0);
+            let v1 = xor_sign(_mm512_permutex2var_pd(s0, idx_odd_rot, d0), sign_hi);
+            let (p, q) = (_mm512_add_pd(v0, v1), _mm512_sub_pd(v0, v1));
+            (_mm512_permutex2var_pd(p, idx_fwd_lo, q), _mm512_permutex2var_pd(p, idx_fwd_hi, q))
+        }
+        #[inline(always)]
+        unsafe fn pair4_inv(a: __m512d, b: __m512d, sign_hi: __m512i, idx_odd_rot: __m512i) -> (__m512d, __m512d) {
+            let e = _mm512_shuffle_f64x2::<0x88>(a, b);
+            let o = _mm512_shuffle_f64x2::<0xDD>(a, b);
+            let (s, d) = (_mm512_add_pd(e, o), _mm512_sub_pd(e, o));
+            let v0 = _mm512_shuffle_f64x2::<0x88>(s, d);
+            let v1 = xor_sign(_mm512_permutex2var_pd(s, idx_odd_rot, d), sign_hi);
+            let (p, q) = (_mm512_add_pd(v0, v1), _mm512_sub_pd(v0, v1));
+            (_mm512_shuffle_f64x2::<0x88>(p, q), _mm512_shuffle_f64x2::<0xDD>(p, q))
+        }
+
+        let (e, o) = if !inv { (0i64, i64::MIN) } else { (i64::MIN, 0i64) };
+        let sign = _mm512_set_epi64(o, e, o, e, o, e, o, e);
+        let sign_hi = _mm512_set_epi64(o, e, o, e, 0, 0, 0, 0);
+        let idx_odd_rot = _mm512_set_epi64(14, 15, 10, 11, 7, 6, 3, 2);
+        let idx_fwd_lo = _mm512_set_epi64(13, 12, 5, 4, 9, 8, 1, 0);
+        let idx_fwd_hi = _mm512_set_epi64(15, 14, 7, 6, 11, 10, 3, 2);
+        let w1r = _mm512_set_pd(SIN_PI_8, SIN_PI_8, R, R, COS_PI_8, COS_PI_8, 1.0, 1.0);
+        let w1i = wi_alt4(0.0, -SIN_PI_8, -R, -COS_PI_8, inv);
+        let w2r = _mm512_set_pd(-R, -R, 0.0, 0.0, R, R, 1.0, 1.0);
+        let w2i = wi_alt4(0.0, -R, -1.0, -R, inv);
+        let w3r = _mm512_set_pd(-COS_PI_8, -COS_PI_8, -R, -R, SIN_PI_8, SIN_PI_8, 1.0, 1.0);
+        let w3i = wi_alt4(0.0, -COS_PI_8, -R, SIN_PI_8, inv);
+
+        let mut p = x as *mut f64;
+        let end = p.add(2 * n);
+        while p < end {
+            let (r0, r1) = (_mm512_loadu_pd(p), _mm512_loadu_pd(p.add(8)));
+            let (r2, r3) = (_mm512_loadu_pd(p.add(16)), _mm512_loadu_pd(p.add(24)));
+            if !inv {
+                let (t0, t2) = (_mm512_add_pd(r0, r2), _mm512_sub_pd(r0, r2));
+                let (t1, d) = (_mm512_add_pd(r1, r3), _mm512_sub_pd(r1, r3));
+                let t3 = xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                let u0 = _mm512_add_pd(t0, t1);
+                let u1 = cmul_k(_mm512_sub_pd(t0, t1), w2r, w2i);
+                let u2 = cmul_k(_mm512_add_pd(t2, t3), w1r, w1i);
+                let u3 = cmul_k(_mm512_sub_pd(t2, t3), w3r, w3i);
+                let idxs = (idx_odd_rot, idx_fwd_lo, idx_fwd_hi);
+                let (y0, y1) = pair4_fwd(u0, u1, sign_hi, idxs);
+                let (y2, y3) = pair4_fwd(u2, u3, sign_hi, idxs);
+                _mm512_storeu_pd(p, y0);
+                _mm512_storeu_pd(p.add(8), y1);
+                _mm512_storeu_pd(p.add(16), y2);
+                _mm512_storeu_pd(p.add(24), y3);
+            } else {
+                let (u0, u1) = pair4_inv(r0, r1, sign_hi, idx_odd_rot);
+                let (u2, u3) = pair4_inv(r2, r3, sign_hi, idx_odd_rot);
+                let q1 = cmul_k(u1, w2r, w2i);
+                let q2 = cmul_k(u2, w1r, w1i);
+                let q3 = cmul_k(u3, w3r, w3i);
+                let (t0, t1) = (_mm512_add_pd(u0, q1), _mm512_sub_pd(u0, q1));
+                let (t2, d) = (_mm512_add_pd(q2, q3), _mm512_sub_pd(q2, q3));
+                let t3 = xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                _mm512_storeu_pd(p, _mm512_add_pd(t0, t2));
+                _mm512_storeu_pd(p.add(8), _mm512_add_pd(t1, t3));
+                _mm512_storeu_pd(p.add(16), _mm512_sub_pd(t0, t2));
+                _mm512_storeu_pd(p.add(24), _mm512_sub_pd(t1, t3));
+            }
+            p = p.add(32);
+        }
+        true
+    }
 }
 
 // Compile-time / runtime architecture dispatch (`by_arch!`).

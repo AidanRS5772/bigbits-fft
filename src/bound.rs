@@ -64,7 +64,8 @@
 //!   `top_pass_8_fast` is `single_layer_fast` + `quad_fast` op for op, bit-identical to them; NEON's
 //!   both run the generic graph);
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
-//! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core`.
+//! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core` (AVX-512 runs this op
+//!   graph too, bounded conservatively by `core_sum`).
 //!
 //! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`; NEON's
 //! `recombine_fast` for products runs that graph): `MU`. Its out-of-place `ACC` variant

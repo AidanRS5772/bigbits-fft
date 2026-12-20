@@ -1015,6 +1015,9 @@ unsafe fn narrow_run<V: Lanes, D: FftDir, const TOP: usize>(x: *mut Complex, n: 
     if TOP == 2 && V::narrow_radix4(x, n, D::INV) {
         return;
     }
+    if TOP == 8 && V::leaf_16_fast(x, n, D::INV) {
+        return;
+    }
     let none = (V::splat(0.0), V::splat(0.0));
     let t2 = if TOP >= 2 && V::N >= 2 { narrow_tw::<V, 2>() } else { none };
     let t4 = if TOP >= 4 && V::N >= 4 { narrow_tw::<V, 4>() } else { none };
