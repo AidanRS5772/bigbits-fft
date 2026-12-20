@@ -4006,6 +4006,59 @@ unsafe fn avx512_cmul_aos<const SAFE: bool>(
     if !inv { _mm512_fmaddsub_pd(z, wr, prod) } else { _mm512_fmsubadd_pd(z, wr, prod) }
 }
 
+// --- O4: Shared AoS 512-bit radix-2 pair loop for Avx512::{single_layer_fast, pair_fast} ---
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_pair_aos<const IN_PLACE: bool, const ZP: bool>(
+    src: [*const Complex; 2],
+    dst: [*mut Complex; 2],
+    tw: *const Complex,
+    len: usize,
+    inv: bool,
+) {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn step<const SAFE: bool, const IN_PLACE: bool, const ZP: bool>(
+        (sa, sb): (*const f64, *const f64),
+        (da, db): (*mut f64, *mut f64),
+        wp: *const f64,
+        inv: bool,
+    ) {
+        let a = _mm512_loadu_pd(sa);
+        if ZP {
+            if !IN_PLACE {
+                _mm512_storeu_pd(da, a);
+            }
+            _mm512_storeu_pd(db, avx512_cmul_aos::<SAFE>(a, wp, false));
+            return;
+        }
+        let b = _mm512_loadu_pd(sb);
+        if !inv {
+            _mm512_storeu_pd(da, _mm512_add_pd(a, b));
+            _mm512_storeu_pd(db, avx512_cmul_aos::<SAFE>(_mm512_sub_pd(a, b), wp, false));
+        } else {
+            let bw = avx512_cmul_aos::<SAFE>(b, wp, true);
+            _mm512_storeu_pd(da, _mm512_add_pd(a, bw));
+            _mm512_storeu_pd(db, _mm512_sub_pd(a, bw));
+        }
+    }
+
+    let (sa, sb) = (src[0] as *const f64, src[1] as *const f64);
+    let (da, db) = (dst[0] as *mut f64, dst[1] as *mut f64);
+    let tw_f = tw as *const f64;
+    let end = 2 * len;
+    let mut off = 0;
+    while off < end {
+        step::<false, IN_PLACE, ZP>((sa.add(off), sb.add(off)), (da.add(off), db.add(off)), tw_f.add(off), inv);
+        let off2 = off + 8;
+        step::<true, IN_PLACE, ZP>((sa.add(off2), sb.add(off2)), (da.add(off2), db.add(off2)), tw_f.add(off2), inv);
+        off += 16;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -4035,6 +4088,8 @@ impl Lanes for Avx512 {
     const N: usize = 8;
     const HAS_FMA: bool = true;
     const TOP_RADIX8: bool = true;
+    const TOP_RADIX8_REACH: u32 = 2;
+    const TOP_RADIX8_MIN_Q: usize = 16;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Avx512(core::arch::x86_64::_mm512_set1_pd(x)) }
@@ -4457,6 +4512,145 @@ impl Lanes for Avx512 {
         while off < end {
             step::<false, ZP>(s, p, w, off, sign, inv);
             step::<true, ZP>(s, p, w, off + 8, sign, inv);
+            off += 16;
+        }
+        true
+    }
+    // --- O4: AoS 512-bit odd-log2 kernels (single_layer_fast, pair_fast, top_pass_8_fast) ---
+    #[inline(always)]
+    unsafe fn single_layer_fast<const ZP: bool>(
+        x: *mut Complex,
+        h: usize,
+        tw: *const Complex,
+        (from, to): (usize, usize),
+        inv: bool,
+    ) -> bool {
+        debug_assert!(
+            h >= 8 && h.is_multiple_of(8) && from <= to && to <= h && from.is_multiple_of(8) && to.is_multiple_of(8) && (!ZP || !inv)
+        );
+        let (a, b) = (x.add(from), x.add(h + from));
+        avx512_pair_aos::<true, ZP>([a, b], [a, b], tw.add(from), to - from, inv);
+        true
+    }
+    #[inline(always)]
+    unsafe fn pair_fast<const ZP: bool>(
+        src: [*const Complex; 2],
+        dst: [*mut Complex; 2],
+        tw: *const Complex,
+        len: usize,
+        inv: bool,
+    ) -> bool {
+        debug_assert!(len >= 8 && len.is_multiple_of(8) && (!ZP || !inv));
+        avx512_pair_aos::<false, ZP>(src, dst, tw, len, inv);
+        true
+    }
+    #[inline(always)]
+    unsafe fn top_pass_8_fast<const ZP: bool>(
+        x: *mut Complex,
+        q: usize,
+        top_rad2: *const Complex,
+        core_even: *const Complex,
+        (from, to): (usize, usize),
+        inv: bool,
+    ) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(
+            q >= 8 && q.is_multiple_of(8) && from <= to && to <= q && from.is_multiple_of(8) && to.is_multiple_of(8) && (!ZP || !inv)
+        );
+        type Four = (__m512d, __m512d, __m512d, __m512d);
+
+        #[inline(always)]
+        unsafe fn fwd4<const SAFE: bool>(
+            (x0, x1, x2, x3): Four,
+            p: [*mut f64; 4],
+            (w1, w2, w3): (*const f64, *const f64, *const f64),
+            sign: __m512i,
+        ) {
+            let (t0, t2) = (_mm512_add_pd(x0, x2), _mm512_sub_pd(x0, x2));
+            let (t1, d) = (_mm512_add_pd(x1, x3), _mm512_sub_pd(x1, x3));
+            let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+            _mm512_storeu_pd(p[0], _mm512_add_pd(t0, t1));
+            _mm512_storeu_pd(p[1], avx512_cmul_aos::<SAFE>(_mm512_sub_pd(t0, t1), w2, false));
+            _mm512_storeu_pd(p[2], avx512_cmul_aos::<SAFE>(_mm512_add_pd(t2, t3), w1, false));
+            _mm512_storeu_pd(p[3], avx512_cmul_aos::<SAFE>(_mm512_sub_pd(t2, t3), w3, false));
+        }
+        #[inline(always)]
+        unsafe fn inv4<const SAFE: bool>(
+            p: [*mut f64; 4],
+            (w1, w2, w3): (*const f64, *const f64, *const f64),
+            sign: __m512i,
+        ) -> Four {
+            let x0 = _mm512_loadu_pd(p[0]);
+            let a1 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(p[1]), w2, true);
+            let a2 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(p[2]), w1, true);
+            let a3 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(p[3]), w3, true);
+            let (t0, t1) = (_mm512_add_pd(x0, a1), _mm512_sub_pd(x0, a1));
+            let (t2, d) = (_mm512_add_pd(a2, a3), _mm512_sub_pd(a2, a3));
+            let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+            (_mm512_add_pd(t0, t2), _mm512_add_pd(t1, t3), _mm512_sub_pd(t0, t2), _mm512_sub_pd(t1, t3))
+        }
+        #[inline(always)]
+        unsafe fn dif2<const SAFE: bool, const ZP: bool>(pa: *const f64, pb: *const f64, wp: *const f64) -> (__m512d, __m512d) {
+            let a = _mm512_loadu_pd(pa);
+            if ZP {
+                return (a, avx512_cmul_aos::<SAFE>(a, wp, false));
+            }
+            let b = _mm512_loadu_pd(pb);
+            (_mm512_add_pd(a, b), avx512_cmul_aos::<SAFE>(_mm512_sub_pd(a, b), wp, false))
+        }
+        #[inline(always)]
+        unsafe fn dit2<const SAFE: bool>(a: __m512d, b: __m512d, (pa, pb): (*mut f64, *mut f64), wp: *const f64) {
+            let bw = avx512_cmul_aos::<SAFE>(b, wp, true);
+            _mm512_storeu_pd(pa, _mm512_add_pd(a, bw));
+            _mm512_storeu_pd(pb, _mm512_sub_pd(a, bw));
+        }
+        #[inline(always)]
+        unsafe fn step<const SAFE: bool, const ZP: bool>(
+            (x, r, w): (*mut f64, *const f64, *const f64),
+            stride: usize,
+            off: usize,
+            sign: __m512i,
+            inv: bool,
+        ) {
+            let p0 = x.add(off);
+            let p1 = x.add(stride + off);
+            let p2 = x.add(2 * stride + off);
+            let p3 = x.add(3 * stride + off);
+            let p4 = x.add(4 * stride + off);
+            let p5 = x.add(5 * stride + off);
+            let p6 = x.add(6 * stride + off);
+            let p7 = x.add(7 * stride + off);
+            let r0 = r.add(off);
+            let r1 = r.add(stride + off);
+            let r2 = r.add(2 * stride + off);
+            let r3 = r.add(3 * stride + off);
+            let ws = (w.add(off), w.add(stride + off), w.add(2 * stride + off));
+            let (lo_p, hi_p) = ([p0, p1, p2, p3], [p4, p5, p6, p7]);
+            if !inv {
+                let (l0, h0) = dif2::<SAFE, ZP>(p0, p4, r0);
+                let (l1, h1) = dif2::<SAFE, ZP>(p1, p5, r1);
+                let (l2, h2) = dif2::<SAFE, ZP>(p2, p6, r2);
+                let (l3, h3) = dif2::<SAFE, ZP>(p3, p7, r3);
+                fwd4::<SAFE>((l0, l1, l2, l3), lo_p, ws, sign);
+                fwd4::<SAFE>((h0, h1, h2, h3), hi_p, ws, sign);
+            } else {
+                let lo = inv4::<SAFE>(lo_p, ws, sign);
+                let hi = inv4::<SAFE>(hi_p, ws, sign);
+                dit2::<SAFE>(lo.0, hi.0, (p0, p4), r0);
+                dit2::<SAFE>(lo.1, hi.1, (p1, p5), r1);
+                dit2::<SAFE>(lo.2, hi.2, (p2, p6), r2);
+                dit2::<SAFE>(lo.3, hi.3, (p3, p7), r3);
+            }
+        }
+
+        let sign = avx512_i_sign(inv);
+        let stride = 2 * q;
+        let ptrs = (x as *mut f64, top_rad2 as *const f64, core_even.add(q - 4) as *const f64);
+        let mut off = 2 * from;
+        let end = 2 * to;
+        while off < end {
+            step::<false, ZP>(ptrs, stride, off, sign, inv);
+            step::<true, ZP>(ptrs, stride, off + 8, sign, inv);
             off += 16;
         }
         true

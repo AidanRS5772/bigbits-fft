@@ -61,8 +61,8 @@
 //!   independent butterflies reordered: bit-identical to the unfused `pass_4` sequence on every
 //!   backend, by test;
 //! - `single_layer[_fast]`, `top_pass_8[_fast]` radix-2 half, `narrow_run`: radix-2 + twiddle (AVX2
-//!   `top_pass_8_fast` is `single_layer_fast` + `quad_fast` op for op, bit-identical to them; NEON's
-//!   both run the generic graph);
+//!   and AVX-512 `top_pass_8_fast` are `single_layer_fast` + `quad_fast` op for op, bit-identical to
+//!   them; NEON's both run the generic graph);
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core` (AVX-512 runs this op
 //!   graph too, bounded conservatively by `core_sum`).
