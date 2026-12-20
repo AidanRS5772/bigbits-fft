@@ -47,7 +47,7 @@
 //! (`test_neon_aos_kernels_match_generic_bit_for_bit` under WASI; `test_wasm_leaf_16_keeps_signed_zeros`
 //! for the exactly-1 twiddles it applies where NEON skips them). So the constants below cover them
 //! unchanged:
-//! - `pass_3/5/7` & `pass_odd_fast`: `bfly3/5/7_core` + twiddles (AVX2: `avx2_cmul_aos` fused `cmul`;
+//! - `pass_3/5/7` & `pass_odd_fast`: `bfly3/5/7_core` + twiddles (AVX2/AVX-512: fused `cmul`;
 //!   NEON: the generic graph);
 //! - `pass_9` (odd parts 9, 27, 45; generic, or NEON `pass_9_fast`, on backends whose `pass_3` runs
 //!   the generic graph; AVX2+FMA `pass_9_fast`, whose butterflies are its `pass_odd_fast::<3>`'s

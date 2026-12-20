@@ -4059,6 +4059,211 @@ unsafe fn avx512_pair_aos<const IN_PLACE: bool, const ZP: bool>(
     }
 }
 
+// --- O5: AoS 512-bit odd-radix (3, 5, 7) helpers ---
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_alt_sign(v: f64, inv: bool) -> core::arch::x86_64::__m512d {
+    let x = if inv { v } else { -v };
+    core::arch::x86_64::_mm512_set_pd(x, -x, x, -x, x, -x, x, -x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_odd_pair<const SAFE: bool, const ZP: bool, const INV: bool>(
+    pa: *const f64,
+    pb: *const f64,
+    wa: *const f64,
+    wb: *const f64,
+) -> (core::arch::x86_64::__m512d, core::arch::x86_64::__m512d) {
+    use core::arch::x86_64::*;
+    let mut xa = _mm512_loadu_pd(pa);
+    if ZP {
+        return (xa, xa);
+    }
+    let mut xb = _mm512_loadu_pd(pb);
+    if INV {
+        xa = avx512_cmul_aos::<SAFE>(xa, wa, true);
+        xb = avx512_cmul_aos::<SAFE>(xb, wb, true);
+    }
+    (_mm512_add_pd(xa, xb), _mm512_sub_pd(xa, xb))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_odd_finish<const SAFE: bool, const INV: bool>(
+    a: core::arch::x86_64::__m512d,
+    b: core::arch::x86_64::__m512d,
+    wa: *const f64,
+    wb: *const f64,
+) -> (core::arch::x86_64::__m512d, core::arch::x86_64::__m512d) {
+    use core::arch::x86_64::*;
+    let (mut ya, mut yb) = (_mm512_add_pd(a, b), _mm512_sub_pd(a, b));
+    if !INV {
+        ya = avx512_cmul_aos::<SAFE>(ya, wa, false);
+        yb = avx512_cmul_aos::<SAFE>(yb, wb, false);
+    }
+    (ya, yb)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_bfly3_aos<const SAFE: bool, const ZP: bool>(
+    x: [core::arch::x86_64::__m512d; 3],
+    w: *const f64,
+    stride: usize,
+    inv: bool,
+) -> [core::arch::x86_64::__m512d; 3] {
+    use super::transform::R3_S1;
+    use core::arch::x86_64::*;
+    let (w1, w2) = (w, w.add(stride));
+    let (t1, t2) = if ZP {
+        (x[1], x[1])
+    } else {
+        let (mut xa, mut xb) = (x[1], x[2]);
+        if inv {
+            xa = avx512_cmul_aos::<SAFE>(xa, w1, true);
+            xb = avx512_cmul_aos::<SAFE>(xb, w2, true);
+        }
+        (_mm512_add_pd(xa, xb), _mm512_sub_pd(xa, xb))
+    };
+    let y0 = _mm512_add_pd(x[0], t1);
+    let m1 = _mm512_fnmadd_pd(_mm512_set1_pd(0.5), t1, x[0]);
+    let m2 = _mm512_mul_pd(_mm512_permute_pd::<0x55>(t2), avx512_alt_sign(R3_S1, inv));
+    let (mut ya, mut yb) = (_mm512_add_pd(m1, m2), _mm512_sub_pd(m1, m2));
+    if !inv {
+        ya = avx512_cmul_aos::<SAFE>(ya, w1, false);
+        yb = avx512_cmul_aos::<SAFE>(yb, w2, false);
+    }
+    [y0, ya, yb]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_odd_step<const R: usize, const SAFE: bool, const ZP: bool, const INV: bool>(
+    base: *mut f64,
+    tw: *const f64,
+    stride: usize,
+    off: usize,
+) {
+    use core::arch::x86_64::*;
+    use super::transform::{R5_C2, R5_S1, R5_S2, R7_C1, R7_C2, R7_C3, R7_S1, R7_S2, R7_S3};
+    let p0 = base.add(off);
+    let x0 = _mm512_loadu_pd(p0);
+    match R {
+        3 => {
+            let (p1, p2) = (base.add(stride + off), base.add(2 * stride + off));
+            let x1 = _mm512_loadu_pd(p1);
+            let x2 = if ZP { x1 } else { _mm512_loadu_pd(p2) };
+            let [y0, y1, y2] = avx512_bfly3_aos::<SAFE, ZP>([x0, x1, x2], tw.add(off), stride, INV);
+            _mm512_storeu_pd(p0, y0);
+            _mm512_storeu_pd(p1, y1);
+            _mm512_storeu_pd(p2, y2);
+        }
+        5 => {
+            let (p1, p2) = (base.add(stride + off), base.add(2 * stride + off));
+            let (p3, p4) = (base.add(3 * stride + off), base.add(4 * stride + off));
+            let (w1, w2) = (tw.add(off), tw.add(stride + off));
+            let (w3, w4) = (tw.add(2 * stride + off), tw.add(3 * stride + off));
+            let (t1, t3) = avx512_odd_pair::<SAFE, ZP, INV>(p1, p4, w1, w4);
+            let (t2, t4) = avx512_odd_pair::<SAFE, ZP, INV>(p2, p3, w2, w3);
+            let t5 = _mm512_add_pd(t1, t2);
+            let y0 = _mm512_add_pd(x0, t5);
+            let m1 = _mm512_fnmadd_pd(_mm512_set1_pd(0.25), t5, x0);
+            let m2 = _mm512_mul_pd(_mm512_set1_pd(R5_C2), _mm512_sub_pd(t1, t2));
+            let (a1, a2) = (_mm512_add_pd(m1, m2), _mm512_sub_pd(m1, m2));
+            let (t3s, t4s) = (_mm512_permute_pd::<0x55>(t3), _mm512_permute_pd::<0x55>(t4));
+            let (s1, s2) = (avx512_alt_sign(R5_S1, INV), avx512_alt_sign(R5_S2, INV));
+            let ib1 = _mm512_fmadd_pd(s2, t4s, _mm512_mul_pd(s1, t3s));
+            let ib2 = _mm512_fnmadd_pd(s1, t4s, _mm512_mul_pd(s2, t3s));
+            let (y1, y4) = avx512_odd_finish::<SAFE, INV>(a1, ib1, w1, w4);
+            let (y2, y3) = avx512_odd_finish::<SAFE, INV>(a2, ib2, w2, w3);
+            _mm512_storeu_pd(p0, y0);
+            _mm512_storeu_pd(p1, y1);
+            _mm512_storeu_pd(p2, y2);
+            _mm512_storeu_pd(p3, y3);
+            _mm512_storeu_pd(p4, y4);
+        }
+        7 => {
+            let (p1, p2, p3) = (base.add(stride + off), base.add(2 * stride + off), base.add(3 * stride + off));
+            let (p4, p5, p6) = (base.add(4 * stride + off), base.add(5 * stride + off), base.add(6 * stride + off));
+            let (w1, w2, w3) = (tw.add(off), tw.add(stride + off), tw.add(2 * stride + off));
+            let (w4, w5, w6) = (tw.add(3 * stride + off), tw.add(4 * stride + off), tw.add(5 * stride + off));
+            let (u1, v1) = avx512_odd_pair::<SAFE, ZP, INV>(p1, p6, w1, w6);
+            let (u2, v2) = avx512_odd_pair::<SAFE, ZP, INV>(p2, p5, w2, w5);
+            let (u3, v3) = avx512_odd_pair::<SAFE, ZP, INV>(p3, p4, w3, w4);
+            let y0 = _mm512_add_pd(_mm512_add_pd(x0, u1), _mm512_add_pd(u2, u3));
+            let (c1, c2, c3) = (_mm512_set1_pd(R7_C1), _mm512_set1_pd(R7_C2), _mm512_set1_pd(R7_C3));
+            let r1 = _mm512_fmadd_pd(c3, u3, _mm512_fmadd_pd(c2, u2, _mm512_fmadd_pd(c1, u1, x0)));
+            let r2 = _mm512_fmadd_pd(c1, u3, _mm512_fmadd_pd(c3, u2, _mm512_fmadd_pd(c2, u1, x0)));
+            let r3 = _mm512_fmadd_pd(c2, u3, _mm512_fmadd_pd(c1, u2, _mm512_fmadd_pd(c3, u1, x0)));
+            let (v1s, v2s, v3s) = (
+                _mm512_permute_pd::<0x55>(v1),
+                _mm512_permute_pd::<0x55>(v2),
+                _mm512_permute_pd::<0x55>(v3),
+            );
+            let (s1, s2, s3) = (avx512_alt_sign(R7_S1, INV), avx512_alt_sign(R7_S2, INV), avx512_alt_sign(R7_S3, INV));
+            let iq1 = _mm512_fmadd_pd(s3, v3s, _mm512_fmadd_pd(s2, v2s, _mm512_mul_pd(s1, v1s)));
+            let iq2 = _mm512_fnmadd_pd(s1, v3s, _mm512_fnmadd_pd(s3, v2s, _mm512_mul_pd(s2, v1s)));
+            let iq3 = _mm512_fmadd_pd(s2, v3s, _mm512_fnmadd_pd(s1, v2s, _mm512_mul_pd(s3, v1s)));
+            let (y1, y6) = avx512_odd_finish::<SAFE, INV>(r1, iq1, w1, w6);
+            let (y2, y5) = avx512_odd_finish::<SAFE, INV>(r2, iq2, w2, w5);
+            let (y3, y4) = avx512_odd_finish::<SAFE, INV>(r3, iq3, w3, w4);
+            _mm512_storeu_pd(p0, y0);
+            _mm512_storeu_pd(p1, y1);
+            _mm512_storeu_pd(p2, y2);
+            _mm512_storeu_pd(p3, y3);
+            _mm512_storeu_pd(p4, y4);
+            _mm512_storeu_pd(p5, y5);
+            _mm512_storeu_pd(p6, y6);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[target_feature(enable = "avx512f")]
+unsafe fn avx512_odd_loop<const R: usize, const ZP: bool, const PF: bool, const INV: bool>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    tw: *const Complex,
+    whole: usize,
+    pa: usize,
+) {
+    let (stride, end, pa_f, tw_f) = (2 * leg, 2 * whole, 2 * pa, tw as *const f64);
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block) as *mut f64;
+        let mut off = 0;
+        while off < end {
+            if PF {
+                let at = off + pa_f;
+                for k in 0..R {
+                    ahead(base.wrapping_add(k * stride + at));
+                    if k + 1 < R {
+                        ahead(tw_f.wrapping_add(k * stride + at));
+                    }
+                }
+            }
+            avx512_odd_step::<R, false, ZP, INV>(base, tw_f, stride, off);
+            avx512_odd_step::<R, true, ZP, INV>(base, tw_f, stride, off + 8);
+            off += 16;
+        }
+        if ZP {
+            break;
+        }
+        block += len;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -4652,6 +4857,28 @@ impl Lanes for Avx512 {
             step::<false, ZP>(ptrs, stride, off, sign, inv);
             step::<true, ZP>(ptrs, stride, off + 8, sign, inv);
             off += 16;
+        }
+        true
+    }
+    // --- O5: Interleaved AoS 512-bit odd-radix (3, 5, 7) outer passes ---
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_odd_fast<const R: usize, const ZP: bool>(
+        buf: *mut Complex,
+        total: usize,
+        len: usize,
+        leg: usize,
+        tw: *const Complex,
+        whole: usize,
+        inv: bool,
+        prefetch: Option<usize>,
+    ) -> bool {
+        debug_assert!(whole.is_multiple_of(8) && (!ZP || (!inv && total == len)));
+        match (inv, prefetch) {
+            (false, Some(pa)) => avx512_odd_loop::<R, ZP, true, false>(buf, total, len, leg, tw, whole, pa),
+            (false, None) => avx512_odd_loop::<R, ZP, false, false>(buf, total, len, leg, tw, whole, 0),
+            (true, Some(pa)) => avx512_odd_loop::<R, false, true, true>(buf, total, len, leg, tw, whole, pa),
+            (true, None) => avx512_odd_loop::<R, false, false, true>(buf, total, len, leg, tw, whole, 0),
         }
         true
     }
