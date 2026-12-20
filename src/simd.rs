@@ -4914,6 +4914,155 @@ impl Lanes for Avx512 {
         }
         true
     }
+    // --- O8: Interleaved AoS 512-bit recombine_fast and cmul_scale_fast ---
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn recombine_fast<const SQR: bool, const TW: bool>(
+        dst: *mut Complex,
+        za: *const Complex,
+        zb: *const Complex,
+        tw: *const Complex,
+        (fwd_off, rev_off, tw_off): (usize, usize, usize),
+        len: usize,
+        block_tw: Complex,
+    ) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(len.is_multiple_of(8));
+
+        #[inline(always)]
+        unsafe fn cmul_exact(a: __m512d, b: __m512d, sign_re: __m512i) -> __m512d {
+            let ar = _mm512_movedup_pd(a);
+            let ai_alt = avx512_xor_sign(_mm512_unpackhi_pd(a, a), sign_re);
+            _mm512_fmadd_pd(ai_alt, _mm512_permute_pd::<0x55>(b), _mm512_mul_pd(ar, b))
+        }
+        #[inline(always)]
+        unsafe fn cmadd_exact(c: __m512d, a: __m512d, b: __m512d, sign_re: __m512i) -> __m512d {
+            let ar = _mm512_movedup_pd(a);
+            let ai_alt = avx512_xor_sign(_mm512_unpackhi_pd(a, a), sign_re);
+            let t = _mm512_fmadd_pd(ai_alt, _mm512_permute_pd::<0x55>(b), c);
+            _mm512_fmadd_pd(ar, b, t)
+        }
+        #[inline(always)]
+        unsafe fn csqr_exact(a: __m512d) -> __m512d {
+            let ar = _mm512_movedup_pd(a);
+            let ai = _mm512_unpackhi_pd(a, a);
+            let re = _mm512_fnmadd_pd(ai, ai, _mm512_mul_pd(ar, ar));
+            let im = _mm512_mul_pd(_mm512_add_pd(ar, ar), ai);
+            _mm512_mask_blend_pd(0xAA, re, im)
+        }
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn step<const SQR: bool, const TW: bool>(
+            za_f: *const f64,
+            za_r4: *const f64,
+            zb_f: *const f64,
+            zb_r4: *const f64,
+            dst_f: *mut f64,
+            dst_r4: *mut f64,
+            tw_p: *const f64,
+            bt: __m512d,
+            (sign_im, sign_re): (__m512i, __m512i),
+        ) {
+            let zak = _mm512_loadu_pd(za_f);
+            let zam_m = _mm512_loadu_pd(za_r4);
+            let zam = _mm512_shuffle_f64x2::<0x1B>(zam_m, zam_m);
+            let mut w = _mm512_loadu_pd(tw_p);
+            if TW {
+                w = cmul_exact(w, bt, sign_re);
+            }
+            let ea = _mm512_add_pd(zak, avx512_xor_sign(zam, sign_im));
+            let oa = _mm512_add_pd(
+                _mm512_permute_pd::<0x55>(zam),
+                avx512_xor_sign(_mm512_permute_pd::<0x55>(zak), sign_im),
+            );
+            let (ec, oc) = if !SQR {
+                let zbk = _mm512_loadu_pd(zb_f);
+                let zbm_m = _mm512_loadu_pd(zb_r4);
+                let zbm = _mm512_shuffle_f64x2::<0x1B>(zbm_m, zbm_m);
+                let eb = _mm512_add_pd(zbk, avx512_xor_sign(zbm, sign_im));
+                let ob = _mm512_add_pd(
+                    _mm512_permute_pd::<0x55>(zbm),
+                    avx512_xor_sign(_mm512_permute_pd::<0x55>(zbk), sign_im),
+                );
+                let ec = cmadd_exact(cmul_exact(ea, eb, sign_re), cmul_exact(oa, ob, sign_re), w, sign_re);
+                let oc = cmadd_exact(cmul_exact(ea, ob, sign_re), oa, eb, sign_re);
+                (ec, oc)
+            } else {
+                let eo = cmul_exact(ea, oa, sign_re);
+                let ec = cmadd_exact(csqr_exact(ea), csqr_exact(oa), w, sign_re);
+                (ec, _mm512_add_pd(eo, eo))
+            };
+            let oc_swp = _mm512_permute_pd::<0x55>(oc);
+            let at_k = _mm512_add_pd(ec, avx512_xor_sign(oc_swp, sign_re));
+            let at_mk = _mm512_add_pd(oc_swp, avx512_xor_sign(ec, sign_im));
+            _mm512_storeu_pd(dst_f, at_k);
+            _mm512_storeu_pd(dst_r4, _mm512_shuffle_f64x2::<0x1B>(at_mk, at_mk));
+        }
+
+        let (za_f, za_r) = (za.add(fwd_off) as *const f64, za.add(rev_off) as *const f64);
+        let (zb_f, zb_r) = if SQR {
+            (za_f, za_r)
+        } else {
+            (zb.add(fwd_off) as *const f64, zb.add(rev_off) as *const f64)
+        };
+        let (dst_f, dst_r) = (dst.add(fwd_off) as *mut f64, dst.add(rev_off) as *mut f64);
+        let tw_p = tw.add(tw_off) as *const f64;
+        let bt = _mm512_set_pd(
+            block_tw.im, block_tw.re, block_tw.im, block_tw.re,
+            block_tw.im, block_tw.re, block_tw.im, block_tw.re,
+        );
+        let signs = (avx512_i_sign(false), avx512_i_sign(true));
+        let end = 2 * len;
+        let mut o = 0;
+        while o < end {
+            step::<SQR, TW>(
+                za_f.add(o),
+                za_r.sub(o + 6),
+                zb_f.add(o),
+                zb_r.sub(o + 6),
+                dst_f.add(o),
+                dst_r.sub(o + 6),
+                tw_p.add(o),
+                bt,
+                signs,
+            );
+            step::<SQR, TW>(
+                za_f.add(o + 8),
+                za_r.sub(o + 14),
+                zb_f.add(o + 8),
+                zb_r.sub(o + 14),
+                dst_f.add(o + 8),
+                dst_r.sub(o + 14),
+                tw_p.add(o + 8),
+                bt,
+                signs,
+            );
+            o += 16;
+        }
+        true
+    }
+    #[inline(always)]
+    unsafe fn cmul_scale_fast(a: *mut Complex, b: *const Complex, len: usize, scale: f64) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(len.is_multiple_of(8));
+        let (ap, bp, sv) = (a as *mut f64, b as *const f64, _mm512_set1_pd(scale));
+        let sign_re = avx512_i_sign(true);
+        let end = 2 * len;
+        let mut o = 0;
+        while o < end {
+            let (a0, b0) = (_mm512_loadu_pd(ap.add(o)), _mm512_loadu_pd(bp.add(o)));
+            let ai0 = avx512_xor_sign(_mm512_unpackhi_pd(a0, a0), sign_re);
+            let p0 = _mm512_fmadd_pd(ai0, _mm512_permute_pd::<0x55>(b0), _mm512_mul_pd(_mm512_movedup_pd(a0), b0));
+            _mm512_storeu_pd(ap.add(o), _mm512_mul_pd(p0, sv));
+
+            let (a1, b1) = (_mm512_loadu_pd(ap.add(o + 8)), _mm512_loadu_pd(bp.add(o + 8)));
+            let ai1 = avx512_xor_sign(_mm512_unpackhi_pd(a1, a1), sign_re);
+            let p1 = _mm512_fmadd_pd(ai1, _mm512_permute_pd::<0x55>(b1), _mm512_mul_pd(_mm512_movedup_pd(a1), b1));
+            _mm512_storeu_pd(ap.add(o + 8), _mm512_mul_pd(p1, sv));
+            o += 16;
+        }
+        true
+    }
 }
 
 // Compile-time / runtime architecture dispatch (`by_arch!`).

@@ -67,8 +67,9 @@
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core` (AVX-512 runs this op
 //!   graph too, bounded conservatively by `core_sum`).
 //!
-//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`; NEON's
-//! `recombine_fast` for products runs that graph): `MU`. Its out-of-place `ACC` variant
+//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`; NEON's and
+//! AVX-512's `recombine_fast` for products run that exact graph bit for bit):
+//! `MU`. Its out-of-place `ACC` variant
 //! (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an accumulator, one rounding
 //! a component (`LIMB_K_ACC`, "Limb spectra" below). Its shifted variant
 //! (`recombine_shift`: `shift_halves` between the two, `shift_endpoints` at slots 0 and 1, twists
