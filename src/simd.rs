@@ -1022,7 +1022,14 @@ pub(crate) type Vector = Neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(dead_code)]
 pub(crate) type Vector = Wasm;
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512dq", target_feature = "avx512vl"))]
+#[allow(dead_code)]
+pub(crate) type Vector = Avx512Dq;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    not(all(target_feature = "avx512dq", target_feature = "avx512vl"))
+))]
 #[allow(dead_code)]
 pub(crate) type Vector = Avx512;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f")))]
@@ -1053,14 +1060,20 @@ pub(crate) mod cpu {
     pub(crate) const F16C: u32 = 1 << 29;
     pub(crate) const AVX2_BIT: u32 = 1 << 5;
     pub(crate) const AVX512F_BIT: u32 = 1 << 16;
+    pub(crate) const AVX512DQ_BIT: u32 = 1 << 17;
+    pub(crate) const AVX512VL_BIT: u32 = 1 << 31;
+    pub(crate) const AVX512_BITS: u32 = AVX512F_BIT | AVX512DQ_BIT | AVX512VL_BIT;
     pub(crate) const XCR0_YMM: u64 = 0x6;
     pub(crate) const XCR0_ZMM: u64 = 0xe0;
 
     // The backends `(most, one, seven, xcr0)` allow: `most` = CPUID.00H:EAX, `one` = CPUID.01H:ECX,
     // `seven` = CPUID.(07H,0):EBX (read only when `most >= 7`), `xcr0` = XGETBV(0) (read only with
-    // OSXSAVE). YMM code needs OSXSAVE, XCR0's SSE+AVX state and the AVX bit (as std asks); AVX-512F
-    // needs AVX2 (its kernels run AVX2 code), XCR0's ZMM state, and FMA+F16C (rustc's avx512f implies
-    // them).
+    // OSXSAVE). YMM code needs OSXSAVE, XCR0's SSE+AVX state and the AVX bit (as std asks); runtime
+    // AVX-512 dispatch needs AVX2 (its kernels run AVX2 code for half-width tails), XCR0's ZMM
+    // state, FMA+F16C (rustc's avx512f implies them), and AVX-512F+DQ+VL (for FP-domain
+    // `vxorpd`/`vandnotpd` and hardware `vcvtqq2pd`, present on all mainstream AVX-512 CPUs from
+    // Skylake-X and Zen 4 onward; bare-AVX-512F CPUs such as Xeon Phi fall back to AVX2+FMA in
+    // generic builds, while explicit `-C target-feature=+avx512f` builds still use `Avx512FOnly`).
     pub(crate) const fn decode(most: u32, one: u32, seven: u32, xcr0: u64) -> u8 {
         if most < 7 || one & XSAVE == 0 || one & OSXSAVE == 0 || xcr0 & XCR0_YMM != XCR0_YMM {
             return 0;
@@ -1072,7 +1085,7 @@ pub(crate) mod cpu {
         if !fma {
             return AVX2;
         }
-        if xcr0 & XCR0_ZMM == XCR0_ZMM && f16c && seven & AVX512F_BIT != 0 {
+        if xcr0 & XCR0_ZMM == XCR0_ZMM && f16c && (seven & AVX512_BITS) == AVX512_BITS {
             return AVX2 | AVX2_FMA | AVX512F;
         }
         AVX2 | AVX2_FMA
@@ -1141,17 +1154,12 @@ fn widest_mode() -> usize {
     mode
 }
 
-// The production backend for the widest one (PERF2-L4): until the AVX-512 backend has fast hooks it is
-// slower than AVX2+FMA, so generic x86-64 builds run AVX-512F CPUs on the AVX2+FMA kernels (`cpu`
-// reports AVX-512F only with AVX2+FMA). Builds compiled with avx512f (`Vector = Avx512`) still run it,
-// which is why `bound.rs` keeps charging its two literal radix-2 bottom layers to every backend.
+// The production backend for the widest one: every supported SIMD backend has dedicated fast
+// kernels, so generic x86-64 builds run AVX-512F+DQ+VL CPUs directly on the 8-lane AVX-512
+// kernels (and explicit `-C target-feature=+avx512f` builds use `Avx512FOnly`).
 #[inline(always)]
 pub(crate) const fn routed(widest: usize) -> usize {
-    if widest == 8 && !cfg!(target_feature = "avx512f") {
-        4
-    } else {
-        widest
-    }
+    widest
 }
 
 // The mode production runs on this CPU, `routed(widest)`: the backend `Product`'s plan cost table
@@ -1171,9 +1179,9 @@ pub(crate) fn dispatch_mode() -> usize {
     production_mode()
 }
 
-/// The number of `f64` lanes the FFT kernels run in: 8 in builds compiled with AVX-512F
-/// (`-C target-feature=+avx512f`), 4 with AVX2 (generic x86-64 builds ask the CPU at run time, and
-/// run AVX-512F CPUs on the AVX2 kernels), 2 with NEON or WebAssembly `simd128`, 1 otherwise.
+/// The number of `f64` lanes the FFT kernels run in: 8 on AVX-512 CPUs (either compiled with
+/// AVX-512F or detected at run time as AVX-512F+DQ+VL in generic x86-64 builds), 4 with AVX2,
+/// 2 with NEON or WebAssembly `simd128`, 1 otherwise.
 #[inline(always)]
 pub fn fft_lanes() -> usize {
     match dispatch_mode() {
@@ -1214,11 +1222,14 @@ pub(crate) fn capped(widest: usize) -> usize {
     [8, 4, 3, 2, 1].into_iter().find(|&mode| mode <= cap && runs(mode)).unwrap_or(1)
 }
 
-// An AVX-512F CPU running a build compiled with AVX2+FMA, which has no `cpu` detection to report it.
+// An AVX-512F+DQ+VL CPU running a build compiled with AVX2+FMA, which has no `cpu` detection to report it.
 #[cfg(all(test, feature = "std"))]
 fn avx512_under_fixed_avx2() -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-    return std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("f16c");
+    return std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512dq")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("f16c");
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
     false
 }
@@ -4010,14 +4021,6 @@ unsafe fn avx512_i_sign(inv: bool) -> core::arch::x86_64::__m512i {
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
 #[inline(always)]
-unsafe fn avx512_xor_sign(v: core::arch::x86_64::__m512d, s: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m512d {
-    use core::arch::x86_64::*;
-    _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(v), s))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
-#[inline(always)]
 unsafe fn avx512_cmul_aos<const SAFE: bool>(
     z: core::arch::x86_64::__m512d,
     wp: *const f64,
@@ -4292,18 +4295,109 @@ unsafe fn avx512_odd_loop<const R: usize, const ZP: bool, const PF: bool, const 
     }
 }
 
+// --- O11a: AVX-512F vs AVX-512F+DQ+VL ops (FP-domain vxorpd/vandnotpd & hardware vcvtqq2pd) ---
+
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+pub(crate) trait Avx512Ops: Copy {
+    unsafe fn xor_sign(v: core::arch::x86_64::__m512d, s: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m512d;
+    unsafe fn vabs(v: core::arch::x86_64::__m512d) -> core::arch::x86_64::__m512d;
+    unsafe fn load_i64_vec(src: *const i64) -> (core::arch::x86_64::__m512d, u64);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
-pub(crate) struct Avx512(core::arch::x86_64::__m512d);
+pub(crate) struct Avx512FOnly;
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) struct Avx512WithDq;
+
+#[cfg(target_arch = "x86_64")]
+impl Avx512Ops for Avx512FOnly {
+    #[inline(always)]
+    unsafe fn xor_sign(v: core::arch::x86_64::__m512d, s: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m512d {
+        use core::arch::x86_64::*;
+        _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(v), s))
+    }
+    #[inline(always)]
+    unsafe fn vabs(v: core::arch::x86_64::__m512d) -> core::arch::x86_64::__m512d {
+        use core::arch::x86_64::*;
+        let mask = _mm512_set1_epi64(i64::MAX);
+        _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(v), mask))
+    }
+    #[inline(always)]
+    unsafe fn load_i64_vec(src: *const i64) -> (core::arch::x86_64::__m512d, u64) {
+        use core::arch::x86_64::*;
+        const EXP_2_52: i64 = 0x4330_0000_0000_0000;
+        let v = _mm512_loadu_si512(src as *const _);
+        let shifted = _mm512_add_epi64(v, _mm512_set1_epi64(1i64 << 51));
+        if _mm512_test_epi64_mask(shifted, _mm512_set1_epi64(!((1i64 << 52) - 1))) == 0 {
+            let biased = _mm512_castsi512_pd(_mm512_or_si512(shifted, _mm512_set1_epi64(EXP_2_52)));
+            let magic = _mm512_set1_pd(f64::from_bits(EXP_2_52 as u64) + (1u64 << 51) as f64);
+            let hint = u64::from(_mm512_test_epi64_mask(v, v) != 0);
+            return (_mm512_sub_pd(biased, magic), hint);
+        }
+        let mut tmp = [0.0f64; 8];
+        let mut or_abs = 0u64;
+        let mut j = 0;
+        while j < 8 {
+            let x = *src.add(j);
+            or_abs |= x.unsigned_abs();
+            tmp[j] = x as f64;
+            j += 1;
+        }
+        (_mm512_loadu_pd(tmp.as_ptr()), or_abs)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx512Ops for Avx512WithDq {
+    #[inline(always)]
+    unsafe fn xor_sign(v: core::arch::x86_64::__m512d, s: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m512d {
+        use core::arch::x86_64::*;
+        _mm512_xor_pd(v, _mm512_castsi512_pd(s))
+    }
+    #[inline(always)]
+    unsafe fn vabs(v: core::arch::x86_64::__m512d) -> core::arch::x86_64::__m512d {
+        use core::arch::x86_64::*;
+        _mm512_andnot_pd(_mm512_set1_pd(-0.0), v)
+    }
+    #[inline(always)]
+    unsafe fn load_i64_vec(src: *const i64) -> (core::arch::x86_64::__m512d, u64) {
+        use core::arch::x86_64::*;
+        let v = _mm512_loadu_si512(src as *const _);
+        let f = _mm512_cvtepi64_pd(v);
+        let abs_v = _mm512_abs_epi64(v);
+        let big = _mm512_cmpgt_epu64_mask(abs_v, _mm512_set1_epi64(1i64 << 53));
+        let nz = _mm512_test_epi64_mask(v, v);
+        let hint = if big != 0 { (1u64 << 53) + 1 } else { u64::from(nz != 0) };
+        (f, hint)
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
-impl Avx512 {
+#[derive(Clone, Copy)]
+pub(crate) struct Avx512<O: Avx512Ops = Avx512FOnly>(core::arch::x86_64::__m512d, core::marker::PhantomData<O>);
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub(crate) type Avx512Dq = Avx512<Avx512WithDq>;
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+impl<O: Avx512Ops> Avx512<O> {
     const SPLIT_1: [[u64; 8]; 2] = lanes_512(1, false);
     const SPLIT_2: [[u64; 8]; 2] = lanes_512(2, false);
     const JOIN_1: [[u64; 8]; 2] = lanes_512(1, true);
     const JOIN_2: [[u64; 8]; 2] = lanes_512(2, true);
+
+    #[inline(always)]
+    fn new(v: core::arch::x86_64::__m512d) -> Self {
+        Self(v, core::marker::PhantomData)
+    }
 
     #[inline(always)]
     fn permute2(a: Self, b: Self, table: &[[u64; 8]; 2]) -> (Self, Self) {
@@ -4311,13 +4405,13 @@ impl Avx512 {
         unsafe {
             let first = _mm512_loadu_si512(table[0].as_ptr() as *const _);
             let second = _mm512_loadu_si512(table[1].as_ptr() as *const _);
-            (Avx512(_mm512_permutex2var_pd(a.0, first, b.0)), Avx512(_mm512_permutex2var_pd(a.0, second, b.0)))
+            (Self::new(_mm512_permutex2var_pd(a.0, first, b.0)), Self::new(_mm512_permutex2var_pd(a.0, second, b.0)))
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-impl Lanes for Avx512 {
+impl<O: Avx512Ops> Lanes for Avx512<O> {
     const N: usize = 8;
     const HAS_FMA: bool = true;
     const TOP_RADIX8: bool = true;
@@ -4325,11 +4419,11 @@ impl Lanes for Avx512 {
     const TOP_RADIX8_MIN_Q: usize = 16;
     #[inline(always)]
     fn splat(x: f64) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_set1_pd(x)) }
+        unsafe { Self::new(core::arch::x86_64::_mm512_set1_pd(x)) }
     }
     #[inline(always)]
     unsafe fn load(src: *const f64) -> Self {
-        Avx512(core::arch::x86_64::_mm512_loadu_pd(src))
+        Self::new(core::arch::x86_64::_mm512_loadu_pd(src))
     }
     #[inline(always)]
     unsafe fn store(self, dst: *mut f64) {
@@ -4341,7 +4435,7 @@ impl Lanes for Avx512 {
         use core::arch::x86_64::*;
         let p = src as *const f64;
         let (a, b) = (_mm512_loadu_pd(p), _mm512_loadu_pd(p.add(8)));
-        (Avx512(_mm512_unpacklo_pd(a, b)), Avx512(_mm512_unpackhi_pd(a, b)))
+        (Self::new(_mm512_unpacklo_pd(a, b)), Self::new(_mm512_unpackhi_pd(a, b)))
     }
     #[inline(always)]
     unsafe fn store_complex(dst: *mut Complex, re: Self, im: Self) {
@@ -4356,7 +4450,7 @@ impl Lanes for Avx512 {
         let p = src as *const f64;
         let (a, b) = (_mm512_loadu_pd(p.sub(6)), _mm512_loadu_pd(p.sub(14)));
         let (lo, hi) = (_mm512_unpacklo_pd(a, b), _mm512_unpackhi_pd(a, b));
-        (Avx512(_mm512_shuffle_f64x2::<0x1B>(lo, lo)), Avx512(_mm512_shuffle_f64x2::<0x1B>(hi, hi)))
+        (Self::new(_mm512_shuffle_f64x2::<0x1B>(lo, lo)), Self::new(_mm512_shuffle_f64x2::<0x1B>(hi, hi)))
     }
     #[inline(always)]
     unsafe fn store_complex_rev(dst: *mut Complex, re: Self, im: Self) {
@@ -4380,39 +4474,8 @@ impl Lanes for Avx512 {
     }
     #[inline(always)]
     unsafe fn load_i64_vec(src: *const i64) -> (Self, u64) {
-        use core::arch::x86_64::*;
-        #[cfg(target_feature = "avx512dq")]
-        {
-            let v = _mm512_loadu_si512(src as *const _);
-            let f = _mm512_cvtepi64_pd(v);
-            let abs_v = _mm512_abs_epi64(v);
-            let big = _mm512_cmpgt_epu64_mask(abs_v, _mm512_set1_epi64(1i64 << 53));
-            let nz = _mm512_test_epi64_mask(v, v);
-            let hint = if big != 0 { (1u64 << 53) + 1 } else { u64::from(nz != 0) };
-            (Avx512(f), hint)
-        }
-        #[cfg(not(target_feature = "avx512dq"))]
-        {
-            const EXP_2_52: i64 = 0x4330_0000_0000_0000;
-            let v = _mm512_loadu_si512(src as *const _);
-            let shifted = _mm512_add_epi64(v, _mm512_set1_epi64(1i64 << 51));
-            if _mm512_test_epi64_mask(shifted, _mm512_set1_epi64(!((1i64 << 52) - 1))) == 0 {
-                let biased = _mm512_castsi512_pd(_mm512_or_si512(shifted, _mm512_set1_epi64(EXP_2_52)));
-                let magic = _mm512_set1_pd(f64::from_bits(EXP_2_52 as u64) + (1u64 << 51) as f64);
-                let hint = u64::from(_mm512_test_epi64_mask(v, v) != 0);
-                return (Avx512(_mm512_sub_pd(biased, magic)), hint);
-            }
-            let mut tmp = [0.0f64; 8];
-            let mut or_abs = 0u64;
-            let mut j = 0;
-            while j < 8 {
-                let x = *src.add(j);
-                or_abs |= x.unsigned_abs();
-                tmp[j] = x as f64;
-                j += 1;
-            }
-            (Avx512(_mm512_loadu_pd(tmp.as_ptr())), or_abs)
-        }
+        let (f, hint) = O::load_i64_vec(src);
+        (Self::new(f), hint)
     }
     // --- O9: Pure 512-bit store_quads (8 x 64 B ZMM stores, zero 256-bit extracts) ---
     // `store_complex`'s unpacks give points `[0 | 1 | 2 | 3]` and `[4 | 5 | 6 | 7]` by 128-bit
@@ -4422,7 +4485,7 @@ impl Lanes for Avx512 {
         use core::arch::x86_64::*;
 
         #[inline(always)]
-        unsafe fn store_4_quads(
+        unsafe fn store_4_quads<O: Avx512Ops>(
             p: *mut f64,
             zv: __m512d,
             wv: __m512d,
@@ -4431,8 +4494,8 @@ impl Lanes for Avx512 {
         ) {
             let a01 = _mm512_shuffle_f64x2::<0x44>(zv, wv);
             let a23 = _mm512_shuffle_f64x2::<0xEE>(zv, wv);
-            let na01 = avx512_xor_sign(a01, sign);
-            let na23 = avx512_xor_sign(a23, sign);
+            let na01 = O::xor_sign(a01, sign);
+            let na23 = O::xor_sign(a23, sign);
             _mm512_storeu_pd(p, _mm512_permutex2var_pd(a01, idx_q0, na01));
             _mm512_storeu_pd(p.add(8), _mm512_permutex2var_pd(a01, idx_q1, na01));
             _mm512_storeu_pd(p.add(16), _mm512_permutex2var_pd(a23, idx_q0, na23));
@@ -4448,38 +4511,29 @@ impl Lanes for Avx512 {
         let nre = re.vneg().0;
         let (z_lo, z_hi) = (_mm512_unpacklo_pd(re.0, im.0), _mm512_unpackhi_pd(re.0, im.0));
         let (w_lo, w_hi) = (_mm512_unpacklo_pd(im.0, nre), _mm512_unpackhi_pd(im.0, nre));
-        store_4_quads(p, z_lo, w_lo, sign, idxs);
-        store_4_quads(p.add(32), z_hi, w_hi, sign, idxs);
+        store_4_quads::<O>(p, z_lo, w_lo, sign, idxs);
+        store_4_quads::<O>(p.add(32), z_hi, w_hi, sign, idxs);
     }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_add_pd(self.0, rhs.0)) }
+        unsafe { Self::new(core::arch::x86_64::_mm512_add_pd(self.0, rhs.0)) }
     }
     #[inline(always)]
     fn vsub(self, rhs: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_sub_pd(self.0, rhs.0)) }
+        unsafe { Self::new(core::arch::x86_64::_mm512_sub_pd(self.0, rhs.0)) }
     }
     #[inline(always)]
     fn vmul(self, rhs: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_mul_pd(self.0, rhs.0)) }
+        unsafe { Self::new(core::arch::x86_64::_mm512_mul_pd(self.0, rhs.0)) }
     }
     #[inline(always)]
     fn vneg(self) -> Self {
         use core::arch::x86_64::*;
-        unsafe {
-            // Integer-domain sign flip (AVX-512F lacks _mm512_xor_pd without DQ).
-            let sign = _mm512_set1_epi64(i64::MIN);
-            Avx512(_mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(self.0), sign)))
-        }
+        unsafe { Self::new(O::xor_sign(self.0, _mm512_set1_epi64(i64::MIN))) }
     }
     #[inline(always)]
     fn vabs(self) -> Self {
-        use core::arch::x86_64::*;
-        unsafe {
-            // Integer-domain mask (AVX-512F lacks _mm512_andnot_pd without DQ).
-            let mask = _mm512_set1_epi64(i64::MAX);
-            Avx512(_mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(self.0), mask)))
-        }
+        unsafe { Self::new(O::vabs(self.0)) }
     }
     // `MAXPD(rhs, self)` returns `self` on unordered lanes, keeping a NaN `self`; lanes where
     // `rhs` is NaN keep `rhs` through the write mask.
@@ -4488,21 +4542,21 @@ impl Lanes for Avx512 {
         use core::arch::x86_64::*;
         unsafe {
             let ordered = _mm512_cmp_pd_mask::<_CMP_ORD_Q>(rhs.0, rhs.0);
-            Avx512(_mm512_mask_max_pd(rhs.0, ordered, rhs.0, self.0))
+            Self::new(_mm512_mask_max_pd(rhs.0, ordered, rhs.0, self.0))
         }
     }
     #[inline(always)]
     fn vround(self) -> Self {
         use core::arch::x86_64::*;
-        unsafe { Avx512(_mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(self.0)) }
+        unsafe { Self::new(_mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(self.0)) }
     }
     #[inline(always)]
     fn fmadd(self, b: Self, c: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_fmadd_pd(self.0, b.0, c.0)) }
+        unsafe { Self::new(core::arch::x86_64::_mm512_fmadd_pd(self.0, b.0, c.0)) }
     }
     #[inline(always)]
     fn fnmadd(self, b: Self, c: Self) -> Self {
-        unsafe { Avx512(core::arch::x86_64::_mm512_fnmadd_pd(self.0, b.0, c.0)) }
+        unsafe { Self::new(core::arch::x86_64::_mm512_fnmadd_pd(self.0, b.0, c.0)) }
     }
     #[inline(always)]
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
@@ -4510,7 +4564,7 @@ impl Lanes for Avx512 {
         match H {
             1 => Self::permute2(a, b, &Self::SPLIT_1),
             2 => Self::permute2(a, b, &Self::SPLIT_2),
-            4 => unsafe { (Avx512(_mm512_unpacklo_pd(a.0, b.0)), Avx512(_mm512_unpackhi_pd(a.0, b.0))) },
+            4 => unsafe { (Self::new(_mm512_unpacklo_pd(a.0, b.0)), Self::new(_mm512_unpackhi_pd(a.0, b.0))) },
             _ => unreachable!(),
         }
     }
@@ -4520,7 +4574,7 @@ impl Lanes for Avx512 {
         match H {
             1 => Self::permute2(x, y, &Self::JOIN_1),
             2 => Self::permute2(x, y, &Self::JOIN_2),
-            4 => unsafe { (Avx512(_mm512_unpacklo_pd(x.0, y.0)), Avx512(_mm512_unpackhi_pd(x.0, y.0))) },
+            4 => unsafe { (Self::new(_mm512_unpacklo_pd(x.0, y.0)), Self::new(_mm512_unpackhi_pd(x.0, y.0))) },
             _ => unreachable!(),
         }
     }
@@ -4551,7 +4605,7 @@ impl Lanes for Avx512 {
         let (mut los, mut his) = (Words([0u64; 8]), Words([0i64; 8]));
         let mut c = *carry;
         let mut k = 0;
-        let mut dmax = Self(_mm512_setzero_pd());
+        let mut dmax = Self::new(_mm512_setzero_pd());
         while k + 8 <= n_limbs {
             let p = coefs.add(4 * k);
             let (x0, x1, x2, x3) = (Self::load(p), Self::load(p.add(8)), Self::load(p.add(16)), Self::load(p.add(24)));
@@ -4561,7 +4615,7 @@ impl Lanes for Avx512 {
                 let d1 = x1.vmul(inv).vsub(v1.vsub(magic)).vabs().0;
                 let d2 = x2.vmul(inv).vsub(v2.vsub(magic)).vabs().0;
                 let d3 = x3.vmul(inv).vsub(v3.vsub(magic)).vabs().0;
-                dmax = Self(_mm512_max_pd(_mm512_max_pd(dmax.0, _mm512_max_pd(d0, d1)), _mm512_max_pd(d2, d3)));
+                dmax = Self::new(_mm512_max_pd(_mm512_max_pd(dmax.0, _mm512_max_pd(d0, d1)), _mm512_max_pd(d2, d3)));
             } else if MODE == SCALE_GUARD {
                 let m01 = x0.vabs().vmax(x1.vabs());
                 let m23 = x2.vabs().vmax(x3.vabs());
@@ -4649,10 +4703,6 @@ impl Lanes for Avx512 {
         debug_assert!(n.is_multiple_of(16));
 
         #[inline(always)]
-        unsafe fn xor_sign(v: __m512d, s: __m512i) -> __m512d {
-            _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(v), s))
-        }
-        #[inline(always)]
         unsafe fn wi_alt4(i0: f64, i1: f64, i2: f64, i3: f64, inv: bool) -> __m512d {
             let (a, b, c, d) = if inv { (-i0, -i1, -i2, -i3) } else { (i0, i1, i2, i3) };
             _mm512_set_pd(d, -d, c, -c, b, -b, a, -a)
@@ -4662,7 +4712,7 @@ impl Lanes for Avx512 {
             _mm512_fmadd_pd(z, wr, _mm512_mul_pd(_mm512_permute_pd::<0x55>(z), wi))
         }
         #[inline(always)]
-        unsafe fn pair4_fwd(
+        unsafe fn pair4_fwd<O: Avx512Ops>(
             a: __m512d,
             b: __m512d,
             sign_hi: __m512i,
@@ -4672,17 +4722,17 @@ impl Lanes for Avx512 {
             let a1 = _mm512_shuffle_f64x2::<0xEE>(a, b);
             let (s0, d0) = (_mm512_add_pd(a0, a1), _mm512_sub_pd(a0, a1));
             let v0 = _mm512_shuffle_f64x2::<0x88>(s0, d0);
-            let v1 = xor_sign(_mm512_permutex2var_pd(s0, idx_odd_rot, d0), sign_hi);
+            let v1 = O::xor_sign(_mm512_permutex2var_pd(s0, idx_odd_rot, d0), sign_hi);
             let (p, q) = (_mm512_add_pd(v0, v1), _mm512_sub_pd(v0, v1));
             (_mm512_permutex2var_pd(p, idx_fwd_lo, q), _mm512_permutex2var_pd(p, idx_fwd_hi, q))
         }
         #[inline(always)]
-        unsafe fn pair4_inv(a: __m512d, b: __m512d, sign_hi: __m512i, idx_odd_rot: __m512i) -> (__m512d, __m512d) {
+        unsafe fn pair4_inv<O: Avx512Ops>(a: __m512d, b: __m512d, sign_hi: __m512i, idx_odd_rot: __m512i) -> (__m512d, __m512d) {
             let e = _mm512_shuffle_f64x2::<0x88>(a, b);
             let o = _mm512_shuffle_f64x2::<0xDD>(a, b);
             let (s, d) = (_mm512_add_pd(e, o), _mm512_sub_pd(e, o));
             let v0 = _mm512_shuffle_f64x2::<0x88>(s, d);
-            let v1 = xor_sign(_mm512_permutex2var_pd(s, idx_odd_rot, d), sign_hi);
+            let v1 = O::xor_sign(_mm512_permutex2var_pd(s, idx_odd_rot, d), sign_hi);
             let (p, q) = (_mm512_add_pd(v0, v1), _mm512_sub_pd(v0, v1));
             (_mm512_shuffle_f64x2::<0x88>(p, q), _mm512_shuffle_f64x2::<0xDD>(p, q))
         }
@@ -4708,27 +4758,27 @@ impl Lanes for Avx512 {
             if !inv {
                 let (t0, t2) = (_mm512_add_pd(r0, r2), _mm512_sub_pd(r0, r2));
                 let (t1, d) = (_mm512_add_pd(r1, r3), _mm512_sub_pd(r1, r3));
-                let t3 = xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                let t3 = O::xor_sign(_mm512_permute_pd::<0x55>(d), sign);
                 let u0 = _mm512_add_pd(t0, t1);
                 let u1 = cmul_k(_mm512_sub_pd(t0, t1), w2r, w2i);
                 let u2 = cmul_k(_mm512_add_pd(t2, t3), w1r, w1i);
                 let u3 = cmul_k(_mm512_sub_pd(t2, t3), w3r, w3i);
                 let idxs = (idx_odd_rot, idx_fwd_lo, idx_fwd_hi);
-                let (y0, y1) = pair4_fwd(u0, u1, sign_hi, idxs);
-                let (y2, y3) = pair4_fwd(u2, u3, sign_hi, idxs);
+                let (y0, y1) = pair4_fwd::<O>(u0, u1, sign_hi, idxs);
+                let (y2, y3) = pair4_fwd::<O>(u2, u3, sign_hi, idxs);
                 _mm512_storeu_pd(p, y0);
                 _mm512_storeu_pd(p.add(8), y1);
                 _mm512_storeu_pd(p.add(16), y2);
                 _mm512_storeu_pd(p.add(24), y3);
             } else {
-                let (u0, u1) = pair4_inv(r0, r1, sign_hi, idx_odd_rot);
-                let (u2, u3) = pair4_inv(r2, r3, sign_hi, idx_odd_rot);
+                let (u0, u1) = pair4_inv::<O>(r0, r1, sign_hi, idx_odd_rot);
+                let (u2, u3) = pair4_inv::<O>(r2, r3, sign_hi, idx_odd_rot);
                 let q1 = cmul_k(u1, w2r, w2i);
                 let q2 = cmul_k(u2, w1r, w1i);
                 let q3 = cmul_k(u3, w3r, w3i);
                 let (t0, t1) = (_mm512_add_pd(u0, q1), _mm512_sub_pd(u0, q1));
                 let (t2, d) = (_mm512_add_pd(q2, q3), _mm512_sub_pd(q2, q3));
-                let t3 = xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                let t3 = O::xor_sign(_mm512_permute_pd::<0x55>(d), sign);
                 _mm512_storeu_pd(p, _mm512_add_pd(t0, t2));
                 _mm512_storeu_pd(p.add(8), _mm512_add_pd(t1, t3));
                 _mm512_storeu_pd(p.add(16), _mm512_sub_pd(t0, t2));
@@ -4751,7 +4801,7 @@ impl Lanes for Avx512 {
         debug_assert!(len >= 8 && len.is_multiple_of(8) && (!ZP || !inv));
 
         #[inline(always)]
-        unsafe fn step<const SAFE: bool, const ZP: bool>(
+        unsafe fn step<O: Avx512Ops, const SAFE: bool, const ZP: bool>(
             s: [*const f64; 4],
             p: [*mut f64; 4],
             w: [*const f64; 3],
@@ -4770,7 +4820,7 @@ impl Lanes for Avx512 {
                     let (x2, x3) = (_mm512_loadu_pd(s2), _mm512_loadu_pd(s3));
                     ((_mm512_add_pd(x0, x2), _mm512_sub_pd(x0, x2)), (_mm512_add_pd(x1, x3), _mm512_sub_pd(x1, x3)))
                 };
-                let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                let t3 = O::xor_sign(_mm512_permute_pd::<0x55>(d), sign);
                 _mm512_storeu_pd(p0, _mm512_add_pd(t0, t1));
                 _mm512_storeu_pd(p1, avx512_cmul_aos::<SAFE>(_mm512_sub_pd(t0, t1), w2, false));
                 _mm512_storeu_pd(p2, avx512_cmul_aos::<SAFE>(_mm512_add_pd(t2, t3), w1, false));
@@ -4782,7 +4832,7 @@ impl Lanes for Avx512 {
                 let a3 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(s3), w3, true);
                 let (t0, t1) = (_mm512_add_pd(x0, a1), _mm512_sub_pd(x0, a1));
                 let (t2, d) = (_mm512_add_pd(a2, a3), _mm512_sub_pd(a2, a3));
-                let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                let t3 = O::xor_sign(_mm512_permute_pd::<0x55>(d), sign);
                 _mm512_storeu_pd(p0, _mm512_add_pd(t0, t2));
                 _mm512_storeu_pd(p1, _mm512_add_pd(t1, t3));
                 _mm512_storeu_pd(p2, _mm512_sub_pd(t0, t2));
@@ -4798,8 +4848,8 @@ impl Lanes for Avx512 {
         let mut off = 0;
         // Two 64 B steps (8 butterflies) per iter: first uses load-port vmovddup; second uses 64 B load (0 OOB).
         while off < end {
-            step::<false, ZP>(s, p, w, off, sign, inv);
-            step::<true, ZP>(s, p, w, off + 8, sign, inv);
+            step::<O, false, ZP>(s, p, w, off, sign, inv);
+            step::<O, true, ZP>(s, p, w, off + 8, sign, inv);
             off += 16;
         }
         true
@@ -4848,7 +4898,7 @@ impl Lanes for Avx512 {
         type Four = (__m512d, __m512d, __m512d, __m512d);
 
         #[inline(always)]
-        unsafe fn fwd4<const SAFE: bool>(
+        unsafe fn fwd4<O: Avx512Ops, const SAFE: bool>(
             (x0, x1, x2, x3): Four,
             p: [*mut f64; 4],
             (w1, w2, w3): (*const f64, *const f64, *const f64),
@@ -4856,14 +4906,14 @@ impl Lanes for Avx512 {
         ) {
             let (t0, t2) = (_mm512_add_pd(x0, x2), _mm512_sub_pd(x0, x2));
             let (t1, d) = (_mm512_add_pd(x1, x3), _mm512_sub_pd(x1, x3));
-            let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+            let t3 = O::xor_sign(_mm512_permute_pd::<0x55>(d), sign);
             _mm512_storeu_pd(p[0], _mm512_add_pd(t0, t1));
             _mm512_storeu_pd(p[1], avx512_cmul_aos::<SAFE>(_mm512_sub_pd(t0, t1), w2, false));
             _mm512_storeu_pd(p[2], avx512_cmul_aos::<SAFE>(_mm512_add_pd(t2, t3), w1, false));
             _mm512_storeu_pd(p[3], avx512_cmul_aos::<SAFE>(_mm512_sub_pd(t2, t3), w3, false));
         }
         #[inline(always)]
-        unsafe fn inv4<const SAFE: bool>(
+        unsafe fn inv4<O: Avx512Ops, const SAFE: bool>(
             p: [*mut f64; 4],
             (w1, w2, w3): (*const f64, *const f64, *const f64),
             sign: __m512i,
@@ -4874,7 +4924,7 @@ impl Lanes for Avx512 {
             let a3 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(p[3]), w3, true);
             let (t0, t1) = (_mm512_add_pd(x0, a1), _mm512_sub_pd(x0, a1));
             let (t2, d) = (_mm512_add_pd(a2, a3), _mm512_sub_pd(a2, a3));
-            let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+            let t3 = O::xor_sign(_mm512_permute_pd::<0x55>(d), sign);
             (_mm512_add_pd(t0, t2), _mm512_add_pd(t1, t3), _mm512_sub_pd(t0, t2), _mm512_sub_pd(t1, t3))
         }
         #[inline(always)]
@@ -4893,7 +4943,7 @@ impl Lanes for Avx512 {
             _mm512_storeu_pd(pb, _mm512_sub_pd(a, bw));
         }
         #[inline(always)]
-        unsafe fn step<const SAFE: bool, const ZP: bool>(
+        unsafe fn step<O: Avx512Ops, const SAFE: bool, const ZP: bool>(
             (x, r, w): (*mut f64, *const f64, *const f64),
             stride: usize,
             off: usize,
@@ -4919,11 +4969,11 @@ impl Lanes for Avx512 {
                 let (l1, h1) = dif2::<SAFE, ZP>(p1, p5, r1);
                 let (l2, h2) = dif2::<SAFE, ZP>(p2, p6, r2);
                 let (l3, h3) = dif2::<SAFE, ZP>(p3, p7, r3);
-                fwd4::<SAFE>((l0, l1, l2, l3), lo_p, ws, sign);
-                fwd4::<SAFE>((h0, h1, h2, h3), hi_p, ws, sign);
+                fwd4::<O, SAFE>((l0, l1, l2, l3), lo_p, ws, sign);
+                fwd4::<O, SAFE>((h0, h1, h2, h3), hi_p, ws, sign);
             } else {
-                let lo = inv4::<SAFE>(lo_p, ws, sign);
-                let hi = inv4::<SAFE>(hi_p, ws, sign);
+                let lo = inv4::<O, SAFE>(lo_p, ws, sign);
+                let hi = inv4::<O, SAFE>(hi_p, ws, sign);
                 dit2::<SAFE>(lo.0, hi.0, (p0, p4), r0);
                 dit2::<SAFE>(lo.1, hi.1, (p1, p5), r1);
                 dit2::<SAFE>(lo.2, hi.2, (p2, p6), r2);
@@ -4937,8 +4987,8 @@ impl Lanes for Avx512 {
         let mut off = 2 * from;
         let end = 2 * to;
         while off < end {
-            step::<false, ZP>(ptrs, stride, off, sign, inv);
-            step::<true, ZP>(ptrs, stride, off + 8, sign, inv);
+            step::<O, false, ZP>(ptrs, stride, off, sign, inv);
+            step::<O, true, ZP>(ptrs, stride, off + 8, sign, inv);
             off += 16;
         }
         true
@@ -4981,15 +5031,15 @@ impl Lanes for Avx512 {
         debug_assert!(len.is_multiple_of(8));
 
         #[inline(always)]
-        unsafe fn cmul_exact(a: __m512d, b: __m512d, sign_re: __m512i) -> __m512d {
+        unsafe fn cmul_exact<O: Avx512Ops>(a: __m512d, b: __m512d, sign_re: __m512i) -> __m512d {
             let ar = _mm512_movedup_pd(a);
-            let ai_alt = avx512_xor_sign(_mm512_unpackhi_pd(a, a), sign_re);
+            let ai_alt = O::xor_sign(_mm512_unpackhi_pd(a, a), sign_re);
             _mm512_fmadd_pd(ai_alt, _mm512_permute_pd::<0x55>(b), _mm512_mul_pd(ar, b))
         }
         #[inline(always)]
-        unsafe fn cmadd_exact(c: __m512d, a: __m512d, b: __m512d, sign_re: __m512i) -> __m512d {
+        unsafe fn cmadd_exact<O: Avx512Ops>(c: __m512d, a: __m512d, b: __m512d, sign_re: __m512i) -> __m512d {
             let ar = _mm512_movedup_pd(a);
-            let ai_alt = avx512_xor_sign(_mm512_unpackhi_pd(a, a), sign_re);
+            let ai_alt = O::xor_sign(_mm512_unpackhi_pd(a, a), sign_re);
             let t = _mm512_fmadd_pd(ai_alt, _mm512_permute_pd::<0x55>(b), c);
             _mm512_fmadd_pd(ar, b, t)
         }
@@ -5003,7 +5053,7 @@ impl Lanes for Avx512 {
         }
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
-        unsafe fn step<const SQR: bool, const TW: bool>(
+        unsafe fn step<O: Avx512Ops, const SQR: bool, const TW: bool>(
             za_f: *const f64,
             za_r4: *const f64,
             zb_f: *const f64,
@@ -5019,33 +5069,38 @@ impl Lanes for Avx512 {
             let zam = _mm512_shuffle_f64x2::<0x1B>(zam_m, zam_m);
             let mut w = _mm512_loadu_pd(tw_p);
             if TW {
-                w = cmul_exact(w, bt, sign_re);
+                w = cmul_exact::<O>(w, bt, sign_re);
             }
-            let ea = _mm512_add_pd(zak, avx512_xor_sign(zam, sign_im));
+            let ea = _mm512_add_pd(zak, O::xor_sign(zam, sign_im));
             let oa = _mm512_add_pd(
                 _mm512_permute_pd::<0x55>(zam),
-                avx512_xor_sign(_mm512_permute_pd::<0x55>(zak), sign_im),
+                O::xor_sign(_mm512_permute_pd::<0x55>(zak), sign_im),
             );
             let (ec, oc) = if !SQR {
                 let zbk = _mm512_loadu_pd(zb_f);
                 let zbm_m = _mm512_loadu_pd(zb_r4);
                 let zbm = _mm512_shuffle_f64x2::<0x1B>(zbm_m, zbm_m);
-                let eb = _mm512_add_pd(zbk, avx512_xor_sign(zbm, sign_im));
+                let eb = _mm512_add_pd(zbk, O::xor_sign(zbm, sign_im));
                 let ob = _mm512_add_pd(
                     _mm512_permute_pd::<0x55>(zbm),
-                    avx512_xor_sign(_mm512_permute_pd::<0x55>(zbk), sign_im),
+                    O::xor_sign(_mm512_permute_pd::<0x55>(zbk), sign_im),
                 );
-                let ec = cmadd_exact(cmul_exact(ea, eb, sign_re), cmul_exact(oa, ob, sign_re), w, sign_re);
-                let oc = cmadd_exact(cmul_exact(ea, ob, sign_re), oa, eb, sign_re);
+                let ec = cmadd_exact::<O>(
+                    cmul_exact::<O>(ea, eb, sign_re),
+                    cmul_exact::<O>(oa, ob, sign_re),
+                    w,
+                    sign_re,
+                );
+                let oc = cmadd_exact::<O>(cmul_exact::<O>(ea, ob, sign_re), oa, eb, sign_re);
                 (ec, oc)
             } else {
-                let eo = cmul_exact(ea, oa, sign_re);
-                let ec = cmadd_exact(csqr_exact(ea), csqr_exact(oa), w, sign_re);
+                let eo = cmul_exact::<O>(ea, oa, sign_re);
+                let ec = cmadd_exact::<O>(csqr_exact(ea), csqr_exact(oa), w, sign_re);
                 (ec, _mm512_add_pd(eo, eo))
             };
             let oc_swp = _mm512_permute_pd::<0x55>(oc);
-            let at_k = _mm512_add_pd(ec, avx512_xor_sign(oc_swp, sign_re));
-            let at_mk = _mm512_add_pd(oc_swp, avx512_xor_sign(ec, sign_im));
+            let at_k = _mm512_add_pd(ec, O::xor_sign(oc_swp, sign_re));
+            let at_mk = _mm512_add_pd(oc_swp, O::xor_sign(ec, sign_im));
             _mm512_storeu_pd(dst_f, at_k);
             _mm512_storeu_pd(dst_r4, _mm512_shuffle_f64x2::<0x1B>(at_mk, at_mk));
         }
@@ -5066,7 +5121,7 @@ impl Lanes for Avx512 {
         let end = 2 * len;
         let mut o = 0;
         while o < end {
-            step::<SQR, TW>(
+            step::<O, SQR, TW>(
                 za_f.add(o),
                 za_r.sub(o + 6),
                 zb_f.add(o),
@@ -5077,7 +5132,7 @@ impl Lanes for Avx512 {
                 bt,
                 signs,
             );
-            step::<SQR, TW>(
+            step::<O, SQR, TW>(
                 za_f.add(o + 8),
                 za_r.sub(o + 14),
                 zb_f.add(o + 8),
@@ -5102,12 +5157,12 @@ impl Lanes for Avx512 {
         let mut o = 0;
         while o < end {
             let (a0, b0) = (_mm512_loadu_pd(ap.add(o)), _mm512_loadu_pd(bp.add(o)));
-            let ai0 = avx512_xor_sign(_mm512_unpackhi_pd(a0, a0), sign_re);
+            let ai0 = O::xor_sign(_mm512_unpackhi_pd(a0, a0), sign_re);
             let p0 = _mm512_fmadd_pd(ai0, _mm512_permute_pd::<0x55>(b0), _mm512_mul_pd(_mm512_movedup_pd(a0), b0));
             _mm512_storeu_pd(ap.add(o), _mm512_mul_pd(p0, sv));
 
             let (a1, b1) = (_mm512_loadu_pd(ap.add(o + 8)), _mm512_loadu_pd(bp.add(o + 8)));
-            let ai1 = avx512_xor_sign(_mm512_unpackhi_pd(a1, a1), sign_re);
+            let ai1 = O::xor_sign(_mm512_unpackhi_pd(a1, a1), sign_re);
             let p1 = _mm512_fmadd_pd(ai1, _mm512_permute_pd::<0x55>(b1), _mm512_mul_pd(_mm512_movedup_pd(a1), b1));
             _mm512_storeu_pd(ap.add(o + 8), _mm512_mul_pd(p1, sv));
             o += 16;
@@ -5170,10 +5225,17 @@ macro_rules! by_arch {
             }
             #[cfg(all(any(all(test, feature = "std"), all(target_arch = "x86_64", not(all(target_feature = "avx2", target_feature = "fma")))), target_arch = "x86_64"))]
             {
+                #[cfg(all(target_feature = "avx512f", not(all(target_feature = "avx512dq", target_feature = "avx512vl"))))]
                 #[target_feature(enable = "avx512f")]
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn avx512<$($decl)*>($($arg: $ty),*) $(-> $ret)? {
                     $kernel::<$crate::simd::Avx512, $($pass)*>($($arg),*)
+                }
+                #[cfg(not(all(target_feature = "avx512f", not(all(target_feature = "avx512dq", target_feature = "avx512vl")))))]
+                #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn avx512<$($decl)*>($($arg: $ty),*) $(-> $ret)? {
+                    $kernel::<$crate::simd::Avx512Dq, $($pass)*>($($arg),*)
                 }
                 #[target_feature(enable = "avx2,fma")]
                 #[allow(clippy::too_many_arguments)]

@@ -1601,8 +1601,9 @@ fn check_cost_plans(costs: &'static ProductCosts) {
 }
 
 // The cost table follows the production backend (`by_arch!`'s mode before any test cap): the M1's
-// on AArch64 with `fcma`, the i7-8750H's on x86-64 dispatching AVX2+FMA (or AVX-512F routed to it),
-// none elsewhere. A test's `cap_lanes` changes the kernels, not the plan.
+// on AArch64 with `fcma`, the Emerald Rapids table on x86-64 dispatching AVX-512, the i7-8750H's
+// on x86-64 dispatching AVX2+FMA, none elsewhere. A test's `cap_lanes` changes the kernels, not
+// the plan.
 #[test]
 fn test_cost_table_follows_the_production_backend() {
     let mode = production_mode();

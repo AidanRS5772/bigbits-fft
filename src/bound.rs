@@ -1354,8 +1354,8 @@ pub(crate) const NEON_FCMA_COST: CostTable = [
     /* 45 */ [1777, 1457, 1832, 1470, 1719, 1668, 1817, 2062, 2148, 2283, 2370, 2539, 2702, 2945, 3231,    0,    0,    0,    0,    0,    0],
 ];
 
-// x86-64 on the AVX2+FMA kernels (dispatch mode 4: builds compiled with AVX2+FMA, and generic builds
-// on an AVX2+FMA or AVX-512F CPU, which `routed` runs on the AVX2+FMA kernels): an i7-8750H at a
+// x86-64 on the AVX2+FMA kernels (dispatch mode 4: builds compiled with AVX2+FMA, and generic
+// builds on an AVX2+FMA CPU without AVX-512F+DQ+VL): an i7-8750H at a
 // fixed 2.2 GHz (turbo off), sizes from 8 to `2^20` limbs, measured by `scripts/x86-cost.sh --generic`
 // (the shipped run-time-dispatch build). Run to run the entries agree within 0.2% (median) and 5.7%
 // (worst); every move they make was confirmed at the moved lengths themselves (balanced `mul` and

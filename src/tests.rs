@@ -190,11 +190,13 @@ fn test_the_cpu_is_asked_as_std_asks() {
     let std_fma = std::is_x86_feature_detected!("fma");
     let std_avx512 = std_avx2
         && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512dq")
+        && std::is_x86_feature_detected!("avx512vl")
         && std::is_x86_feature_detected!("fma")
         && std::is_x86_feature_detected!("f16c");
     assert_eq!(found & cpu::AVX2 != 0, std_avx2, "AVX2 mismatch against std");
     assert_eq!(found & cpu::AVX2_FMA != 0, std_avx2 && std_fma, "AVX2+FMA mismatch against std");
-    assert_eq!(found & cpu::AVX512F != 0, std_avx512, "AVX-512F mismatch against std");
+    assert_eq!(found & cpu::AVX512F != 0, std_avx512, "AVX-512 mismatch against std");
 }
 
 // COR-L1: YMM code needs CPUID's AVX bit, and the AVX-512 kernels (which also run AVX2 code) need AVX2.
@@ -202,7 +204,7 @@ fn test_the_cpu_is_asked_as_std_asks() {
 fn test_cpu_decode_requires_avx_before_avx2_and_avx2_before_avx512() {
     use crate::simd::cpu::*;
     let one = XSAVE | OSXSAVE | AVX | FMA | F16C;
-    let seven = AVX2_BIT | AVX512F_BIT;
+    let seven = AVX2_BIT | AVX512_BITS;
     let xcr0 = XCR0_YMM | XCR0_ZMM | 1;
     let all = AVX2 | AVX2_FMA | AVX512F;
     assert_eq!(decode(7, one, seven, xcr0), all);
@@ -212,11 +214,13 @@ fn test_cpu_decode_requires_avx_before_avx2_and_avx2_before_avx512() {
     assert_eq!(decode(7, one & !OSXSAVE, seven, xcr0), 0, "no OSXSAVE");
     assert_eq!(decode(7, one, seven, 0x3), 0, "OS saves no YMM state");
     assert_eq!(decode(7, one, seven, XCR0_YMM | 1), AVX2 | AVX2_FMA, "OS saves no ZMM state");
-    assert_eq!(decode(7, one & !AVX, seven, xcr0), 0, "AVX2 and AVX-512F without AVX");
-    assert_eq!(decode(7, one, AVX512F_BIT, xcr0), 0, "AVX-512F without AVX2");
+    assert_eq!(decode(7, one & !AVX, seven, xcr0), 0, "AVX2 and AVX-512 without AVX");
+    assert_eq!(decode(7, one, AVX512_BITS, xcr0), 0, "AVX-512 without AVX2");
     assert_eq!(decode(7, one & !FMA, seven, xcr0), AVX2, "no FMA");
     assert_eq!(decode(7, one & !F16C, seven, xcr0), AVX2 | AVX2_FMA, "no F16C");
     assert_eq!(decode(7, one, AVX2_BIT, xcr0), AVX2 | AVX2_FMA, "no AVX-512F");
+    assert_eq!(decode(7, one, AVX2_BIT | AVX512F_BIT | AVX512VL_BIT, xcr0), AVX2 | AVX2_FMA, "no AVX-512DQ");
+    assert_eq!(decode(7, one, AVX2_BIT | AVX512F_BIT | AVX512DQ_BIT, xcr0), AVX2 | AVX2_FMA, "no AVX-512VL");
 }
 
 // COR-L3 / PERF2-L4: each lane cap selects the backend it names wherever the CPU (or build) has it, so
@@ -242,7 +246,11 @@ fn test_lane_caps_select_every_backend() {
         let avx2 = fixed || (std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("avx2"));
         let fma = fixed || (avx2 && std::is_x86_feature_detected!("fma"));
         let avx512 = cfg!(target_feature = "avx512f")
-            || (fma && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("f16c"));
+            || (fma
+                && std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512dq")
+                && std::is_x86_feature_detected!("avx512vl")
+                && std::is_x86_feature_detected!("f16c"));
         assert_eq!(mode_at(2), 1, "x86-64 has no 2-lane backend");
         if avx2 {
             assert_eq!(mode_at(3), 3, "AVX2 unfused");
@@ -253,8 +261,6 @@ fn test_lane_caps_select_every_backend() {
         if avx512 {
             assert_eq!(mode_at(8), 8, "AVX-512F");
         }
-        // Uncapped is the widest backend the build dispatches: AVX-512F at run time only in generic
-        // builds (which route it to the AVX2+FMA kernels in production, PERF2-L4).
         let widest = if cfg!(target_feature = "avx512f") || (!fixed && avx512) {
             8
         } else if fma {
@@ -265,7 +271,7 @@ fn test_lane_caps_select_every_backend() {
             1
         };
         assert_eq!(mode_at(usize::MAX), widest, "uncapped");
-        let production = if cfg!(target_feature = "avx512f") { widest } else { widest.min(4) };
+        let production = widest;
         assert_eq!(crate::simd::routed(widest), production, "production");
         assert_eq!(mode_at(production), production, "production backend under its own cap");
     }
@@ -307,7 +313,7 @@ fn test_fixed_cap_lists_keep_their_backends() {
     for mode in [1, 2, 3, 4] {
         assert_eq!(routed(mode), mode);
     }
-    assert_eq!(routed(8), if cfg!(target_feature = "avx512f") { 8 } else { 4 });
+    assert_eq!(routed(8), 8);
 }
 
 // Exactly `r * r >= y` for positive finite `r` and `y`, in integers.
@@ -1778,6 +1784,14 @@ fn test_simd_scale_and_accumulate_matches_i128() {
         }
         // SAFETY: guarded by `is_x86_feature_detected!("avx512f")`.
         unsafe { check_avx512() };
+        if std::arch::is_x86_feature_detected!("avx512dq") && std::arch::is_x86_feature_detected!("avx512vl") {
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+            unsafe fn check_avx512_dq() {
+                check::<crate::simd::Avx512Dq>("AVX-512F+DQ+VL");
+            }
+            // SAFETY: guarded by `is_x86_feature_detected!` for avx512f+dq+vl.
+            unsafe { check_avx512_dq() };
+        }
     }
 }
 
@@ -1829,7 +1843,20 @@ fn test_simd_store_quads_match_scalar() {
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx512f") {
-        check::<crate::simd::Avx512>("AVX-512F");
+        #[target_feature(enable = "avx512f")]
+        unsafe fn check_avx512() {
+            check::<crate::simd::Avx512>("AVX-512F");
+        }
+        // SAFETY: guarded by `is_x86_feature_detected!("avx512f")`.
+        unsafe { check_avx512() };
+        if std::arch::is_x86_feature_detected!("avx512dq") && std::arch::is_x86_feature_detected!("avx512vl") {
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+            unsafe fn check_avx512_dq() {
+                check::<crate::simd::Avx512Dq>("AVX-512F+DQ+VL");
+            }
+            // SAFETY: guarded by `is_x86_feature_detected!` for avx512f+dq+vl.
+            unsafe { check_avx512_dq() };
+        }
     }
 }
 
