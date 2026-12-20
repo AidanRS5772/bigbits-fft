@@ -129,8 +129,22 @@ unsafe fn decompose_packed_avx512(buf: &[u64], coefs: &mut [f64], carry: &mut bo
     let out = coefs.as_mut_ptr();
     let mut idx = 0usize;
     let mut c = u8::from(*carry);
-    let (chunks, rem) = buf.as_chunks::<2>();
-    for &[x0, x1] in chunks {
+    let (chunks, rem) = buf.as_chunks::<4>();
+    // Group four `_addcarry_u64`s before XORing bias so x86-64 keeps CF live across `adc`.
+    for &[x0, x1, x2, x3] in chunks {
+        let (mut y0, mut y1, mut y2, mut y3) = (0u64, 0u64, 0u64, 0u64);
+        c = _addcarry_u64(c, x0, FFT_DIGIT_BIAS, &mut y0);
+        c = _addcarry_u64(c, x1, FFT_DIGIT_BIAS, &mut y1);
+        c = _addcarry_u64(c, x2, FFT_DIGIT_BIAS, &mut y2);
+        c = _addcarry_u64(c, x3, FFT_DIGIT_BIAS, &mut y3);
+        let v0 = _mm_set_epi64x((y1 ^ FFT_DIGIT_BIAS) as i64, (y0 ^ FFT_DIGIT_BIAS) as i64);
+        let v1 = _mm_set_epi64x((y3 ^ FFT_DIGIT_BIAS) as i64, (y2 ^ FFT_DIGIT_BIAS) as i64);
+        _mm512_storeu_pd(out.add(idx), _mm512_cvtepi32_pd(_mm256_cvtepi16_epi32(v0)));
+        _mm512_storeu_pd(out.add(idx + 8), _mm512_cvtepi32_pd(_mm256_cvtepi16_epi32(v1)));
+        idx += 16;
+    }
+    let (rem2, rem1) = rem.as_chunks::<2>();
+    for &[x0, x1] in rem2 {
         let (mut y0, mut y1) = (0u64, 0u64);
         c = _addcarry_u64(c, x0, FFT_DIGIT_BIAS, &mut y0);
         c = _addcarry_u64(c, x1, FFT_DIGIT_BIAS, &mut y1);
@@ -139,7 +153,7 @@ unsafe fn decompose_packed_avx512(buf: &[u64], coefs: &mut [f64], carry: &mut bo
         idx += 8;
     }
     let mut carry_b = c != 0;
-    if let Some(&limb) = rem.first() {
+    if let Some(&limb) = rem1.first() {
         let b = balance_limb(limb, &mut carry_b);
         _mm256_storeu_pd(out.add(idx), _mm256_cvtepi32_pd(_mm_cvtepi16_epi32(_mm_cvtsi64_si128(b as i64))));
     }
