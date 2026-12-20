@@ -56,19 +56,20 @@
 //!   `OUTER_SUMS` charges two `R3` stages; `test_fused_outer_pairs_are_bit_identical`; x86 NaN
 //!   payloads may differ, as LLVM may commute an add's operands, and a NaN never reaches an `Ok`);
 //! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8[_fast]`: `bfly4_core` + twiddles (NEON
-//!   `quad_fast` and `top_pass_8_fast`: the generic graph; AVX2/AVX-512 `quad_fast`: fused `cmul`);
+//!   `quad_fast` and `top_pass_8_fast`, and AVX-512's 32-ZMM SoA `quad_run`/`top_pass_8`: the generic
+//!   graph; AVX2 `quad_fast`: fused `cmul`);
 //! - `pass_16`: two radix-4 levels as the same `quad_run` butterflies on the same values, only
 //!   independent butterflies reordered: bit-identical to the unfused `pass_4` sequence on every
 //!   backend, by test;
 //! - `single_layer[_fast]`, `top_pass_8[_fast]` radix-2 half, `narrow_run`: radix-2 + twiddle (AVX2
-//!   and AVX-512 `top_pass_8_fast` are `single_layer_fast` + `quad_fast` op for op, bit-identical to
-//!   them; NEON's both run the generic graph);
+//!   `top_pass_8_fast` is `single_layer_fast` + `quad_fast` op for op, bit-identical to them; NEON's
+//!   and AVX-512's run the generic graph);
 //! - `narrow_radix4`, `unit_pass_4_scalar`, bottom two narrow layers: untwiddled `bfly4_core`;
 //! - `leaf_16_fast`: one twiddled radix-4 pass + untwiddled `bfly4_core` (AVX-512 runs this op
 //!   graph too, bounded conservatively by `core_sum`).
 //!
-//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`; NEON's and
-//! AVX-512's `recombine_fast` for products run that exact graph bit for bit):
+//! Recombination (`recombine_halves` then `mirror_pair`, every `recombine_range`; NEON's
+//! `recombine_fast` for products runs that graph):
 //! `MU`. Its out-of-place `ACC` variant
 //! (`recombine_acc`, limb spectra's `mul_add`) adds the same values to an accumulator, one rounding
 //! a component (`LIMB_K_ACC`, "Limb spectra" below). Its shifted variant

@@ -125,9 +125,13 @@ In incremental `O3 -> O4`, `O4`'s `top_pass_8_fast` was measured right after `O3
 
 ---
 
-## 5. Recommended Next Steps Before Merging to `master`
+## 5. Post-Validation Rollback & Remaining Follow-Ups
 
-1. **Drop `O3`'s `Avx512::quad_fast`** (keeping shared `avx512_i_sign` and an aligned `avx512_cmul_aos` for `O4`/`O5`/`O11b`) — immediately reclaims **`~6%`** on `product_limbs/mul/4096` and **`~2.7%`** on `complex_convolution/1024`.
-2. **Drop `O8`'s `Avx512::recombine_fast`** (keep or drop `cmul_scale_fast`) — immediately reclaims **`~3.5%`** on `product_limbs/mul/4096`, **`~6.3%`** on `sqr/1024`, and **`~13.3%`** on `sqr/4096`.
-3. **Eliminate `wp.add(1)` 64B split loads in `avx512_cmul_aos`** (use aligned `_mm512_loadu_pd(wp)` + `_mm512_movedup_pd` / `_mm512_unpackhi_pd` unconditionally in `O4`/`O5`/`O11b`) to cure `O5`'s `+5%–13%` outliers on `2049` and `20480`.
-4. **Resweep `O6` (`AVX512_COST`)** on Emerald Rapids once items 1–3 land (via `./scripts/avx512-verify-stack.sh --resweep-o6`), replacing the provisional boundary columns with post-optimization timings, and validate `O11b` (`AVX512_PASS9`) on an AMD Zen 4/5 part if targeting 8-way L1d AVX-512 CPUs.
+### Rolled Back on `avx512-opt` (Preserving All Historical `avx512-O*` Tags)
+- **Rolled back `O3` (`Avx512::quad_fast`)** and **`O4`'s AoS wrappers (`single_layer_fast`, `pair_fast`, `top_pass_8_fast`, `avx512_pair_aos`, `avx512_i_sign`)**: restores generic 32-ZMM SoA `quad_run`/`single_layer`/`pair_run`/`top_pass_8` (verified 0 ZMM `%rsp` spills in `core_2::<FftForward>`, 100% 64B-aligned twiddle loads, strict `same_bits` in `test_quad_fast_kernels_match_generic_bit_for_bit`, and bit-identical by construction to `core_2_unfused`) while **retaining `O4`'s `TOP_RADIX8 = true`, `TOP_RADIX8_REACH = 2`, `TOP_RADIX8_MIN_Q = 16`** sweep fusion.
+- **Rolled back `O8` (`Avx512::recombine_fast` and `Avx512::cmul_scale_fast`)**: restores generic 32-ZMM SoA `recombine_range` and `pointwise_on` (reclaiming `+3.5%`–`+13.3%` on `product_limbs/{mul,sqr}`).
+- **Rolled back `O10` (4-limb `_addcarry_u64` unroll in `decompose_packed_avx512`)**: restores the original 2-limb loop (measured `±0.5%` neutral).
+
+### Remaining Follow-Ups (Next AVX-512 Hardware Session)
+1. **Eliminate `wp.add(1)` 64B split loads in `avx512_cmul_aos`** (used by `O5`/`O11b`) to cure `O5`'s `+5%–13%` outliers on `2049` and `20480`.
+2. **Resweep `O6` (`AVX512_COST`)** on Emerald Rapids (via `./scripts/avx512-verify-stack.sh --resweep-o6`) to replace provisional boundary columns with post-rollback timings, and validate `O11b` (`AVX512_PASS9`) on AMD Zen 4/5 (8-way L1d).
