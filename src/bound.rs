@@ -56,7 +56,7 @@
 //!   `test_fused_outer_pairs_are_bit_identical`; AVX2's NaN payloads may differ, as LLVM may commute
 //!   an add's operands, and a NaN never reaches an `Ok`);
 //! - `pass_4`/`double_layer`/`quad_run`/`quad_fast`/`top_pass_8[_fast]`: `bfly4_core` + twiddles (NEON
-//!   `quad_fast` and `top_pass_8_fast`: the generic graph; AVX2 `quad_fast`: `avx2_cmul_aos` fused `cmul`);
+//!   `quad_fast` and `top_pass_8_fast`: the generic graph; AVX2/AVX-512 `quad_fast`: fused `cmul`);
 //! - `pass_16`: two radix-4 levels as the same `quad_run` butterflies on the same values, only
 //!   independent butterflies reordered: bit-identical to the unfused `pass_4` sequence on every
 //!   backend, by test;

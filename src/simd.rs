@@ -3969,6 +3969,43 @@ const _: () = {
 
 // --- x86-64 AVX-512F backend (8 f64 lanes, lane order [0, 4, 1, 5, 2, 6, 3, 7]) ---
 
+// --- O3: Shared AoS 512-bit complex multiply and sign helpers ---
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_i_sign(inv: bool) -> core::arch::x86_64::__m512i {
+    let (e, o) = if !inv { (0i64, i64::MIN) } else { (i64::MIN, 0i64) };
+    core::arch::x86_64::_mm512_set_epi64(o, e, o, e, o, e, o, e)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_xor_sign(v: core::arch::x86_64::__m512d, s: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m512d {
+    use core::arch::x86_64::*;
+    _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(v), s))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+unsafe fn avx512_cmul_aos<const SAFE: bool>(
+    z: core::arch::x86_64::__m512d,
+    wp: *const f64,
+    inv: bool,
+) -> core::arch::x86_64::__m512d {
+    use core::arch::x86_64::*;
+    let (wr, wi) = if SAFE {
+        let w = _mm512_loadu_pd(wp);
+        (_mm512_movedup_pd(_mm512_loadu_pd(wp)), _mm512_unpackhi_pd(w, w))
+    } else {
+        (_mm512_movedup_pd(_mm512_loadu_pd(wp)), _mm512_movedup_pd(_mm512_loadu_pd(wp.add(1))))
+    };
+    let prod = _mm512_mul_pd(_mm512_permute_pd::<0x55>(z), wi);
+    if !inv { _mm512_fmaddsub_pd(z, wr, prod) } else { _mm512_fmsubadd_pd(z, wr, prod) }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -4355,6 +4392,72 @@ impl Lanes for Avx512 {
                 _mm512_storeu_pd(p.add(24), _mm512_sub_pd(t1, t3));
             }
             p = p.add(32);
+        }
+        true
+    }
+    // --- O3: Interleaved AoS 512-bit radix-4 butterflies (vfmaddsub/vfmsubadd + load-port vmovddup) ---
+    #[inline(always)]
+    unsafe fn quad_fast<const ZP: bool>(
+        src: [*const Complex; 4],
+        dst: [*mut Complex; 4],
+        w: [*const Complex; 3],
+        len: usize,
+        inv: bool,
+    ) -> bool {
+        use core::arch::x86_64::*;
+        debug_assert!(len >= 8 && len.is_multiple_of(8) && (!ZP || !inv));
+
+        #[inline(always)]
+        unsafe fn step<const SAFE: bool, const ZP: bool>(
+            s: [*const f64; 4],
+            p: [*mut f64; 4],
+            w: [*const f64; 3],
+            off: usize,
+            sign: __m512i,
+            inv: bool,
+        ) {
+            let (s0, s1, s2, s3) = (s[0].add(off), s[1].add(off), s[2].add(off), s[3].add(off));
+            let (p0, p1, p2, p3) = (p[0].add(off), p[1].add(off), p[2].add(off), p[3].add(off));
+            let (w1, w2, w3) = (w[0].add(off), w[1].add(off), w[2].add(off));
+            if !inv {
+                let (x0, x1) = (_mm512_loadu_pd(s0), _mm512_loadu_pd(s1));
+                let ((t0, t2), (t1, d)) = if ZP {
+                    ((x0, x0), (x1, x1))
+                } else {
+                    let (x2, x3) = (_mm512_loadu_pd(s2), _mm512_loadu_pd(s3));
+                    ((_mm512_add_pd(x0, x2), _mm512_sub_pd(x0, x2)), (_mm512_add_pd(x1, x3), _mm512_sub_pd(x1, x3)))
+                };
+                let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                _mm512_storeu_pd(p0, _mm512_add_pd(t0, t1));
+                _mm512_storeu_pd(p1, avx512_cmul_aos::<SAFE>(_mm512_sub_pd(t0, t1), w2, false));
+                _mm512_storeu_pd(p2, avx512_cmul_aos::<SAFE>(_mm512_add_pd(t2, t3), w1, false));
+                _mm512_storeu_pd(p3, avx512_cmul_aos::<SAFE>(_mm512_sub_pd(t2, t3), w3, false));
+            } else {
+                let x0 = _mm512_loadu_pd(s0);
+                let a1 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(s1), w2, true);
+                let a2 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(s2), w1, true);
+                let a3 = avx512_cmul_aos::<SAFE>(_mm512_loadu_pd(s3), w3, true);
+                let (t0, t1) = (_mm512_add_pd(x0, a1), _mm512_sub_pd(x0, a1));
+                let (t2, d) = (_mm512_add_pd(a2, a3), _mm512_sub_pd(a2, a3));
+                let t3 = avx512_xor_sign(_mm512_permute_pd::<0x55>(d), sign);
+                _mm512_storeu_pd(p0, _mm512_add_pd(t0, t2));
+                _mm512_storeu_pd(p1, _mm512_add_pd(t1, t3));
+                _mm512_storeu_pd(p2, _mm512_sub_pd(t0, t2));
+                _mm512_storeu_pd(p3, _mm512_sub_pd(t1, t3));
+            }
+        }
+
+        let sign = avx512_i_sign(inv);
+        let s = [src[0] as *const f64, src[1] as *const f64, src[2] as *const f64, src[3] as *const f64];
+        let p = [dst[0] as *mut f64, dst[1] as *mut f64, dst[2] as *mut f64, dst[3] as *mut f64];
+        let w = [w[0] as *const f64, w[1] as *const f64, w[2] as *const f64];
+        let end = 2 * len;
+        let mut off = 0;
+        // Two 64 B steps (8 butterflies) per iter: first uses load-port vmovddup; second uses 64 B load (0 OOB).
+        while off < end {
+            step::<false, ZP>(s, p, w, off, sign, inv);
+            step::<true, ZP>(s, p, w, off + 8, sign, inv);
+            off += 16;
         }
         true
     }

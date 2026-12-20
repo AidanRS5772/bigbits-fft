@@ -1857,7 +1857,7 @@ fn test_quad_fast_kernels_match_generic_bit_for_bit() {
     // as `cmul` does), except on AVX2+FMA, whose `avx2_cmul_aos` rounds the other product of each
     // fused pair (`bound.rs` audits it) and is held to rounding error.
     let agree = |name: &str, fast: &[Complex], generic: &[Complex]| {
-        if name == "AVX2+FMA" {
+        if matches!(name, "AVX2+FMA" | "AVX-512F") {
             max_diff(fast, generic) / max_norm(generic) < 1e-14
         } else {
             same_bits(fast, generic)
