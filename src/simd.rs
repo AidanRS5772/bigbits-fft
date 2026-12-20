@@ -4144,6 +4144,123 @@ impl Lanes for Avx512 {
             _ => unreachable!(),
         }
     }
+    // --- O1: 8-limb AVX-512 scale, magic-bias round, 8x4 transpose, and carry ---
+    #[inline(always)]
+    unsafe fn scale_and_accumulate_4<const MODE: u8>(
+        coefs: *const f64,
+        out: *mut u64,
+        n_limbs: usize,
+        inv_s: f64,
+        carry: &mut i64,
+        metric: &mut f64,
+    ) -> bool {
+        use core::arch::x86_64::*;
+        use super::product::carry_limb;
+        debug_assert!(n_limbs.is_multiple_of(4));
+        let inv = Self::splat(inv_s);
+        let magic = Self::splat(ROUND_MAGIC);
+        let mask52 = _mm512_set1_epi64((1i64 << 52) - 1);
+        let mask16 = _mm512_set1_epi64(0xFFFF);
+        let mask32 = _mm512_set1_epi64(0xFFFF_FFFF);
+        // Bias of u_k = d_k + 2^51 is 2^51 + ((1<<3)+(1<<19)+(1<<35))*2^64.
+        let bias_b = _mm512_set1_epi64(1i64 << 19);
+        let bias_hi = _mm512_set1_epi64((1i64 << 3) | (1i64 << 19) | (1i64 << 35));
+
+        #[repr(C, align(64))]
+        struct Words<T>([T; 8]);
+        let (mut los, mut his) = (Words([0u64; 8]), Words([0i64; 8]));
+        let mut c = *carry;
+        let mut k = 0;
+        let mut dmax = Self(_mm512_setzero_pd());
+        while k + 8 <= n_limbs {
+            let p = coefs.add(4 * k);
+            let (x0, x1, x2, x3) = (Self::load(p), Self::load(p.add(8)), Self::load(p.add(16)), Self::load(p.add(24)));
+            let (v0, v1, v2, v3) = (x0.fmadd(inv, magic), x1.fmadd(inv, magic), x2.fmadd(inv, magic), x3.fmadd(inv, magic));
+            if MODE == SCALE_DIST {
+                let d0 = x0.vmul(inv).vsub(v0.vsub(magic)).vabs().0;
+                let d1 = x1.vmul(inv).vsub(v1.vsub(magic)).vabs().0;
+                let d2 = x2.vmul(inv).vsub(v2.vsub(magic)).vabs().0;
+                let d3 = x3.vmul(inv).vsub(v3.vsub(magic)).vabs().0;
+                dmax = Self(_mm512_max_pd(_mm512_max_pd(dmax.0, _mm512_max_pd(d0, d1)), _mm512_max_pd(d2, d3)));
+            } else if MODE == SCALE_GUARD {
+                let m01 = x0.vabs().vmax(x1.vabs());
+                let m23 = x2.vabs().vmax(x3.vabs());
+                dmax = dmax.vmax(m01.vmax(m23));
+            }
+            let r0 = _mm512_and_si512(_mm512_castpd_si512(v0.0), mask52);
+            let r1 = _mm512_and_si512(_mm512_castpd_si512(v1.0), mask52);
+            let r2 = _mm512_and_si512(_mm512_castpd_si512(v2.0), mask52);
+            let r3 = _mm512_and_si512(_mm512_castpd_si512(v3.0), mask52);
+
+            // Transpose 8 limbs x 4 digits in 8 shuffles; limb order in u0..u3 is [0, 2, 1, 3, 4, 6, 5, 7].
+            let t0 = _mm512_unpacklo_epi64(r0, r1);
+            let t1 = _mm512_unpackhi_epi64(r0, r1);
+            let t2 = _mm512_unpacklo_epi64(r2, r3);
+            let t3 = _mm512_unpackhi_epi64(r2, r3);
+            let u0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+            let u2 = _mm512_shuffle_i64x2::<0xDD>(t0, t2);
+            let u1 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+            let u3 = _mm512_shuffle_i64x2::<0xDD>(t1, t3);
+
+            let a = _mm512_add_epi64(u0, _mm512_slli_epi64::<16>(_mm512_and_si512(u1, mask16)));
+            let b = _mm512_sub_epi64(
+                _mm512_add_epi64(
+                    _mm512_add_epi64(u2, _mm512_srli_epi64::<16>(u1)),
+                    _mm512_slli_epi64::<16>(_mm512_and_si512(u3, mask16)),
+                ),
+                bias_b,
+            );
+            let b2 = _mm512_add_epi64(b, _mm512_srli_epi64::<32>(a));
+            let lo_v = _mm512_or_si512(_mm512_and_si512(a, mask32), _mm512_slli_epi64::<32>(b2));
+            let hi_v = _mm512_sub_epi64(
+                _mm512_add_epi64(_mm512_srli_epi64::<16>(u3), _mm512_srli_epi64::<32>(b2)),
+                bias_hi,
+            );
+
+            // Store to aligned stack and read via volatile loads so the carry chain uses load ports
+            // instead of Port-5 vector extracts.
+            _mm512_store_si512(los.0.as_mut_ptr() as *mut _, lo_v);
+            _mm512_store_si512(his.0.as_mut_ptr() as *mut _, hi_v);
+            let (lp, hp) = (los.0.as_ptr(), his.0.as_ptr());
+            let dst = out.add(k);
+            *dst = carry_limb((lp.read_volatile(), hp.read_volatile()), &mut c);
+            *dst.add(1) = carry_limb((lp.add(2).read_volatile(), hp.add(2).read_volatile()), &mut c);
+            *dst.add(2) = carry_limb((lp.add(1).read_volatile(), hp.add(1).read_volatile()), &mut c);
+            *dst.add(3) = carry_limb((lp.add(3).read_volatile(), hp.add(3).read_volatile()), &mut c);
+            *dst.add(4) = carry_limb((lp.add(4).read_volatile(), hp.add(4).read_volatile()), &mut c);
+            *dst.add(5) = carry_limb((lp.add(6).read_volatile(), hp.add(6).read_volatile()), &mut c);
+            *dst.add(6) = carry_limb((lp.add(5).read_volatile(), hp.add(5).read_volatile()), &mut c);
+            *dst.add(7) = carry_limb((lp.add(7).read_volatile(), hp.add(7).read_volatile()), &mut c);
+            k += 8;
+        }
+        *carry = c;
+        if MODE == SCALE_DIST {
+            let mut lanes = [0.0f64; 8];
+            _mm512_storeu_pd(lanes.as_mut_ptr(), dmax.0);
+            let mut m = *metric;
+            let mut i = 0;
+            while i < 8 {
+                m = m.max(lanes[i]);
+                i += 1;
+            }
+            *metric = m;
+        } else if MODE == SCALE_GUARD {
+            let mut lanes = [0.0f64; 8];
+            _mm512_storeu_pd(lanes.as_mut_ptr(), dmax.0);
+            let mut m = *metric;
+            let mut i = 0;
+            while i < 8 {
+                m = max_nan(m, lanes[i]);
+                i += 1;
+            }
+            *metric = m;
+        }
+        if k < n_limbs {
+            debug_assert_eq!(n_limbs - k, 4);
+            <Avx2 as Lanes>::scale_and_accumulate_4::<MODE>(coefs.add(4 * k), out.add(k), 4, inv_s, carry, metric);
+        }
+        true
+    }
 }
 
 // Compile-time / runtime architecture dispatch (`by_arch!`).

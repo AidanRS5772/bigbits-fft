@@ -1744,14 +1744,19 @@ fn test_simd_scale_and_accumulate_matches_i128() {
                 }
             }
         }
-        // `SCALE_GUARD` propagates NaN from every single coefficient slot in a 4-limb (16-coef) block.
-        for bad in 0..16 {
-            let mut coefs = [1.0f64; 16];
-            coefs[bad] = f64::NAN;
-            let mut out = [0u64; 4];
-            let (mut c, mut metric) = (0i64, 0.0f64);
-            let ran = unsafe { V::scale_and_accumulate_4::<SCALE_GUARD>(coefs.as_ptr(), out.as_mut_ptr(), 4, 1.0 / 64.0, &mut c, &mut metric) };
-            assert!(ran && metric.is_nan(), "{name}: SCALE_GUARD dropped NaN at lane {bad}");
+        // `SCALE_GUARD` propagates NaN from every single coefficient slot in a 4-limb (16-coef) block
+        // and, for 8-lane backends, an 8-limb (32-coef) and 12-limb (48-coef) block.
+        for block_limbs in [4usize, 8, 12] {
+            for bad in 0..4 * block_limbs {
+                let mut coefs = vec![1.0f64; 4 * block_limbs];
+                coefs[bad] = f64::NAN;
+                let mut out = vec![0u64; block_limbs];
+                let (mut c, mut metric) = (0i64, 0.0f64);
+                let ran = unsafe {
+                    V::scale_and_accumulate_4::<SCALE_GUARD>(coefs.as_ptr(), out.as_mut_ptr(), block_limbs, 1.0 / 64.0, &mut c, &mut metric)
+                };
+                assert!(ran && metric.is_nan(), "{name}: SCALE_GUARD dropped NaN at lane {bad} of {block_limbs} limbs");
+            }
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -1764,6 +1769,15 @@ fn test_simd_scale_and_accumulate_matches_i128() {
         if std::arch::is_x86_feature_detected!("fma") {
             check::<crate::simd::Avx2>("AVX2+FMA");
         }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn check_avx512() {
+            check::<crate::simd::Avx512>("AVX-512F");
+        }
+        // SAFETY: guarded by `is_x86_feature_detected!("avx512f")`.
+        unsafe { check_avx512() };
     }
 }
 
