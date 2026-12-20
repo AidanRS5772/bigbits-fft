@@ -974,6 +974,25 @@ fn test_fused_pairs_keep_tables_apart() {
             (9 << 13, 1 << 13),
             (45 << 10, 1 << 10),
         ]);
+        use crate::simd::Avx512;
+        for d in [0, 64, 511, 3585, 4032, 4096, 8192 + 100, 12_288] {
+            assert!(!at::<Avx512>(d), "AVX-512: a table {d} bytes past the data shares its sets");
+        }
+        for d in [512, 1984, 2048, 3584, 4096 + 1024, 16_384 + 3000] {
+            assert!(at::<Avx512>(d), "AVX-512: a table {d} bytes past the data is apart from it");
+        }
+        let (min_h, max_h) = (<Avx512 as Lanes>::PASS9_MIN_H, <Avx512 as Lanes>::PASS9_MAX_H);
+        assert!(max_h > 0 && (max_h >= min_h) == std::hint::black_box(crate::simd::AVX512_PASS9));
+        check_pairs::<Avx512>(&[
+            (2304, 256),
+            (3456, 384),
+            (4608, 512),
+            (18_432, 2048),
+            (27_648, 3072),
+            (36_864, 4096),
+            (9 << 13, 1 << 13),
+            (45 << 10, 1 << 10),
+        ]);
     }
 }
 

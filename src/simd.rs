@@ -4295,6 +4295,92 @@ unsafe fn avx512_odd_loop<const R: usize, const ZP: bool, const PF: bool, const 
     }
 }
 
+// --- O11b: Experimental fused radix-9 outer pass (`pass_9_fast`) for AVX-512 ---
+//
+// One 64 B column of `transform::pass_9` at `p` (four AoS points per ZMM): `x[b][a]` at
+// `p + b * 3 s + a * s` `f64`s (`s = 2 h`), using `avx512_bfly3_aos` op for op so the output is
+// bit-identical to two `pass_odd_fast::<3>` passes. With 32 ZMM registers (9 data ZMMs live),
+// the entire column stays in registers with zero spills; stores run in reverse leg order to avoid
+// thrashing 8-way L1d AVX-512 cores (Zen 4/5, Skylake-X) as well as 12-way Emerald Rapids.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn avx512_pass9_step<const SAFE: bool, const ZP: bool, const INV: bool>(
+    p: *mut f64,
+    (w, w_in): (*const f64, *const f64),
+    s: usize,
+) {
+    use core::arch::x86_64::*;
+    let leg = 3 * s;
+    let mut x = [[_mm512_setzero_pd(); 3]; 3];
+    for (b, row) in x.iter_mut().enumerate() {
+        if !ZP || b < 2 {
+            for (a, v) in row.iter_mut().enumerate() {
+                *v = _mm512_loadu_pd(p.add(b * leg + a * s));
+            }
+        }
+    }
+    if INV {
+        for row in &mut x {
+            *row = avx512_bfly3_aos::<SAFE, false>(*row, w_in, s, true);
+        }
+    }
+    for a in 0..3 {
+        let col = avx512_bfly3_aos::<SAFE, ZP>([x[0][a], x[1][a], x[2][a]], w.add(a * s), leg, INV);
+        (x[0][a], x[1][a], x[2][a]) = (col[0], col[1], col[2]);
+    }
+    if !INV {
+        for row in &mut x {
+            *row = avx512_bfly3_aos::<SAFE, false>(*row, w_in, s, false);
+        }
+    }
+    for (b, row) in x.iter().enumerate().rev() {
+        for (a, v) in row.iter().enumerate().rev() {
+            _mm512_storeu_pd(p.add(b * leg + a * s), *v);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx512_pass9_loop<const ZP: bool, const INV: bool>(
+    buf: *mut Complex,
+    total: usize,
+    len: usize,
+    leg: usize,
+    tw: *const Complex,
+    tw_in: *const Complex,
+    (from, to): (usize, usize),
+) {
+    let s = 2 * (leg / 3);
+    let (w, w_in) = (tw as *const f64, tw_in as *const f64);
+    let (start, end) = (2 * from, 2 * to);
+    let mut block = 0;
+    while block < total {
+        let base = buf.add(block) as *mut f64;
+        let mut off = start;
+        while off < end {
+            avx512_pass9_step::<false, ZP, INV>(base.add(off), (w.add(off), w_in.add(off)), s);
+            avx512_pass9_step::<true, ZP, INV>(base.add(off + 8), (w.add(off + 8), w_in.add(off + 8)), s);
+            off += 16;
+        }
+        if ZP {
+            break;
+        }
+        block += len;
+    }
+}
+
+// Experimental production gate for AVX-512 fused radix-9 (`Avx512::PASS9_MIN_H`). Kept on its
+// own commit (`avx512-O11b`) for direct A/B verification on 12-way L1d Emerald Rapids and 8-way
+// Zen 4/5 hardware.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"), not(test)), allow(dead_code))]
+pub(crate) const AVX512_PASS9: bool = true;
+
 // --- O11a: AVX-512F vs AVX-512F+DQ+VL ops (FP-domain vxorpd/vandnotpd & hardware vcvtqq2pd) ---
 
 #[cfg(target_arch = "x86_64")]
@@ -4417,6 +4503,15 @@ impl<O: Avx512Ops> Lanes for Avx512<O> {
     const TOP_RADIX8: bool = true;
     const TOP_RADIX8_REACH: u32 = 2;
     const TOP_RADIX8_MIN_Q: usize = 16;
+    // Experimental fused radix-9 limits for x86 AVX-512 (4 KiB L1d set span, 48 KiB 12-way L1d
+    // and 2 MiB L2 on Emerald Rapids; 32 KiB 8-way L1d and 1 MiB L2 on Zen 4/5). At `h = 512`,
+    // 9 legs = 72 KiB > 48 KiB L1d and `16 h = 8 KiB` is a whole multiple of the 4 KiB set span;
+    // at `h = 4096`, data (576 KiB) + twiddles (512 KiB) stay inside L2.
+    const PASS9_MIN_H: usize = if AVX512_PASS9 { 512 } else { usize::MAX };
+    const PASS9_MAX_H: usize = 1 << 12;
+    const PASS9_FREE_H: usize = 0;
+    const PASS9_SET_SPAN: usize = 1 << 12;
+    const PASS9_GAP: usize = 512;
     #[inline(always)]
     fn splat(x: f64) -> Self {
         unsafe { Self::new(core::arch::x86_64::_mm512_set1_pd(x)) }
@@ -5015,6 +5110,35 @@ impl<O: Avx512Ops> Lanes for Avx512<O> {
         }
         true
     }
+    // --- O11b: Interleaved AoS 512-bit fused radix-9 outer pass ---
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_9_fast<const ZP: bool>(
+        buf: *mut Complex,
+        total: usize,
+        len: usize,
+        leg: usize,
+        tw: *const Complex,
+        tw_in: *const Complex,
+        range: (usize, usize),
+        inv: bool,
+    ) -> bool {
+        debug_assert!(
+            leg.is_multiple_of(3)
+                && (leg / 3).is_multiple_of(8)
+                && range.0 <= range.1
+                && range.1 <= leg / 3
+                && range.0.is_multiple_of(8)
+                && range.1.is_multiple_of(8)
+                && (!ZP || (!inv && total == len))
+        );
+        if !inv {
+            avx512_pass9_loop::<ZP, false>(buf, total, len, leg, tw, tw_in, range);
+        } else {
+            avx512_pass9_loop::<false, true>(buf, total, len, leg, tw, tw_in, range);
+        }
+        true
+    }
     // --- O8: Interleaved AoS 512-bit recombine_fast and cmul_scale_fast ---
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -5211,6 +5335,12 @@ impl<O: Avx512Ops> Lanes for Avx512<O> {
         true
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    let (min_h, span) = (<Avx512 as Lanes>::PASS9_MIN_H, <Avx512 as Lanes>::PASS9_SET_SPAN);
+    assert!(min_h > 3 * (span / 32) && <Avx512 as Lanes>::PASS9_FREE_H < min_h);
+};
 
 // Compile-time / runtime architecture dispatch (`by_arch!`).
 macro_rules! by_arch {

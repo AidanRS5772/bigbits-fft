@@ -1653,8 +1653,9 @@ unsafe fn pass_5<V: Lanes, D: FftDir, const ZP: bool>(
 // number of vectors: `fused_pairs`). A backend fuses
 // (`Lanes::PASS9_MAX_H`) only if its fused pass runs its `pass_3`'s op graph: this generic one where
 // `pass_3` is generic; NEON runs both as one-complex-per-register kernels (`Lanes::pass_9_fast`,
-// `pass_odd_fast::<3>`) of the same graph; AVX2+FMA's `pass_9_fast` runs its
-// `pass_odd_fast::<3>`'s butterfly (`avx2_bfly3_aos`), which rounds unlike this one.
+// `pass_odd_fast::<3>`) of the same graph; AVX2+FMA and AVX-512 `pass_9_fast` run their
+// `pass_odd_fast::<3>`'s butterfly (`avx2_bfly3_aos`/`avx512_bfly3_aos`), which rounds unlike this
+// one.
 //
 // Radix 25 (5 * 5) stays two passes: its 25 legs, `h` points apart, outnumber an L1 set's ways once
 // `h` is a large power of two. On the M1 a fused radix-25 sweep in registers measured 1.5-2.3x slower
