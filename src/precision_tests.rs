@@ -7,7 +7,8 @@ use crate::bound::{
     candidate_within, core_constant, costs_for_mode, error_bound, error_k, find_product_plan_for, force_product_costs,
     has_product_size, max_checked_norm_product, max_norm_product, norm_product, norm_within, operand_bound,
     product_costs, product_plan, product_plan_with, CostPlanner, ProductCostTable, ProductCosts, AVX2_FMA_COST,
-    AVX2_FMA_COSTS, CHECKED_NORM_LIMIT, COST_MARGIN_PCT, COST_TWOS, EXACT_NORM_LIMIT, NEON_FCMA_COST, NEON_FCMA_COSTS,
+    AVX2_FMA_COSTS, AVX512_COST, AVX512_COSTS, CHECKED_NORM_LIMIT, COST_MARGIN_PCT, COST_TWOS, EXACT_NORM_LIMIT,
+    NEON_FCMA_COST, NEON_FCMA_COSTS,
     NO_COSTS, transform_rhos, BETA, BETA_W, CMADD_ACC, CMADD_TERM, CSQR_GAMMA, GAMMA, MAX_CHECKED_SQUARE_LIMBS,
     MAX_SQUARE_LIMBS, MAX_VERIFIABLE_SQUARE_LIMBS, MU, MUL_SHIFT_ACC_TERM, MUL_SHIFT_FRESH, PLAIN_MUL_GEN_ACC,
     PLAIN_MUL_GEN_FRESH, PLAIN_SQR_GEN_ACC, PLAIN_SQR_GEN_FRESH, SHIFT_ACC_TERM, SHIFT_FRESH, SQR_SHIFT_ACC_TERM,
@@ -1488,7 +1489,7 @@ fn test_plans_stop_at_the_proven_boundary() {
 fn test_cost_plans_keep_every_public_answer() {
     let own = product_costs();
     check_cost_plans(own);
-    for costs in [&NEON_FCMA_COSTS, &AVX2_FMA_COSTS, &NO_COSTS] {
+    for costs in [&NEON_FCMA_COSTS, &AVX2_FMA_COSTS, &AVX512_COSTS, &NO_COSTS] {
         if !core::ptr::eq(costs, own) {
             force_product_costs(Some(costs));
             check_cost_plans(costs);
@@ -1611,6 +1612,7 @@ fn test_cost_table_follows_the_production_backend() {
         let want: &ProductCosts = match m {
             2 if neon => &NEON_FCMA_COSTS,
             4 if cfg!(target_arch = "x86_64") => &AVX2_FMA_COSTS,
+            8 if cfg!(target_arch = "x86_64") => &AVX512_COSTS,
             _ => &NO_COSTS,
         };
         assert!(core::ptr::eq(costs_for_mode(m), want), "mode {m}");
@@ -1621,10 +1623,13 @@ fn test_cost_table_follows_the_production_backend() {
     if cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(target_feature = "avx512f"))) {
         assert!(mode == 4 && core::ptr::eq(product_costs(), &AVX2_FMA_COSTS));
     }
-    // Both measured tables move plans and chunk lopsided products (`cost_sweep chunks` held the
+    if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
+        assert!(mode == 8 && core::ptr::eq(product_costs(), &AVX512_COSTS));
+    }
+    // Measured tables move plans and chunk lopsided products (`cost_sweep chunks` held the
     // chunk model on each); unmeasured backends do neither.
-    assert!(AVX2_FMA_COSTS.moves() && !NO_COSTS.moves() && NEON_FCMA_COSTS.moves());
-    assert!(NEON_FCMA_COSTS.chunked() && AVX2_FMA_COSTS.chunked() && !NO_COSTS.chunked());
+    assert!(AVX2_FMA_COSTS.moves() && AVX512_COSTS.moves() && !NO_COSTS.moves() && NEON_FCMA_COSTS.moves());
+    assert!(NEON_FCMA_COSTS.chunked() && AVX2_FMA_COSTS.chunked() && AVX512_COSTS.chunked() && !NO_COSTS.chunked());
     assert_eq!(ProductCostTable::chunks_active(), product_costs().chunked());
     let t = Tuning::default();
     let lens = [(30, 30), (90, 90), (3456, 3456)];
@@ -1653,7 +1658,11 @@ fn test_cost_table_follows_the_production_backend() {
 #[test]
 fn test_cost_tables_print_as_bound_rs_writes_them() {
     let source = include_str!("bound.rs");
-    for (table, name) in [(NEON_FCMA_COST, "NEON_FCMA_COST"), (AVX2_FMA_COST, "AVX2_FMA_COST")] {
+    for (table, name) in [
+        (NEON_FCMA_COST, "NEON_FCMA_COST"),
+        (AVX2_FMA_COST, "AVX2_FMA_COST"),
+        (AVX512_COST, "AVX512_COST"),
+    ] {
         let text = ProductCostTable(table).to_rust(name);
         assert!(source.contains(&text), "{text}");
         assert_eq!(ProductCostTable::parse(&text), Ok(ProductCostTable(table)));

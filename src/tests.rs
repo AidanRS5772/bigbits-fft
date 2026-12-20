@@ -2304,11 +2304,11 @@ fn test_chunked_products_skew_with_their_plans() {
 // square. Every choice is guaranteed, fits the plan's scratch and takes at least two chunks.
 #[test]
 fn test_chunk_model_choices() {
-    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, product_costs, AVX2_FMA_COSTS, NEON_FCMA_COSTS};
+    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, product_costs, AVX2_FMA_COSTS, AVX512_COSTS, NEON_FCMA_COSTS};
     use crate::bound::{CHUNK_MIN_LIMBS, CHUNK_MIN_RATIO};
     use crate::size::size_parts;
     let t = Tuning::default();
-    for forced in [None, Some(&NEON_FCMA_COSTS), Some(&AVX2_FMA_COSTS)] {
+    for forced in [None, Some(&NEON_FCMA_COSTS), Some(&AVX2_FMA_COSTS), Some(&AVX512_COSTS)] {
         force_product_costs(forced);
         let measured = product_costs().chunked();
         assert!(measured || forced.is_none());
@@ -2342,11 +2342,11 @@ fn test_chunk_model_choices() {
 // table and, forced on this thread, the M1 table on every target.
 #[test]
 fn test_chunk_search_matches_a_full_walk() {
-    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, may_chunk, product_costs, NEON_FCMA_COSTS};
+    use crate::bound::{chunk_holds, chunk_plan, force_product_costs, may_chunk, product_costs, AVX512_COSTS, NEON_FCMA_COSTS};
     use crate::bound::CHUNK_MARGIN_PCT;
     use crate::size::{size_parts, FFT_ODD_PARTS};
     let t = Tuning::default();
-    for forced in [None, Some(&NEON_FCMA_COSTS)] {
+    for forced in [None, Some(&NEON_FCMA_COSTS), Some(&AVX512_COSTS)] {
         force_product_costs(forced);
         let costs = product_costs();
         let mut sizes: Vec<(usize, usize, u32, u128)> = (0..FFT_ODD_PARTS.len())

@@ -1374,6 +1374,25 @@ pub(crate) const AVX2_FMA_COST: CostTable = [
     /* 45 */ [7252, 2878, 3526, 2762, 3236, 3310, 3681, 4063, 4609, 4883, 5225, 5754, 6574, 7617, 8574,    0,    0,    0,    0,    0,    0],
 ];
 
+// x86-64 on the AVX-512 kernels (dispatch mode 8): measured on GCP c4-standard-8 (Intel Xeon
+// Platinum 8581C, Emerald Rapids, 16 to 65,536 limbs) by `examples/cost_sweep`, with boundary
+// columns (8..15 and >65,536 limbs) provisionally scaled from `AVX2_FMA_COST` until a full
+// 8..2^20 post-O1-O5 `examples/cost_sweep -- table` refresh on AVX-512 hardware. `cost_sweep chunks`
+// verified every chunked shape 1.15-1.76x faster with worst model optimism +6.6% (< CHUNK_MARGIN_PCT).
+pub(crate) const AVX512_COST: CostTable = [
+    // twos: 0     1     2     3     4     5     6     7     8     9    10    11    12    13    14    15    16    17    18    19    20
+    /*  1 */ [   0,    0,    0, 2242, 1592, 1149, 1009,  985, 1005, 1074, 1133, 1268, 1404, 1443, 1676, 1974, 2649, 2933, 3535, 3807, 4331],
+    /*  3 */ [   0,    0, 2576, 1366, 1260, 1094, 1121, 1129, 1210, 1285, 1395, 1488, 1669, 1856, 2397, 2629, 3122, 3389, 3890,    0,    0],
+    /*  5 */ [   0, 1598, 1436, 1204, 1202, 1081, 1137, 1154, 1251, 1323, 1399, 1509, 1772, 2105, 2435, 2673, 3215, 3315,    0,    0,    0],
+    /*  7 */ [   0, 1268, 1199, 1115, 1179, 1103, 1158, 1184, 1282, 1337, 1419, 1563, 1922, 2308, 2726, 2983, 3439, 3648,    0,    0,    0],
+    /*  9 */ [5858, 2628, 1209, 1100, 1199, 1158, 1235, 1277, 1420, 1491, 1584, 1747, 2146, 2364, 2847, 3155, 3657,    0,    0,    0,    0],
+    /* 15 */ [6533, 2473, 1091, 1080, 1236, 1182, 1268, 1328, 1431, 1508, 1623, 1933, 2533, 2936, 3559, 3761, 4165,    0,    0,    0,    0],
+    /* 21 */ [3524, 2323, 1061, 1088, 1239, 1211, 1312, 1358, 1443, 1554, 1721, 2110, 2342, 2781, 3115, 3320,    0,    0,    0,    0,    0],
+    /* 25 */ [3085, 2603, 1057, 1095, 1243, 1219, 1325, 1361, 1453, 1537, 1763, 2237, 2583, 2907, 3421, 3535,    0,    0,    0,    0,    0],
+    /* 27 */ [2823, 2261, 1082, 1153, 1306, 1291, 1440, 1513, 1595, 1703, 1957, 2476, 2808, 3255, 3762, 4030,    0,    0,    0,    0,    0],
+    /* 45 */ [2798, 2250, 1117, 1165, 1334, 1346, 1467, 1505, 1622, 1804, 2209, 2433, 2779, 3220, 3625,    0,    0,    0,    0,    0,    0],
+];
+
 // The backends' tables, each with its `may_move` mask and chunk frontier built at compile time. The
 // chunk model ("Chunked lopsided products": a chunk costs three quarters of a `mul` on its size,
 // `CHUNK_MARGIN_PCT`, `CHUNK_MIN_LIMBS`, `CHUNK_MIN_RATIO`) was calibrated on the M1 and holds on
@@ -1383,19 +1402,20 @@ pub(crate) const AVX2_FMA_COST: CostTable = [
 // (generic build).
 pub(crate) static NEON_FCMA_COSTS: ProductCosts = ProductCosts::new(NEON_FCMA_COST, true);
 pub(crate) static AVX2_FMA_COSTS: ProductCosts = ProductCosts::new(AVX2_FMA_COST, true);
+pub(crate) static AVX512_COSTS: ProductCosts = ProductCosts::new(AVX512_COST, true);
 // Unmeasured backends: every plan is the least size, and nothing is chunked. The `const` tier
 // queries plan on it.
 pub(crate) static NO_COSTS: ProductCosts = ProductCosts::new([[0; COST_TWOS]; FFT_ODD_PARTS.len()], false);
 
 // The table of the backend `Product`'s kernels run on in this process (`by_arch!`'s mode), for
-// mode `dispatch`: AArch64 NEON with `fcma` (2, fixed at compile time), x86-64 AVX2+FMA (4, fixed
-// at compile time or chosen at run time); none elsewhere (AVX-512F builds, AVX2 without FMA, NEON
-// without `fcma`, wasm, scalar).
+// mode `dispatch`: AArch64 NEON with `fcma` (2, fixed at compile time), x86-64 AVX2+FMA (4) and
+// AVX-512 (8); none elsewhere (AVX2 without FMA, NEON without `fcma`, wasm, scalar).
 #[inline(always)]
 pub(crate) const fn costs_for_mode(dispatch: usize) -> &'static ProductCosts {
     match dispatch {
         2 if cfg!(all(target_arch = "aarch64", target_feature = "fcma")) => &NEON_FCMA_COSTS,
         4 if cfg!(target_arch = "x86_64") => &AVX2_FMA_COSTS,
+        8 if cfg!(target_arch = "x86_64") => &AVX512_COSTS,
         _ => &NO_COSTS,
     }
 }
@@ -1454,6 +1474,8 @@ impl ProductCostTable {
             Some("NEON_FCMA_COST")
         } else if core::ptr::eq(costs, &AVX2_FMA_COSTS) {
             Some("AVX2_FMA_COST")
+        } else if core::ptr::eq(costs, &AVX512_COSTS) {
+            Some("AVX512_COST")
         } else {
             None
         };
