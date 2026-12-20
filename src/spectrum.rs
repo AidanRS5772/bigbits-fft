@@ -2256,8 +2256,8 @@ unsafe fn fill_twist_test_on<V: Lanes>(out: &mut [Complex], d: usize, scale: f64
     let n = out.len();
     let (part, twos) = size_parts(n).expect("valid transform size");
     let run = twist_run.min(1usize << twos);
-    let mut t_buf = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN];
-    let t_run = &mut t_buf[..run];
+    let mut t_buf = AlignedTwistRun([MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN]);
+    let t_run = &mut t_buf.0[..run];
     let mut bases_slot = MaybeUninit::<ShiftBases>::uninit();
     init_shift_bases(&mut bases_slot, n, part, twos, t_run, d, scale);
     let bases = bases_slot.assume_init_ref();
@@ -2292,6 +2292,10 @@ unsafe fn fill_twist_test_on<V: Lanes>(out: &mut [Complex], d: usize, scale: f64
 #[cfg(test)]
 by_arch!(fn fill_twist_test<>(out: &mut [Complex], d: usize, scale: f64, twist_run: usize) => fill_twist_test_on);
 
+// 64-byte aligned twist run buffer so 512-bit ZMM loads avoid cache-line splits.
+#[repr(C, align(64))]
+struct AlignedTwistRun([MaybeUninit<Complex>; MAX_TWIST_RUN]);
+
 // The twists of a shifted limb term (`limb.rs`, `product::recombine_shift`), by position: `scale *
 // w_n^(d k)` at the stages'-order positions of `n` points, one of `ShiftBases`'s runs at a time, each
 // run's the bits `twist_factors_for_test` has there (the same ops, `<= BETA_W` from exact). No table:
@@ -2301,20 +2305,20 @@ pub(crate) struct RunTwists {
     run: usize,
     // The run held in `buf` (`usize::MAX`: none yet).
     filled: usize,
-    t_run: [MaybeUninit<Complex>; MAX_TWIST_RUN],
-    buf: [MaybeUninit<Complex>; MAX_TWIST_RUN],
+    t_run: AlignedTwistRun,
+    buf: AlignedTwistRun,
 }
 
 // Per-worker cache of the last materialized twist run for parallel `&RunTwists::at_with`.
 pub(crate) struct TwistCursor {
     filled: usize,
-    buf: [MaybeUninit<Complex>; MAX_TWIST_RUN],
+    buf: AlignedTwistRun,
 }
 
 impl TwistCursor {
     #[inline(always)]
     pub(crate) fn new() -> Self {
-        TwistCursor { filled: usize::MAX, buf: [MaybeUninit::uninit(); MAX_TWIST_RUN] }
+        TwistCursor { filled: usize::MAX, buf: AlignedTwistRun([MaybeUninit::uninit(); MAX_TWIST_RUN]) }
     }
 }
 
@@ -2332,7 +2336,7 @@ impl RunTwists {
         // SAFETY: every field is written before `assume_init_mut`, but `t_run[run..]` and `buf`, which
         // are `MaybeUninit`; `bases` is written in place through a `MaybeUninit` view of it.
         unsafe {
-            let t_run = &mut (*p).t_run;
+            let t_run = &mut (*p).t_run.0;
             let bases = &mut *((&raw mut (*p).bases) as *mut MaybeUninit<ShiftBases>);
             init_shift_bases(bases, n, part, twos, &mut t_run[..run], d, scale);
             (&raw mut (*p).run).write(run);
@@ -2356,7 +2360,7 @@ impl RunTwists {
         let p = run_idx * run;
         let base = bases.base::<V>(p / bases.core, (p % bases.core) / run);
         let bv = (V::splat(base.re), V::splat(base.im));
-        let tp = self.t_run.as_ptr() as *const Complex;
+        let tp = self.t_run.0.as_ptr() as *const Complex;
         let tf = tp as *const f64;
         let whole = run - run % V::N;
         let mut i = 0;
@@ -2377,11 +2381,11 @@ impl RunTwists {
         let run = self.run;
         let run_idx = p / run;
         if run_idx != self.filled {
-            let dst = self.buf.as_mut_ptr() as *mut Complex;
+            let dst = self.buf.0.as_mut_ptr() as *mut Complex;
             self.fill_run::<V>(run_idx, dst);
             self.filled = run_idx;
         }
-        (self.buf.as_ptr() as *const Complex).add(p % run)
+        (self.buf.0.as_ptr() as *const Complex).add(p % run)
     }
 
     // Shared-read variant of `at`, materializing into caller-owned `cursor` (for parallel workers).
@@ -2390,11 +2394,11 @@ impl RunTwists {
         let run = self.run;
         let run_idx = p / run;
         if run_idx != cursor.filled {
-            let dst = cursor.buf.as_mut_ptr() as *mut Complex;
+            let dst = cursor.buf.0.as_mut_ptr() as *mut Complex;
             self.fill_run::<V>(run_idx, dst);
             cursor.filled = run_idx;
         }
-        (cursor.buf.as_ptr() as *const Complex).add(p % run)
+        (cursor.buf.0.as_ptr() as *const Complex).add(p % run)
     }
 }
 
@@ -2597,8 +2601,8 @@ fn add_shifted_par<
     let n = acc.len();
     let (part, twos) = size_parts(n).expect("valid transform size");
     let run = tuning.twist_run.min(1usize << twos);
-    let mut t_buf = [MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN];
-    let t_run = &mut t_buf[..run];
+    let mut t_buf = AlignedTwistRun([MaybeUninit::<Complex>::uninit(); MAX_TWIST_RUN]);
+    let t_run = &mut t_buf.0[..run];
     let mut bases_slot = MaybeUninit::<ShiftBases>::uninit();
     init_shift_bases(&mut bases_slot, n, part, twos, t_run, d, scale);
     // SAFETY: `init_shift_bases` initializes all fields of `bases_slot` and `t_run[..run]`.

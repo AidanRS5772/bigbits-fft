@@ -4338,21 +4338,53 @@ impl Lanes for Avx512 {
         _mm512_storeu_pd(p.sub(6), _mm512_shuffle_f64x2::<0x1B>(lo, lo));
         _mm512_storeu_pd(p.sub(14), _mm512_shuffle_f64x2::<0x1B>(hi, hi));
     }
-    // Memory order (the default would follow `store_complex`'s `[0, 4, 1, 5, ...]`): each 256-bit
-    // half is written as in the AVX2 override. `load_i64_vec` keeps the lane-by-lane default
-    // (AVX-512F has no `i64 -> f64` convert without DQ).
+    // --- O7: Pure 512-bit memory-order real->complex store and 8-wide i64 loader ---
+    // Two masked `vpermpd {k1}{z}` write 8 real lanes as 8 `Complex { re, im: +0.0 }` via two 64 B
+    // ZMM stores (no 256-bit extracts or splits).
     #[inline(always)]
     unsafe fn store_real_as_complex(dst: *mut Complex, re: Self) {
         use core::arch::x86_64::*;
-        let z = _mm256_setzero_pd();
         let p = dst as *mut f64;
-        let (a, b) = (_mm512_castpd512_pd256(re.0), _mm512_extractf64x4_pd::<1>(re.0));
-        let (alo, ahi) = (_mm256_unpacklo_pd(a, z), _mm256_unpackhi_pd(a, z));
-        let (blo, bhi) = (_mm256_unpacklo_pd(b, z), _mm256_unpackhi_pd(b, z));
-        _mm256_storeu_pd(p, _mm256_permute2f128_pd::<0x20>(alo, ahi));
-        _mm256_storeu_pd(p.add(4), _mm256_permute2f128_pd::<0x31>(alo, ahi));
-        _mm256_storeu_pd(p.add(8), _mm256_permute2f128_pd::<0x20>(blo, bhi));
-        _mm256_storeu_pd(p.add(12), _mm256_permute2f128_pd::<0x31>(blo, bhi));
+        let idx0 = _mm512_set_epi64(0, 3, 0, 2, 0, 1, 0, 0);
+        let idx1 = _mm512_set_epi64(0, 7, 0, 6, 0, 5, 0, 4);
+        _mm512_storeu_pd(p, _mm512_maskz_permutexvar_pd(0x55, idx0, re.0));
+        _mm512_storeu_pd(p.add(8), _mm512_maskz_permutexvar_pd(0x55, idx1, re.0));
+    }
+    #[inline(always)]
+    unsafe fn load_i64_vec(src: *const i64) -> (Self, u64) {
+        use core::arch::x86_64::*;
+        #[cfg(target_feature = "avx512dq")]
+        {
+            let v = _mm512_loadu_si512(src as *const _);
+            let f = _mm512_cvtepi64_pd(v);
+            let abs_v = _mm512_abs_epi64(v);
+            let big = _mm512_cmpgt_epu64_mask(abs_v, _mm512_set1_epi64(1i64 << 53));
+            let nz = _mm512_test_epi64_mask(v, v);
+            let hint = if big != 0 { (1u64 << 53) + 1 } else { u64::from(nz != 0) };
+            (Avx512(f), hint)
+        }
+        #[cfg(not(target_feature = "avx512dq"))]
+        {
+            const EXP_2_52: i64 = 0x4330_0000_0000_0000;
+            let v = _mm512_loadu_si512(src as *const _);
+            let shifted = _mm512_add_epi64(v, _mm512_set1_epi64(1i64 << 51));
+            if _mm512_test_epi64_mask(shifted, _mm512_set1_epi64(!((1i64 << 52) - 1))) == 0 {
+                let biased = _mm512_castsi512_pd(_mm512_or_si512(shifted, _mm512_set1_epi64(EXP_2_52)));
+                let magic = _mm512_set1_pd(f64::from_bits(EXP_2_52 as u64) + (1u64 << 51) as f64);
+                let hint = u64::from(_mm512_test_epi64_mask(v, v) != 0);
+                return (Avx512(_mm512_sub_pd(biased, magic)), hint);
+            }
+            let mut tmp = [0.0f64; 8];
+            let mut or_abs = 0u64;
+            let mut j = 0;
+            while j < 8 {
+                let x = *src.add(j);
+                or_abs |= x.unsigned_abs();
+                tmp[j] = x as f64;
+                j += 1;
+            }
+            (Avx512(_mm512_loadu_pd(tmp.as_ptr())), or_abs)
+        }
     }
     // `store_complex`'s unpacks give points `[0 | 1 | 2 | 3]` and `[4 | 5 | 6 | 7]` by 128-bit
     // lane; each 256-bit half is written as in the AVX2 override.
