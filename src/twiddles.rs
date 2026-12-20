@@ -302,7 +302,7 @@ impl RootOracle {
 
 // `a * (b_hi + b_lo)` for `V::N` deinterleaved lanes -> `((re, re_tail), (im, im_tail))`.
 #[inline(always)]
-unsafe fn dd_product_parts_v<V: Lanes>(bhr: V, bhi: V, blr: V, bli: V, a: DdC) -> ((V, V), (V, V)) {
+pub(crate) unsafe fn dd_product_parts_v<V: Lanes>(bhr: V, bhi: V, blr: V, bli: V, a: DdC) -> ((V, V), (V, V)) {
     let (ahr, alr, ahi, ali) = (V::splat(a.re.hi), V::splat(a.re.lo), V::splat(a.im.hi), V::splat(a.im.lo));
     let (p1, e1) = V::two_prod(bhr, ahr);
     let (p2, e2) = V::two_prod(bhi, ahi);
@@ -318,7 +318,7 @@ unsafe fn dd_product_parts_v<V: Lanes>(bhr: V, bhi: V, blr: V, bli: V, a: DdC) -
 }
 
 #[inline(always)]
-unsafe fn mul_dd_lanes<V: Lanes, const KEEP_LO: bool>(
+pub(crate) unsafe fn mul_dd_lanes<V: Lanes, const KEEP_LO: bool>(
     hi: *const Complex,
     lo: *const Complex,
     a: DdC,
@@ -346,6 +346,9 @@ pub(crate) unsafe fn dd_products_on<V: Lanes>(n: usize, (hi, lo): (*const Comple
         mul_dd_lanes::<V, true>(hi.add(i), lo.add(i), a, dh.add(i), dl.add(i));
         i += V::N;
     }
+    if V::N == 8 && n - i >= 4 && V::dd_products_half(hi.add(i), lo.add(i), a, dh.add(i), dl.add(i)) {
+        i += 4;
+    }
     while i < n {
         mul_dd_lanes::<f64, true>(hi.add(i), lo.add(i), a, dh.add(i), dl.add(i));
         i += 1;
@@ -365,6 +368,9 @@ pub(crate) unsafe fn round_products_raw_on<V: Lanes>(
     while i < whole {
         mul_dd_lanes::<V, false>(hi.add(i), lo.add(i), a, dst.add(i), dst.add(i));
         i += V::N;
+    }
+    if V::N == 8 && len - i >= 4 && V::round_products_half::<false>(hi.add(i), lo.add(i), a, dst.add(i)) {
+        i += 4;
     }
     while i < len {
         mul_dd_lanes::<f64, false>(hi.add(i), lo.add(i), a, dst.add(i), dst.add(i));
@@ -463,6 +469,12 @@ impl SoaBases {
                 V::store_complex(dst.add(i), s.vadd(re_tail), t.vadd(im_tail));
             }
             i += V::N;
+        }
+        if V::N == 8 && len - i >= 4 {
+            let dst_at = if QUAD { dst.add(4 * i) } else { dst.add(i) };
+            if V::round_products_half::<QUAD>(bases_hi.add(i), bases_lo.add(i), a, dst_at) {
+                i += 4;
+            }
         }
         while i < len {
             if QUAD {
@@ -609,6 +621,9 @@ unsafe fn rotate_on<V: Lanes>(src: *const Complex, dst: *mut Complex, len: usize
         V::store_complex(dst.add(j), im, re.vneg());
         j += V::N;
     }
+    if V::N == 8 && len - j >= 4 && V::rotate_half(src.add(j), dst.add(j)) {
+        j += 4;
+    }
     while j < len {
         *dst.add(j) = rot_neg_i(*src.add(j));
         j += 1;
@@ -629,6 +644,9 @@ unsafe fn reflect_octant_on<V: Lanes>(dst: &mut [Complex]) {
         let (re, im) = V::load_complex_rev(dp.add(gen - j));
         V::store_complex(dp.add(gen + j), im.vneg(), re.vneg());
         j += V::N;
+    }
+    if V::N == 8 && j + 4 <= gen && V::reflect_octant_half(dp.add(gen - j), dp.add(gen + j)) {
+        j += 4;
     }
     while j < gen {
         let z = *dp.add(gen - j);

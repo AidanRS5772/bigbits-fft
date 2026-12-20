@@ -928,6 +928,34 @@ pub(crate) trait Lanes: Copy {
     ) -> bool {
         false
     }
+    // Optional 4-lane half-width twiddle steps for 8-lane backends (`s = 4` doubling and 4..7 tails).
+    #[inline(always)]
+    unsafe fn dd_products_half(
+        _hi: *const Complex,
+        _lo: *const Complex,
+        _a: DdC,
+        _dh: *mut Complex,
+        _dl: *mut Complex,
+    ) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn round_products_half<const QUAD: bool>(
+        _hi: *const Complex,
+        _lo: *const Complex,
+        _a: DdC,
+        _dst: *mut Complex,
+    ) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn reflect_octant_half(_src_rev: *const Complex, _dst: *mut Complex) -> bool {
+        false
+    }
+    #[inline(always)]
+    unsafe fn rotate_half(_src: *const Complex, _dst: *mut Complex) -> bool {
+        false
+    }
 }
 
 #[inline(always)]
@@ -4386,19 +4414,42 @@ impl Lanes for Avx512 {
             (Avx512(_mm512_loadu_pd(tmp.as_ptr())), or_abs)
         }
     }
+    // --- O9: Pure 512-bit store_quads (8 x 64 B ZMM stores, zero 256-bit extracts) ---
     // `store_complex`'s unpacks give points `[0 | 1 | 2 | 3]` and `[4 | 5 | 6 | 7]` by 128-bit
-    // lane; each 256-bit half is written as in the AVX2 override.
+    // lane; each point's 4-point quadrant `[z, -z, -i z, +i z]` fits one full 64 B ZMM store.
     #[inline(always)]
     unsafe fn store_quads(dst: *mut Complex, re: Self, im: Self) {
         use core::arch::x86_64::*;
+
+        #[inline(always)]
+        unsafe fn store_4_quads(
+            p: *mut f64,
+            zv: __m512d,
+            wv: __m512d,
+            sign: __m512i,
+            (idx_q0, idx_q1): (__m512i, __m512i),
+        ) {
+            let a01 = _mm512_shuffle_f64x2::<0x44>(zv, wv);
+            let a23 = _mm512_shuffle_f64x2::<0xEE>(zv, wv);
+            let na01 = avx512_xor_sign(a01, sign);
+            let na23 = avx512_xor_sign(a23, sign);
+            _mm512_storeu_pd(p, _mm512_permutex2var_pd(a01, idx_q0, na01));
+            _mm512_storeu_pd(p.add(8), _mm512_permutex2var_pd(a01, idx_q1, na01));
+            _mm512_storeu_pd(p.add(16), _mm512_permutex2var_pd(a23, idx_q0, na23));
+            _mm512_storeu_pd(p.add(24), _mm512_permutex2var_pd(a23, idx_q1, na23));
+        }
+
         let p = dst as *mut f64;
+        let sign = _mm512_set1_epi64(i64::MIN);
+        let idxs = (
+            _mm512_set_epi64(13, 12, 5, 4, 9, 8, 1, 0),
+            _mm512_set_epi64(15, 14, 7, 6, 11, 10, 3, 2),
+        );
         let nre = re.vneg().0;
         let (z_lo, z_hi) = (_mm512_unpacklo_pd(re.0, im.0), _mm512_unpackhi_pd(re.0, im.0));
         let (w_lo, w_hi) = (_mm512_unpacklo_pd(im.0, nre), _mm512_unpackhi_pd(im.0, nre));
-        avx2_store_quad_pair(p, _mm512_castpd512_pd256(z_lo), _mm512_castpd512_pd256(w_lo));
-        avx2_store_quad_pair(p.add(16), _mm512_extractf64x4_pd::<1>(z_lo), _mm512_extractf64x4_pd::<1>(w_lo));
-        avx2_store_quad_pair(p.add(32), _mm512_castpd512_pd256(z_hi), _mm512_castpd512_pd256(w_hi));
-        avx2_store_quad_pair(p.add(48), _mm512_extractf64x4_pd::<1>(z_hi), _mm512_extractf64x4_pd::<1>(w_hi));
+        store_4_quads(p, z_lo, w_lo, sign, idxs);
+        store_4_quads(p.add(32), z_hi, w_hi, sign, idxs);
     }
     #[inline(always)]
     fn vadd(self, rhs: Self) -> Self {
@@ -5061,6 +5112,47 @@ impl Lanes for Avx512 {
             _mm512_storeu_pd(ap.add(o + 8), _mm512_mul_pd(p1, sv));
             o += 16;
         }
+        true
+    }
+    // --- O9: 4-lane Avx2 half-width steps for s=4 twiddle doubling and 4..7 tails ---
+    #[inline(always)]
+    unsafe fn dd_products_half(
+        hi: *const Complex,
+        lo: *const Complex,
+        a: DdC,
+        dh: *mut Complex,
+        dl: *mut Complex,
+    ) -> bool {
+        super::twiddles::mul_dd_lanes::<Avx2, true>(hi, lo, a, dh, dl);
+        true
+    }
+    #[inline(always)]
+    unsafe fn round_products_half<const QUAD: bool>(
+        hi: *const Complex,
+        lo: *const Complex,
+        a: DdC,
+        dst: *mut Complex,
+    ) -> bool {
+        let (bhr, bhi) = Avx2::load_complex(hi);
+        let (blr, bli) = Avx2::load_complex(lo);
+        let ((s, re_tail), (t, im_tail)) = super::twiddles::dd_product_parts_v(bhr, bhi, blr, bli, a);
+        if QUAD {
+            Avx2::store_quads(dst, s.vadd(re_tail), t.vadd(im_tail));
+        } else {
+            Avx2::store_complex(dst, s.vadd(re_tail), t.vadd(im_tail));
+        }
+        true
+    }
+    #[inline(always)]
+    unsafe fn reflect_octant_half(src_rev: *const Complex, dst: *mut Complex) -> bool {
+        let (re, im) = Avx2::load_complex_rev(src_rev);
+        Avx2::store_complex(dst, im.vneg(), re.vneg());
+        true
+    }
+    #[inline(always)]
+    unsafe fn rotate_half(src: *const Complex, dst: *mut Complex) -> bool {
+        let (re, im) = Avx2::load_complex(src);
+        Avx2::store_complex(dst, im, re.vneg());
         true
     }
 }
