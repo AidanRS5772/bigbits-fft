@@ -1270,7 +1270,7 @@ unsafe fn quad_kernel_on<V: Lanes, D: FftDir>(
     in_place: bool,
     fast: bool,
 ) -> std::vec::Vec<Complex> {
-    assert!(rows.len() == 4 * len && tw.len() == 3 * len);
+    assert!(len >= V::N && len.is_multiple_of(V::N) && rows.len() == 4 * len && tw.len() == 3 * len);
     let mut data = rows.to_vec();
     let mut out = std::vec![Complex::new(f64::NAN, f64::NAN); 4 * len];
     let (sp, dp) = if in_place {

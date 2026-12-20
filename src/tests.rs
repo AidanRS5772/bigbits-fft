@@ -1851,7 +1851,11 @@ fn test_quad_fast_kernels_match_generic_bit_for_bit() {
     };
     for &(cap, name) in &crate::simd::backends() {
         cap_lanes(cap);
-        for (case, len) in [4usize, 16, 64, 256].into_iter().enumerate() {
+        let lanes = crate::simd::fft_lanes();
+        for (case, len) in [4usize, 8, 16, 64, 256].into_iter().enumerate() {
+            if len < lanes {
+                continue;
+            }
             let rows = awkward_vec(4 * len, 9100 + case as u64);
             let tw = awkward_vec(3 * len, 9200 + case as u64);
             for in_place in [false, true] {

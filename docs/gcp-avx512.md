@@ -16,39 +16,44 @@ benchmark collection script (`scripts/avx512-bench.sh`).
 
 ## 1. Choosing a GCP Machine Type
 
-| Machine series | CPU architecture | AVX-512 notes | Best for |
-|---|---|---|---|
-| **`c4d-standard-8`** | AMD EPYC Turin (Zen 5) | Native 512-bit datapath, no AVX-512 downclocking | Best AVX-512 vs AVX2 benchmarking |
-| **`c3d-standard-8`** | AMD EPYC Genoa (Zen 4) | Double-pumped 256-bit, no AVX-512 downclocking | Cost-effective AVX-512 benchmarking |
-| **`c4-standard-8`** | Intel Emerald Rapids | Native 512-bit, minimal throttling, DDR5 | Intel AVX-512 benchmarking |
-| **`c3-standard-8`** | Intel Sapphire Rapids | Native 512-bit | Intel AVX-512 benchmarking |
-| **`g2-standard-4` / `-8`** | Intel Cascade Lake + NVIDIA L4 | Supports `avx512f` + `avx512dq`, but downclocks noticeably under heavy 512-bit SIMD | Sharing one VM with `bigbits-ntt`'s GPU tests |
+| Machine series | CPU architecture | Boot disk | AVX-512 & profiling notes | Best for |
+|---|---|---|---|---|
+| **`c4-standard-8`** | Intel Emerald / Granite Rapids | `hyperdisk-balanced` | Native 512-bit, minimal throttling, DDR5, **supports hardware vPMU (`--performance-monitoring-unit=standard`)** for `perf` | **Testing & profile-driven AVX-512 optimization (recommended)** |
+| **`c4d-standard-8`** | AMD EPYC Turin (Zen 5) | `hyperdisk-balanced` | Native 512-bit datapath, zero AVX-512 downclocking; **no GCE vPMU** (software timer profiling only) | AMD Zen 5 AVX-512 vs AVX2 benchmarking |
+| **`c3d-standard-8`** | AMD EPYC Genoa (Zen 4) | `pd-balanced` | Double-pumped 256-bit, no AVX-512 downclocking; no vPMU | Cost-effective AMD AVX-512 benchmarking |
+| **`c3-standard-8`** | Intel Sapphire Rapids | `pd-balanced` | Native 512-bit; no vPMU | Intel Sapphire Rapids benchmarking |
+| **`g2-standard-4` / `-8`** | Intel Cascade Lake + NVIDIA L4 | `pd-balanced` | Supports `avx512f` + `avx512dq`, downclocks noticeably under heavy 512-bit SIMD; no vPMU | Sharing one VM with `bigbits-ntt`'s GPU tests |
 
-> **Avoid `n2d` (AMD Milan, AVX2-only)** and **default `n1`** (unless `--min-cpu-platform="Intel Skylake"` is set).
-> Note that GCE VMs hide `/sys/devices/system/cpu/intel_pstate/no_turbo` and `cpupower` from the guest;
-> `taskset` core pinning still works for single-threaded measurements.
+> **Important notes:**
+> - **Disk types:** `c4` and `c4d` strictly require **`hyperdisk-balanced`** (they reject `pd-balanced`). `c3`, `c3d`, and `g2` use `pd-balanced`.
+> - **Hardware counters (vPMU):** Only `c4` exposes hardware PMU counters in GCE (`--performance-monitoring-unit=standard` works on `c4-standard-8`; `enhanced` requires 144 or 288 vCPUs).
+> - **Avoid `n2d` (AMD Milan, AVX2-only)** and **default `n1`** (unless `--min-cpu-platform="Intel Skylake"` is set).
+> - GCE VMs hide `/sys/devices/system/cpu/intel_pstate/no_turbo` and `cpupower` from the guest; `taskset` core pinning still works for single-threaded measurements.
 
 ---
 
 ## 2. Creating the VM
 
-Use **Ubuntu 24.04 LTS**, a **Spot VM** (`--provisioning-model=SPOT`) to cut cost by ~60–70%, and at
-least a **60–80 GB** boot disk (multiple `CARGO_TARGET_DIR` builds take several GiB each):
+Use **Ubuntu 24.04 LTS**, a **Spot VM** (`--provisioning-model=SPOT`) to cut cost by ~60–70%,
+`--performance-monitoring-unit=standard` for hardware `perf` counters, and at least an **80 GB**
+`hyperdisk-balanced` boot disk (multiple `CARGO_TARGET_DIR` builds take several GiB each):
 
 ```bash
 gcloud compute instances create bigbits-fft-avx512 \
   --zone=us-central1-a \
-  --machine-type=c4d-standard-8 \
+  --machine-type=c4-standard-8 \
   --provisioning-model=SPOT \
   --instance-termination-action=STOP \
+  --performance-monitoring-unit=standard \
   --image-family=ubuntu-2404-lts-amd64 \
   --image-project=ubuntu-os-cloud \
   --boot-disk-size=80GB \
-  --boot-disk-type=pd-balanced
+  --boot-disk-type=hyperdisk-balanced
 ```
 
-*(Swap `--machine-type` to `c3d-standard-8`, `c4-standard-8`, or `g2-standard-8` depending on regional
-availability and whether you are sharing the VM with `bigbits-ntt`.)*
+*(For `c4d-standard-8`, omit `--performance-monitoring-unit=standard` and keep `hyperdisk-balanced`.
+For `c3-standard-8`, `c3d-standard-8`, or `g2-standard-8`, omit `--performance-monitoring-unit=standard`
+and change `--boot-disk-type=pd-balanced`.)*
 
 SSH in (add `-- -A` for SSH agent forwarding if cloning over SSH):
 
@@ -70,16 +75,21 @@ cd bigbits-fft
 
 What `scripts/gcp-setup.sh` installs and checks:
 - System build/measurement packages via `apt-get`: `build-essential`, `pkg-config`, `git`, `curl`,
-  `ca-certificates`, `python3`, `binutils` (`nm` for the inlining audit), `util-linux` (`lscpu`,
-  `taskset`), `rsync`.
+  `ca-certificates`, `python3`, `binutils` (`nm`/`objdump`), `util-linux` (`lscpu`, `taskset`),
+  `rsync`.
+- Profiling & disassembly tools: `perf` (`linux-tools-common` + `linux-tools-$(uname -r)`),
+  `llvm` (`llvm-mca`, `llvm-objdump`), `cargo-show-asm` (`cargo asm`), and persistent sysctl config
+  (`/etc/sysctl.d/99-bigbits-perf.conf`) for unprivileged `perf` hardware counter access.
 - Latest stable Rust toolchain via `rustup` (with `clippy` and `rustfmt`), verifying `rustc >= 1.91`
   (MSRV in `Cargo.toml`).
 - `cargo fetch` to pre-download crate dependencies before timing starts.
-- Hardware summary confirming `avx512f` (plus `avx2`, `fma`, `bmi2`) in `/proc/cpuinfo`.
+- Hardware summary confirming `avx512f` (plus `avx2`, `fma`, `bmi2`, etc.) in `/proc/cpuinfo` and
+  probing `perf stat -e cycles,instructions` to verify live vPMU counters.
 
 Flags:
 - `--skip-apt` — skip `apt-get` (if packages are already installed)
 - `--skip-rustup` — keep the existing Rust installation
+- `--skip-perf` — skip `perf`, `llvm`, sysctl setup, and `cargo-show-asm`
 - `--no-fetch` — skip `cargo fetch`
 
 After `gcp-setup.sh` finishes, open a new shell or run `source "$HOME/.cargo/env"` so `cargo` and
@@ -130,7 +140,35 @@ Useful options:
 
 ---
 
-## 5. Collecting Results & Comparing Later
+## 5. Profiling & Optimizing AVX-512 (Hardware Counters & Disassembly)
+
+With `--performance-monitoring-unit=standard` on `c4-standard-8` and `scripts/gcp-setup.sh` run,
+you can collect hardware counters and inspect emitted ZMM assembly directly on the VM:
+
+```bash
+# Build the Criterion bench binary with debug symbols enabled for profiling
+CARGO_TARGET_DIR=target/prof-avx512 \
+  CARGO_PROFILE_BENCH_DEBUG=true \
+  RUSTFLAGS="-C target-feature=+avx512f -C force-frame-pointers=yes" \
+  cargo bench --bench fft --no-run
+
+# Locate the binary and measure hardware counters on a specific benchmark
+BENCH_BIN=$(find target/prof-avx512/release/deps -maxdepth 1 -type f -executable -name 'fft-*' | head -n1)
+taskset -c 2 perf stat -e cycles,instructions,branches,branch-misses,L1-dcache-load-misses,L1-icache-load-misses \
+  "$BENCH_BIN" --bench 'complex_fwd_bwd/bigbits-fft/65536' --profile-time 5
+
+# Sample hotspots with call graphs
+taskset -c 2 perf record -F 999 -g --call-graph dwarf \
+  "$BENCH_BIN" --bench 'complex_fwd_bwd/bigbits-fft/65536' --profile-time 5
+perf report --stdio --no-children | head -n 60
+
+# Inspect emitted AVX-512 assembly for a hot symbol
+RUSTFLAGS="-C target-feature=+avx512f" cargo asm --lib --release
+```
+
+---
+
+## 6. Collecting Results & Stopping / Deleting the VM
 
 Everything is written to `target/avx512-run-<timestamp>/`:
 - `summary.md` — environment details, correctness scorecard, and a side-by-side markdown table of
@@ -152,7 +190,15 @@ gcloud compute scp --recurse \
   --zone=us-central1-a
 ```
 
-Then **stop or delete** the VM so it stops billing:
+To **pause** between optimization sessions (stops CPU billing, keeps disk intact for ~few $/month):
+
+```bash
+gcloud compute instances stop bigbits-fft-avx512 --zone=us-central1-a
+# Resume later:
+gcloud compute instances start bigbits-fft-avx512 --zone=us-central1-a
+```
+
+When completely finished, **delete** the VM (and its boot disk) so all billing stops:
 
 ```bash
 gcloud compute instances delete bigbits-fft-avx512 --zone=us-central1-a

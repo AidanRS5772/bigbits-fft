@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
-# Bootstrap an Ubuntu/Debian GCP VM for AVX-512 correctness testing & benchmarking of `bigbits-fft`.
+# Bootstrap an Ubuntu/Debian GCP VM for AVX-512 testing, benchmarking & profiling of `bigbits-fft`.
 #
-#   ./scripts/gcp-setup.sh [--skip-apt] [--skip-rustup] [--no-fetch]
+#   ./scripts/gcp-setup.sh [--skip-apt] [--skip-rustup] [--skip-perf] [--no-fetch]
 #
 # Installs:
 #   - OS build/inspection tools via apt-get (build-essential, pkg-config, git, curl, python3,
-#     binutils/nm, util-linux/lscpu/taskset, rsync)
+#     binutils/nm/objdump, util-linux/lscpu/taskset, rsync)
+#   - Profiling & disassembly tools (linux-tools/perf, llvm-mca/llvm-objdump, cargo-show-asm)
+#     and persistent sysctl settings for unprivileged `perf` hardware counter profiling
 #   - Latest stable Rust toolchain via rustup (MSRV >= 1.91) with clippy & rustfmt
 #   - Pre-fetches Cargo dependencies when invoked from a checkout of `bigbits-fft`
 #
 # Bash 3.2 compatible.
 set -euo pipefail
 
-usage() { sed -n '2,12p' "$0" >&2; exit 0; }
+usage() { sed -n '2,14p' "$0" >&2; exit 0; }
 
 SKIP_APT=0
 SKIP_RUSTUP=0
+SKIP_PERF=0
 NO_FETCH=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --skip-apt) SKIP_APT=1 ;;
         --skip-rustup) SKIP_RUSTUP=1 ;;
+        --skip-perf) SKIP_PERF=1 ;;
         --no-fetch) NO_FETCH=1 ;;
         -h | --help) usage ;;
         *) echo "gcp-setup.sh: unknown option '$1'" >&2; usage ;;
@@ -47,11 +51,34 @@ if [ "$SKIP_APT" = 0 ]; then
             binutils \
             util-linux \
             rsync
+        if [ "$SKIP_PERF" = 0 ]; then
+            log "installing perf and LLVM disassembly/analysis tools (llvm-mca, llvm-objdump)"
+            KREL=$(uname -r)
+            sudo apt-get install -y linux-tools-common llvm || true
+            if ! sudo apt-get install -y "linux-tools-${KREL}"; then
+                log "warning: linux-tools-${KREL} unavailable; trying linux-tools-gcp / linux-tools-generic"
+                sudo apt-get install -y linux-tools-gcp || sudo apt-get install -y linux-tools-generic || true
+            fi
+        fi
     else
-        log "warning: apt-get not found; ensure gcc/cc, nm, lscpu, taskset, git, curl, python3 are installed"
+        log "warning: apt-get not found; ensure gcc/cc, nm, lscpu, taskset, git, curl, python3, perf, llvm-mca are installed"
     fi
 else
     log "skipping apt-get (--skip-apt)"
+fi
+
+# 1b. Persistent sysctl settings for unprivileged `perf` (hardware counters & kernel symbols)
+if [ "$SKIP_PERF" = 0 ] && [ "$(uname -s)" = "Linux" ] && command -v sudo >/dev/null 2>&1; then
+    log "configuring sysctl for unprivileged perf profiling (/etc/sysctl.d/99-bigbits-perf.conf)"
+    sudo tee /etc/sysctl.d/99-bigbits-perf.conf >/dev/null <<'SYSCTL'
+# Allow unprivileged `perf stat` and `perf record` on GCP VMs with vPMU enabled.
+kernel.perf_event_paranoid = -1
+kernel.kptr_restrict = 0
+SYSCTL
+    sudo sysctl --system >/dev/null 2>&1 || {
+        sudo sysctl -w kernel.perf_event_paranoid=-1 >/dev/null 2>&1 || true
+        sudo sysctl -w kernel.kptr_restrict=0 >/dev/null 2>&1 || true
+    }
 fi
 
 # 2. Rust toolchain via rustup (apt's rustc is far older than MSRV 1.91)
@@ -95,10 +122,15 @@ if (maj, minor) < (1, 91):
     sys.exit(f"bigbits-fft requires Rust >= 1.91 (found {maj}.{minor})")
 PY
 
-# 3. Pre-fetch crate dependencies so subsequent test/bench runs stay clean
+# 3. Pre-fetch crate dependencies and install cargo-show-asm for AVX-512 disassembly
 if [ "$NO_FETCH" = 0 ] && [ -f "$ROOT/Cargo.toml" ]; then
     log "pre-fetching Cargo dependencies in $ROOT"
     (cd "$ROOT" && cargo fetch)
+fi
+
+if [ "$SKIP_PERF" = 0 ] && ! command -v cargo-asm >/dev/null 2>&1; then
+    log "installing cargo-show-asm (for inspecting emitted ZMM/AVX-512 assembly)"
+    cargo install --locked cargo-show-asm || log "warning: cargo-show-asm install failed (continuing)"
 fi
 
 # 4. Environment & AVX-512 readiness report
@@ -106,7 +138,7 @@ log "=== Environment Summary ==="
 uname -srm
 if [ -r /proc/cpuinfo ]; then
     MODEL=$(grep -m1 'model name' /proc/cpuinfo | sed 's/.*: //' || true)
-    FLAGS=$(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx|avx2|fma|f16c|bmi2|avx512f|avx512dq|avx512vl|avx512bw)$' | sort -u | tr '\n' ' ' || true)
+    FLAGS=$(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx|avx2|fma|f16c|bmi2|avx512f|avx512dq|avx512vl|avx512bw|avx512vbmi|avx512vbmi2)$' | sort -u | tr '\n' ' ' || true)
     echo "CPU model : ${MODEL:-unknown}"
     echo "vCPUs     : $(nproc 2>/dev/null || echo unknown)"
     echo "SIMD flags: ${FLAGS:-none}"
@@ -118,6 +150,21 @@ free -h 2>/dev/null | head -n 2 || true
 df -h "$ROOT" 2>/dev/null || true
 echo "rustc     : $(rustc -V)"
 echo "cargo     : $(cargo -V)"
+if command -v perf >/dev/null 2>&1; then
+    echo "perf      : $(perf --version 2>/dev/null || echo available)"
+    PERF_OUT=$(perf stat -e cycles,instructions -- true 2>&1 || true)
+    if printf '%s\n' "$PERF_OUT" | grep -q '<not supported>'; then
+        echo "vPMU      : hardware counters NOT exposed (create a c4 VM with --performance-monitoring-unit=standard)"
+    elif printf '%s\n' "$PERF_OUT" | grep -q 'instructions'; then
+        echo "vPMU      : hardware counters active (cycles, instructions)"
+    else
+        echo "vPMU      : perf probe inconclusive (check kernel.perf_event_paranoid)"
+    fi
+else
+    echo "perf      : not installed"
+fi
+echo "llvm-mca  : $(command -v llvm-mca 2>/dev/null || echo 'not installed')"
+echo "cargo-asm : $(command -v cargo-asm 2>/dev/null || echo 'not installed')"
 
 cat <<'EOF'
 
